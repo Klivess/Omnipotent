@@ -907,6 +907,18 @@ namespace Omnipotent.Service_Manager
                 ? SelectCompatibleSetting(settings.Values.Where(s => s.Name.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase)))
                 : ResolveExisting(name, parentServiceId)) is { } setting ? Redact(setting) : null;
 
+        /// <summary>Deletes every stored copy of a retired setting, whichever scope holds it. A service's ID is new
+        /// on every start, so a copy saved by an earlier run cannot be found by the ID the service has now.</summary>
+        public async Task<int> DeleteOmniSettingInEveryScope(string name)
+        {
+            await EnsureSettingsLoadedAsync();
+            if (string.IsNullOrWhiteSpace(name)) return 0;
+            int deleted = 0;
+            foreach (var copy in settings.Values.Where(s => s.Name.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase)).ToList())
+                if (await DeleteOmniSetting(copy.Name, copy.ParentServiceId)) deleted++;
+            return deleted;
+        }
+
         public async Task<bool> DeleteOmniSetting(string name, string parentServiceId = null)
         {
             await EnsureSettingsLoadedAsync();

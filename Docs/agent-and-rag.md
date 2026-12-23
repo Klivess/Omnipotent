@@ -4,7 +4,7 @@ Three modules make up the AI layer, and they are deliberately different shapes:
 
 | Module | Shape | Runs for |
 |---|---|---|
-| **KliveAgent** | Single conversational agent, arbitrary C# as its action surface | Seconds to minutes |
+| **KliveAgent** | Single conversational agent: native tools, plus scripts it writes itself | Seconds to minutes |
 | **Demiurge** | Multi-agent task force with its own containers and budgets | Days to weeks |
 | **KliveRAG** | Retrieval service, no agency of its own | Continuous indexing |
 
@@ -21,23 +21,41 @@ KliveAgent is not a coding agent for the Omnipotent source. It is an operator fo
 platform: an assistant that reads live service state, calls module methods, pulls logs, spawns
 background work and remembers what it did.
 
-Its distinguishing decision is the action surface. Most agents are given a fixed set of JSON-schema
-tools. KliveAgent is given **the compiler**. It emits C# in `{{{ … }}}` blocks, which
-[`KliveAgentScriptEngine`](../Omnipotent/Services/KliveAgent/KliveAgentScriptEngine.cs) compiles with
-Roslyn and executes in-process against the live service graph — the same
-`GetServicesByType<T>` / `ExecuteServiceMethod<T>` handles any module uses to reach its neighbours
-(see [the runtime doc](service-runtime.md)).
+Its distinguishing decision is the action surface. Most agents are given only a fixed set of
+JSON-schema tools. KliveAgent has those for common work and, where none fits, **writes a script**:
+`execute_js` runs its JavaScript in-process against the live service graph, through
+[`KliveAgentJsEngine`](../Omnipotent/Services/KliveAgent/KliveAgentJsEngine.cs) (Jint, a JavaScript
+interpreter written in .NET). Scripts reach the same live services any module uses to reach its
+neighbours (see [the runtime doc](service-runtime.md)).
+
+```mermaid
+flowchart LR
+    P["Context<br/>repo map · memories · history<br/>each on its own budget"] --> M["Model"]
+    M -->|tool call| T["Native tool"]
+    M -->|execute_js| J["Script in-process<br/>live services"]
+    T --> O["Observation<br/>cut to budget"]
+    J --> O
+    O --> M
+    M -->|no action left| A["Answer"]
+```
 
 The consequence is that **the tool catalogue is the platform itself**. Adding a module adds agent
 capability with no tool definition, no schema and no registration. One script can do discovery,
 action and logging in a single step, which a fixed tool list cannot express without several
 round trips.
 
-The trade-off is real and worth stating: this relies on text parsing and in-process compilation
-rather than a provider's structured tool-calling channel, and a script that hangs is abandoned rather
-than force-killed — a process-isolated sandbox is the main open item. Native `execute_csharp` tool
-calling now runs *alongside* the text protocol rather than replacing it, because local models and
-prose replies still need the parser.
+**Why JavaScript.** Until 22 November 2026 the scripts were C#, compiled by Roslyn. On the live
+server 44% of them failed, most at compile time, where C#'s static types met the platform's internals,
+and each failure cost a model round trip. JavaScript has nothing to compile and binds members at run
+time. A runaway script can also be stopped at its deadline, where a timed-out C# script could only be
+abandoned.
+
+The trade-off that remains: scripts run inside the platform's own process, not in an isolated sandbox.
+Local models and prose replies still use a text protocol, so its parser stays alongside native tool
+calling.
+
+A second engine is built and sits behind the `KliveAgent_Engine` setting (default `v1`). A run there
+ends only through an explicit `finish`, which a separate check has to accept.
 
 What surrounds the loop:
 
@@ -57,8 +75,8 @@ What surrounds the loop:
 - **Streaming** — token streaming to the dashboard, including an immediate acknowledgement while
   data-gathering scripts run concurrently.
 
-Access is owner-only: routes require `KMPermissions.Klives`, and over Discord anyone else reaches the
-plain chatbot instead.
+Each route names its own `kliveagent.*` permission (see [permissions](api-and-security.md#permissions)).
+Over Discord it answers only its owner; anyone else reaches the plain chatbot.
 
 The website chat accepts files through the picker or drag and drop. It streams each file to
 `PUT /kliveagent/attachments/upload` with `conversationId`, `name`, and `contentType` query
@@ -108,6 +126,20 @@ is unfolded back to its canonical `(name, arguments)` pair before contract valid
 auditing and dispatch. There is no cap on the number of offered definitions — a new capability is
 added as whichever shape fits it, a new tool or an op on an existing group.
 
+```mermaid
+flowchart TB
+    O["Owner"] <-->|"goal · gates · chat"| C["Commander<br/>plans and delegates"]
+    Co["Council<br/>argues against the plan"] --> C
+    C --> W1["Worker: task mission"]
+    C --> W2["Worker: standing mission"]
+    W1 --> D["Docker desktop<br/>browser and shell, over VNC"]
+    W2 --> D
+    O -.->|can take over live| D
+    C <--> S[("On disk<br/>event log · digests · plan<br/>budgets · observables")]
+    W1 --> S
+    W2 --> S
+```
+
 **Real environments.** [`Containers/`](../Omnipotent/Services/Demiurge/Containers) gives each Steward
 an isolated Docker desktop, reachable over VNC. Agents get a browser and a shell; the owner can take
 over the same desktop live from the dashboard to clear a CAPTCHA or an OAuth prompt.
@@ -146,10 +178,15 @@ expired web documents.
 
 ## How they compose
 
-```
-KliveAgent ──┐                    ┌── live service graph (Roslyn, in-process)
-             ├── KliveRAG ────────┤
-Demiurge  ───┘   hybrid recall    └── Omniscience (federated at query time)
+```mermaid
+flowchart LR
+    KA["KliveAgent"] --> SG["Live services<br/>in-process scripts"]
+    KA --> R["KliveRAG<br/>hybrid recall"]
+    DE["Demiurge"] --> R
+    R --> I["Own index<br/>histories · knowledge · docs · web"]
+    R -.->|asked at query time| OM["Omniscience"]
+    KA --> L["KliveLLM<br/>routing · budgets · ledger"]
+    DE --> L
 ```
 
 Nothing here is a wrapper around a single model call. The model is one component inside a runtime

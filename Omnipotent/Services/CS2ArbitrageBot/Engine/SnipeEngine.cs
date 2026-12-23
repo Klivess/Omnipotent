@@ -412,6 +412,13 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
                 int cost = ArbitrageMath.UsdCentsToPenceCeil(listing.PriceCents, fx);
                 int? optimistic = OptimisticSteamPence(listing.MarketHashName, cached, fx);
                 double upper = optimistic is int o ? OpportunityEvaluator.OptimisticSteamRoi(cost, o, k) : double.PositiveInfinity;
+                if (!settings.Evaluation.AllowSteamExit)
+                {
+                    // With the Steam exit off a book only serves to corroborate an extreme discount before a relist buy.
+                    if (settings.Evaluation.AllowRelistExit && listing.PriceCents < (listing.BasePriceCents ?? 0) * 0.6) needBook.Add((listing, upper));
+                    else await RecordAndActAsync(listing, null, source, cycle, ct);
+                    continue;
+                }
                 if (upper * 100 < settings.Evaluation.MinimumSteamRoiPercent - PrefilterMarginPercent)
                 {
                     cycle.Prefiltered++;
@@ -906,6 +913,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
                 Forecast = PriceForecaster.Forecast(signals.SteamHistory, listing.MarketHashName, nowUtc, host.MarketModel),
                 Demand = demand,
                 AllowRelist = settings.Evaluation.AllowRelistExit,
+                AllowSteam = settings.Evaluation.AllowSteamExit,
                 Calibration = host.ExitCalibration,
                 // The account's away mode and a lapsed Steam login only block selling now; by the time this unit unlocks they may be back.
                 Environment = environment with { CSFloatSellingPaused = false, SteamUnavailableReason = null },
@@ -1028,6 +1036,14 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             double k = host.ConversionCoefficient;
             var cycle = new ScanCycleSummary { StartedUtc = utcNow(), Strategy = "structural" };
             var clock = Stopwatch.StartNew();
+            if (!settings.Evaluation.AllowSteamExit)
+            {
+                // This pass only looks for items worth more on Steam.
+                cycle.Note = "skipped: the Steam exit is switched off";
+                host.Analytics.RecordCycle(cycle);
+                lock (statusGate) { status.LastStructuralScanUtc = utcNow(); status.LastStructuralSummary = cycle.Note; }
+                return;
+            }
             var list = await GetPriceListAsync(ct);
             if (list == null || list.Count == 0 || host.ReferencePrices.Count == 0)
             {

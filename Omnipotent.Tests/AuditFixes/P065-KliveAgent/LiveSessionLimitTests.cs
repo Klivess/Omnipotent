@@ -9,7 +9,7 @@ namespace Omnipotent.Tests.AuditFixes.P065KliveAgent;
 /// <summary>A voice session is only started when the voice lane may run, and one nobody ends is ended.</summary>
 public sealed class LiveSessionLimitTests
 {
-    private static KliveAgentTalkSettings Settings(int minutes = 240, int quiet = 15, int most = 3) => new(true, "m", "marin", 20, 500, "", 20, 10, 0.05, 0.02, "low", "", "", "", false, 3, 48_000)
+    private static KliveAgentTalkSettings Settings(int minutes = 240, int quiet = 15, int most = 3) => new(true, "m", "marin", 20, 500, "", 20, 10, 0.05, 0.02, "low", "", "", false, 3, 48_000)
     {
         MaxSessionMinutes = minutes, MaxQuietMinutes = quiet, MaxSessions = most,
     };

@@ -29,7 +29,7 @@ public class MyService : OmniService
     {
         await ServiceLog("Started.");
         await CreateAPIRoute("/myservice/status", HandleStatus,
-                             HttpMethod.Get, KMPermissions.Klives);
+                             HttpMethod.Get, MyServicePerms.StatusView);
     }
 }
 ```
@@ -95,6 +95,15 @@ cannot mask the original fault.
 
 There are three tiers of recovery, in widening scope:
 
+```mermaid
+flowchart LR
+    E["Exception in a module"] --> S["Thread<br/>caught and pinned<br/>on that module"]
+    S --> H["Process<br/>log · alert · terminate"]
+    H -->|Critical| R["Restarted after 2 s"]
+    H -->|Anything else| D["Stays down<br/>until restarted by hand"]
+    X["Whole process dies"] --> W["External watchdog<br/>relaunches it, posts<br/>the crash log to Discord"]
+```
+
 | Tier | Watcher | Handles |
 |---|---|---|
 | Thread | `SynchronizationContext` per service | Exceptions escaping `async void` |
@@ -110,6 +119,11 @@ the log attached.
 
 [`OmniServiceManager`](../Omnipotent/Service%20Manager/OmniServiceManager.cs) constructs the
 platform in dependency order, because later stages need earlier ones to log and persist:
+
+```mermaid
+flowchart LR
+    L["OmniLogging"] --> U["DataUtil"] --> M["OmniServiceMonitor"] --> P["OmniStartupManager<br/>at most 30 s"] --> T["TimeManager"] --> A["Program.cs<br/>starts 36 modules"]
+```
 
 1. `OmniLogging` — everything after this can report failure.
 2. `DataUtil` — file and serialisation layer.
@@ -137,7 +151,7 @@ var result = await ExecuteServiceMethod<KliveRAG>("SearchAsync", query);
 `GetServiceByClassType<T>` **waits** for the target to appear instead of failing, which removes
 start-order coupling: a module that boots early can reference one that boots later without a barrier.
 `ExecuteServiceMethod<T>` and `GetServiceObject<T>` resolve members reflectively, which is what allows
-KliveAgent's compiled C# to reach any live module without a pre-registered tool list
+KliveAgent's scripts to reach any live module without a pre-registered tool list
 (see [the agent doc](agent-and-rag.md)).
 
 ## Monitoring

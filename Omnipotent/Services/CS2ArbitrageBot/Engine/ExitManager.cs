@@ -113,6 +113,14 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         public async Task<string> RunSaleAsync(PurchasedListing p, CancellationToken ct)
         {
             var settings = host.Settings;
+            if (!settings.Evaluation.AllowSteamExit && !settings.Evaluation.AllowRelistExit)
+            {
+                // Both exits are switched off: hold the item. Counting this as a failed sale would give the position up for good.
+                p.SaleDeferredUntilUtc = utcNow() + DeferralDelay;
+                await host.SaveAsync(p);
+                host.Log($"Sale of {p.ItemMarketHashName} waits: the Steam and CSFloat exits are both switched off.");
+                return "paused";
+            }
             var signals = await host.ExitSignals.GetAsync(p.ItemMarketHashName, SignalUse.Sale, ct);
 
             // The old scheduler sold on Steam whenever the relist could not be priced, e.g. because the
@@ -551,6 +559,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
                 Forecast = PriceForecaster.Forecast(signals.SteamHistory, p.ItemMarketHashName, now, host.MarketModel),
                 Demand = demand,
                 AllowRelist = host.Settings.Evaluation.AllowRelistExit,
+                AllowSteam = host.Settings.Evaluation.AllowSteamExit,
                 ListedPriceCents = listedPrice,
                 ListedHazardExposure = exposure,
                 Calibration = host.ExitCalibration,

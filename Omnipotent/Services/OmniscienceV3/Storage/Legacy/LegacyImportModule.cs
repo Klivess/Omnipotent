@@ -8,8 +8,9 @@ using Omnipotent.Services.OmniscienceV3.Kernel.Modules;
 namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
 {
     /// <summary>
-    /// Runs the v2 migration inside the kernel (plan R8 shadow mode): the first sync snapshots v2's database with the
-    /// backup API and imports it; every later sync (every two minutes) tails the live file read-only. One sync at a
+    /// Copies the capture database (the first Omniscience's, which <see cref="OmniscienceCapture.OmniscienceCapture"/> goes on
+    /// writing Discord to) into v3: the first sync snapshots it with the backup API and imports it; every later sync (every
+    /// two minutes) tails the live file read-only. One sync at a
     /// time (single-flight), resumable after a crash, progress on the Jobs page, and the report kept beside the stores.
     /// </summary>
     public sealed class LegacyImportModule : IntelModuleBase
@@ -29,15 +30,15 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
         {
             Id = ModuleId,
             Version = 1,
-            Title = "v2 migration and shadow tail",
+            Title = "Copy from the Discord capture",
             Category = "ingest",
-            Description = "Imports Omniscience v2's database into v3: a snapshot first, then the live file every two minutes, so v3 runs on real data beside v2 until cutover.",
+            Description = "Copies what the Discord capture service writes: everything once, then what is new every two minutes. Switched off, nothing sent to your Discord accounts reaches Omniscience.",
             Schedules = new[] { new ScheduleTrigger("tail", Every: TimeSpan.FromMinutes(2)) },
             DefaultLane = Lane.Io,
             Settings = new[]
             {
-                new SettingDescriptor(EnabledSetting, SettingTypes.Bool, "true", "Import from Omniscience v2 (a snapshot, then the live file every two minutes)."),
-                new SettingDescriptor(KeepSnapshotSetting, SettingTypes.Bool, "false", "Keep the snapshot of v2's database after the initial import instead of deleting it."),
+                new SettingDescriptor(EnabledSetting, SettingTypes.Bool, "true", "Copy new messages from the Discord capture service every two minutes."),
+                new SettingDescriptor(KeepSnapshotSetting, SettingTypes.Bool, "false", "Keep the snapshot of the capture database after the first import instead of deleting it."),
             },
         };
 
@@ -58,7 +59,7 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Legacy
             if (!File.Exists(livePath))
                 throw new JobFailureException(ErrorClass.Permanent, $"The Omniscience v2 database was not found at {livePath}; nothing to import.");
 
-            var importer = new LegacyImporter(Context.Stores, Context.Clock, Context.Settings.KlivesZone, Context.Log);
+            var importer = new LegacyImporter(Context.Stores, Context.Clock, Context.Settings.KlivesZone, Context.Log) { CloseOperatorData = true };
             var throttle = Stopwatch.StartNew();
             async Task Progress(LegacyProgress p)
             {

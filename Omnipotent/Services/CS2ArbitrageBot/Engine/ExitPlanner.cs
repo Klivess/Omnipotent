@@ -40,6 +40,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         public PriceForecast Forecast { get; set; } = new();
         public CSFloatDemand? Demand { get; set; }
         public bool AllowRelist { get; set; } = true;
+        /// <summary>Off, Steam is neither an exit nor the fallback of a relist that does not sell.</summary>
+        public bool AllowSteam { get; set; } = true;
         /// <summary>Set when the unit is already listed on CSFloat at this price.</summary>
         public int? ListedPriceCents { get; set; }
         /// <summary>Sales the live listing was expected to have had by now (Σ hazard × time) without selling.</summary>
@@ -191,6 +193,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         private static int SteamBidNow(ExitContext ctx, ExitModelSettings s, bool atPurchase, out string? problem)
         {
             problem = null;
+            if (!ctx.AllowSteam) { problem = "Steam exit disabled"; return 0; }
             if (ctx.Environment.SteamUnavailableReason is string down) { problem = "Steam selling unavailable: " + down; return 0; }
             var book = ctx.Book;
             if (book == null) { problem = "no Steam order book"; return 0; }

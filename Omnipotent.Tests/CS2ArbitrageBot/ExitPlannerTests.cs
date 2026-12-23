@@ -67,6 +67,21 @@ public class ExitPlannerTests
     }
 
     [Fact]
+    public void WithTheSteamExitOffOnlyRelistsAreValuedAndSteamIsNoFallback()
+    {
+        var on = Context(Demand(0.002, daysOnMarket: 90), Book(300, 330));
+        var off = Context(Demand(0.002, daysOnMarket: 90), Book(300, 330));
+        off.AllowSteam = false;
+        var with = ExitPlanner.Plan(on, new ExitModelSettings(), Now);
+        var without = ExitPlanner.Plan(off, new ExitModelSettings(), Now);
+        Assert.Equal(ExitRoute.SteamMarket, with.Best!.Route);
+        Assert.Equal(ExitRoute.CSFloatRelist, without.Best!.Route);
+        Assert.Null(without.BestSteam);
+        Assert.Contains("Steam exit disabled", without.Rationale);
+        Assert.True(without.BestRelist!.PresentValuePence < with.BestRelist!.PresentValuePence);
+    }
+
+    [Fact]
     public void AnItemThatDoesNotSellGoesToSteamEvenWhenCSFloatValuesItHigher()
     {
         // CSFloat's reference says $4 (≈£2.94 net), Steam pays far less after fees and conversion (≈£1.72),

@@ -102,7 +102,8 @@ coordinating session does this work itself, in this worktree. This file is kept 
   request, sent only to `discord.com`, never logged or stored.
 - **Live capture is off by default** (`ingest.discord_bot.enabled=false`), like downloading: in shadow mode v2 captures and the
   legacy tail brings it across. The legacy tail also overwrites a conversation's title and kind with v2's on every pass, so the
-  two should not run together for long. Turn it on at cutover.
+  two should not run together for long. At cutover (2026-12-23) it stayed off by default: `OmniscienceCapture` still reads
+  KliveBot and the linked accounts, and the tail brings both across.
 - **A profile on an old message is today's profile.** Discord's API puts the author's current name and avatar on every message.
   They are recorded as of the fetch (`IngestIdentity.ObservedAtMs`), not the message. The only name ever known for an account
   is taken to reach back to its oldest message; once a second name is known, old messages move nothing.
@@ -122,7 +123,7 @@ coordinating session does this work itself, in this worktree. This file is kept 
   otherwise the stored content stays. Content `null` never blanks stored text.
 - **Media derived from a message keeps the message's source kind** in the change log (media of a backfilled message is backfill).
 - **Downloading is off by default** (`media.store.download_enabled=false`) while v2 still fetches attachments, so nothing is
-  fetched twice during the shadow run. Turn it on at cutover.
+  fetched twice. At cutover (2026-12-23) it stayed off: `OmniscienceCapture` still fetches them.
 - **Meta exports:** a sender is scoped to its thread (`thread:<thread>:<name>`) until linked; the account owner is one identity
   (`self:<name>`). The owner is detected as the one name present in every thread (needs two threads), or given as `ownerName`.
 - **WhatsApp:** a sender name is how Klives's phone labelled someone in that export, so it identifies a person **within that

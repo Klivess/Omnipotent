@@ -291,6 +291,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             s.PurchasingEnabled = await GetBoolOmniSetting("PurchaseCSFloatArbitrageOpportunities", true);
             s.Evaluation.MinimumSteamRoiPercent = await GetIntOmniSetting("CS2ArbitrageMinimumSteamROIPercent", 10);
             s.Evaluation.MinimumRelistRoiPercent = await GetIntOmniSetting("CS2ArbitrageMinimumRelistROIPercent", 10);
+            s.Evaluation.AllowSteamExit = await GetBoolOmniSetting("CS2ArbitrageAllowSteamExit", true);
             s.Evaluation.AllowRelistExit = await GetBoolOmniSetting("CS2ArbitrageAllowCSFloatRelistExit", true);
             s.Evaluation.MinimumProfitPence = await GetIntOmniSetting("CS2ArbitrageMinimumProfitPence", 40);
             // Below ~$1.80 no realistic deal clears the minimum profit, and the live feed carries ~190 new listings
@@ -1115,9 +1116,12 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                 .Where(p => p.CurrentStrategicStage == StrategicStages.JustRetrieved && p.WaitingForSteamLoginSinceUtc != default && p.MissingFromInventorySinceUtc == default)
                 .ToList();
             if (waiting.Count == 0) return;
-            if (profile.SessionKnownGood)
+            bool steamExitOff = !engineSettings.Evaluation.AllowSteamExit;
+            if (steamExitOff || profile.SessionKnownGood)
             {
-                foreach (var p in waiting.Where(p => p.SaleDeferredUntilUtc > now))
+                // Switched off: these no longer wait for a login, so they are decided again now without Steam.
+                if (steamExitOff) foreach (var p in waiting) p.WaitingForSteamLoginSinceUtc = default;
+                foreach (var p in waiting.Where(p => steamExitOff || p.SaleDeferredUntilUtc > now))
                 {
                     p.SaleDeferredUntilUtc = default;
                     await scanalytics.UpdatePurchasedListing(p);
@@ -1293,7 +1297,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             catch (Exception ex) when (ex is not OperationCanceledException) { await ServiceLogError(ex, "Couldn't plan the exit of a manual purchase; buying anyway.", false); }
             await RefreshBalanceAsync(true, cancellationToken.Token);
             if ((csfloatAccountInformation?.BalanceInCents ?? 0) < listing.PriceCents) return null;
-            evaluation.BestRoute = evaluation.BestRoute == ExitRoute.None ? ExitRoute.SteamMarket : evaluation.BestRoute;
+            if (evaluation.BestRoute == ExitRoute.None)
+                evaluation.BestRoute = engineSettings.Evaluation.AllowSteamExit ? ExitRoute.SteamMarket : ExitRoute.CSFloatRelist;
             await engine.BuyOnRequestAsync(listing, evaluation, book, cancellationToken.Token);
             return scanalytics.PurchasesSnapshot().FirstOrDefault(p => p.CSFloatListingID == listing.Id)
                 ?? throw new Exception($"{listing.MarketHashName} ({listing.Id}) was bought but could not be recorded yet; it is being tried again.");

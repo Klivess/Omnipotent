@@ -358,7 +358,13 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
                 if (!await ReadPartAsync(subject, context, s, focus, stats, run, sourceSeq, 0).ConfigureAwait(false)) return i;
                 await progress(new { person = subject, slice = i + 1, slices = context.Parts.Count, contextTokens = whole.EstimatedTokens, claims = stats.ClaimsVerified, rejected = stats.ClaimsRejected })
                     .ConfigureAwait(false);
-                if (run.AfterSlice != null) await run.AfterSlice(stats, values, i == context.Parts.Count - 1).ConfigureAwait(false);
+                // A provider that serves nothing from its cache prefills the whole context for every question. The rest of the
+                // context waits for the next job, which the background gate holds until the provider is worth trying again.
+                bool stop = i < context.Parts.Count - 1 && run.WorkClass == AIRouterWorkClass.Background && Llm.ProviderCacheOff(run.WorkClass.ToString());
+                if (run.AfterSlice != null) await run.AfterSlice(stats, values, stop || i == context.Parts.Count - 1).ConfigureAwait(false);
+                if (!stop) continue;
+                stats.Pending = true;
+                break;
             }
             return -1;
         }
@@ -389,10 +395,13 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             // Nothing among these messages waits to be read (they are the conversation around anchors shown in another part).
             if (slice.AnchorIds.Count == 0) return true;
 
-            var a = await StructuredLlm.AskAsync<ExtractionAnswer>(s, ExtractionPrompt.ExtractQuestion(focus), ExtractionPrompt.ExtractSchema, MaxOutput(), Sampling(1), ExtractionPrompt.Validate, ct).ConfigureAwait(false);
+            int? answerTokens = depth >= MaxSplitDepth ? null : Llm.AnswerTokensWithinCacheLife(run.WorkClass);
+            var pieces = Pieces(slice, focus, answerTokens, opening: !s.PrefixSent);
+            var a = await ReadingAsync(s, pieces, answerTokens, 1, ct).ConfigureAwait(false);
             stats.LlmCalls += a.Calls;
             if (a.Outcome == StructuredOutcome.Overflow) return false;
-            if (a.Outcome == StructuredOutcome.Truncated) return await SplitAsync(subject, context, s, focus, slice, stats, run, sourceSeq, depth).ConfigureAwait(false);
+            // A refusal of one piece says nothing about the others: the halves are read, and the refusal recorded, on their own.
+            if (a.Outcome == StructuredOutcome.Truncated || (a.Outcome == StructuredOutcome.Refused && pieces.Count > 1)) return await SplitAsync(subject, context, s, focus, slice, stats, run, sourceSeq, depth).ConfigureAwait(false);
             if (a.Outcome == StructuredOutcome.Refused)
             {
                 stats.Refusals++;
@@ -411,7 +420,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             var rejected = new List<RejectedClaim>();
             {
                 var b = options.SecondReading
-                    ? await StructuredLlm.AskAsync<ExtractionAnswer>(s, ExtractionPrompt.ExtractQuestion(focus), ExtractionPrompt.ExtractSchema, MaxOutput(), Sampling(2), ExtractionPrompt.Validate, ct).ConfigureAwait(false)
+                    ? await ReadingAsync(s, pieces, answerTokens, 2, ct).ConfigureAwait(false)
                     : new StructuredAnswer<ExtractionAnswer>(null, StructuredOutcome.Ok, null, null, 0);
                 stats.LlmCalls += b.Calls;
                 var aClaims = a.Value?.Claims ?? new List<RawClaim>();
@@ -498,6 +507,94 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             if (ages.Count > 0 && kit.Context.Policy is EvidencePolicyOracle oracle)
                 foreach (var p in ages.Select(x => x.PersonId).Distinct(StringComparer.Ordinal)) oracle.Invalidate(p);
             return true;
+        }
+
+        /// <summary>The smallest piece worth a question of its own, in evidence tokens.</summary>
+        private const int MinPieceTokens = 1_000;
+        private const int MaxPieces = 24;
+
+        /// <summary>
+        /// The questions one reading of a slice is asked as. One, unless the provider drops a prefix sooner than an answer
+        /// about the whole slice is written: then as many as keep each answer inside the time the prefix is kept, so the
+        /// question after it (the next piece, or the critic) still finds the context in the cache. Claims run about as long as
+        /// the evidence they are read from, so a piece holds as many tokens of evidence as its answer may have. The slice
+        /// stays one unit for everything after the reading: one critic, one commit, one round of value groupings.
+        /// <para>On NVIDIA (19 to 23 Dec 2026) a slice's answer took one to four minutes and the prefix was kept for one: half
+        /// of everything prefilled there was a context of about 350,000 tokens the provider had just dropped.</para>
+        /// <para>On AIRouter (17 to 19 Dec 2026) the opening reading of a context ran to 25,000 tokens and ten minutes, and the
+        /// question after it prefilled the context again 34 times out of 46. The opening question also waits for the whole
+        /// context to be read, so its piece is a quarter of the others.</para>
+        /// </summary>
+        private IReadOnlyList<ExtractionPrompt.Focus> Pieces(EvidenceSlice slice, ExtractionPrompt.Focus focus, int? answerTokens, bool opening)
+        {
+            var whole = new[] { focus };
+            if (answerTokens is not { } answer) return whole;
+            var anchors = slice.AnchorIds.ToHashSet(StringComparer.Ordinal);
+            var messages = slice.Messages.Where(slice.CanCite).Select(m => (Ref: EvidenceSlice.RefNumber(m.Ref), Tokens: Llm.Estimator.Estimate(m.Text) + 12, Anchor: anchors.Contains(m.MessageId)))
+                .OrderBy(m => m.Ref).ToList();
+            int total = messages.Sum(m => m.Tokens);
+            int size = Math.Max(MinPieceTokens, answer), openingSize = opening ? Math.Max(MinPieceTokens, answer / 4) : 0;
+            if (total <= (opening ? openingSize : size)) return whole;
+            int count = Math.Min(MaxPieces, (int)Math.Ceiling(Math.Max(0, total - openingSize) / (double)size));
+            int share = Math.Max(1, (total - openingSize) / count);
+            if (opening) count++;
+            var pieces = new List<ExtractionPrompt.Focus>();
+            int first = focus.FirstRef, held = 0;
+            bool anchored = false;
+            foreach (var m in messages)
+            {
+                held += m.Tokens;
+                anchored |= m.Anchor;
+                // Every piece has something to read; what is left behind the last cut goes with the last piece.
+                if (pieces.Count == count - 1 || !anchored || held < (opening && pieces.Count == 0 ? openingSize : share) || m.Ref >= focus.LastRef) continue;
+                pieces.Add(focus with { FirstRef = first, LastRef = m.Ref, WholePart = false });
+                first = m.Ref + 1;
+                held = 0;
+                anchored = false;
+            }
+            if (pieces.Count == 0) return whole;
+            if (anchored) pieces.Add(focus with { FirstRef = first, WholePart = false });
+            else pieces[^1] = pieces[^1] with { LastRef = focus.LastRef };
+            return pieces;
+        }
+
+        /// <summary>
+        /// One reading of a slice, asked in <paramref name="pieces"/>: their claims together, or the first answer that was not
+        /// one. With <paramref name="answerTokens"/> known, no answer may run past twice that: one that would (a model that
+        /// goes round in circles writes 72,000 tokens) is cut off there and only its own piece is asked again, in halves, so
+        /// what the other pieces found is kept. A single message is asked about with the whole ceiling.
+        /// </summary>
+        private async Task<StructuredAnswer<ExtractionAnswer>> ReadingAsync(CacheShapedSession s, IReadOnlyList<ExtractionPrompt.Focus> pieces, int? answerTokens, int seed, CancellationToken ct)
+        {
+            var claims = new List<RawClaim>();
+            StructuredAnswer<ExtractionAnswer>? answer = null;
+            int calls = 0, number = 0;
+            bool divided = pieces.Count > 1;
+            int ceiling = answerTokens is { } tokens ? Math.Min(MaxOutput(), Math.Max(2 * MinPieceTokens, 2 * tokens)) : MaxOutput();
+            var left = new Stack<ExtractionPrompt.Focus>(pieces.Reverse());
+            while (left.TryPop(out var piece))
+            {
+                bool single = piece.LastRef <= piece.FirstRef;
+                answer = await StructuredLlm.AskAsync<ExtractionAnswer>(s, ExtractionPrompt.ExtractQuestion(piece), ExtractionPrompt.ExtractSchema, single ? MaxOutput() : ceiling, Sampling(seed),
+                    ExtractionPrompt.Validate, ct).ConfigureAwait(false);
+                calls += answer.Calls;
+                if (answer.Outcome == StructuredOutcome.Truncated && answerTokens != null && !single)
+                {
+                    int middle = piece.FirstRef + (piece.LastRef - piece.FirstRef + 1) / 2 - 1;
+                    left.Push(piece with { FirstRef = middle + 1, WholePart = false });
+                    left.Push(piece with { LastRef = middle, WholePart = false });
+                    divided = true;
+                    continue;
+                }
+                if (!divided || answer.Value == null || answer.Outcome is StructuredOutcome.Truncated or StructuredOutcome.Refused or StructuredOutcome.Overflow or StructuredOutcome.Failed)
+                    return answer with { Calls = calls };
+                number++;
+                // Every answer numbers its claims from c1, and the number is part of a claim's identity: the same thing said
+                // twice in one slice is two claims, whichever pieces it was read in.
+                foreach (var claim in answer.Value.Claims) claim.Id = string.Create(CultureInfo.InvariantCulture, $"{number}.{claim.Id}");
+                claims.AddRange(answer.Value.Claims);
+            }
+            return answer! with { Value = new ExtractionAnswer { Claims = claims }, Calls = calls };
         }
 
         private AgeBand BandWith(string personId, IReadOnlyList<AgeEvidenceRow> fresh)

@@ -1,242 +1,187 @@
 # Omnipotent
 
-**A self-hosted .NET automation platform and modular service runtime that coordinates 31 long-running modules through shared API, permissions, monitoring, persistence and AI orchestration infrastructure.**
+**One .NET process that runs my digital life: a trading desk, teams of AI agents, a game studio, an intelligence archive, a hardware workshop and the security layer in front of them, all on one self-hosted server.**
 
-**31 modules · 380 permission-gated API routes · 1,363 passing tests · 136k lines of C# · in development since 2024**
+| 36 modules | 385,000 lines of C# | 650+ API routes | 9,375 tests passing | 205 permissions |
+|:---:|:---:|:---:|:---:|:---:|
+| in one process | plus 144,000 lines of tests | behind one gate | [last full run](#measured) | in five tiers |
 
-Built by [Nourdin "Klivess"](https://github.com/Klivess), a University of Bath CS & AI student.
+Built by one person, [Nourdin "Klivess"](https://github.com/Klivess), a Computer Science & AI student at the University of Bath.
 
-[Service runtime](Docs/service-runtime.md) · [API and security](Docs/api-and-security.md) · [Agents and retrieval](Docs/agent-and-rag.md) · [Metrics](#code-and-test-metrics) · [Private production dashboard](https://klive.uk)
-
-<a href="Docs/assets/readme/dashboard-overview.png">
-  <img src="https://github.com/user-attachments/assets/93d59d60-ff68-4019-9ced-432255089de4" alt="Omnipotent dashboard showing service health, CPU and RAM use, task count, and active services" width="100%">
+<a href="Docs/assets/readme/omnitrader-chart.png">
+  <img src="Docs/assets/readme/omnitrader-chart.png" alt="OmniTrader's security page: a live daily Bitcoin chart with two moving averages, volume and RSI, under a ticker strip and the terminal's navigation" width="100%">
 </a>
+<p align="center"><sub>OmniTrader's terminal on live market data. Every screenshot here is the real production dashboard on 23 December 2026, with balances, names, messages and account details removed.</sub></p>
 
-<p align="center"><em>The live dashboard is private. This screenshot hides log and error contents, task arguments, identities, and account details.</em></p>
+**Read more:** [Service runtime](Docs/service-runtime.md) · [API and security](Docs/api-and-security.md) · [Agents and retrieval](Docs/agent-and-rag.md) · [Every system](#every-system) · [Run it](#build-and-test)
 
-## What this is
+## How it fits together
 
-Omnipotent is a **modular service platform**, not a bot and not a microservice deployment. Every
-module is an `OmniService` subclass running on its own dedicated thread inside **one .NET 9 process**,
-sharing a service graph, a logger, a settings store, a scheduler and a single HTTP listener.
-
-That choice is the design. Modules hold live references to each other instead of exchanging
-serialised messages, so a new module gets persistence, configuration, scheduling, authenticated HTTP
-routes and health monitoring by subclassing one base class — and the embedded agent can operate any
-of them without a tool definition being written for it. The cost is blast radius, and most of the
-runtime exists to pay that down: per-thread exception isolation, automatic restart of critical
-modules, and an external watchdog process for whole-process death.
-
-A separate [Nuxt 3 / Vue 3 dashboard](https://github.com/Klivess/Klives-Management-Website) talks to
-it over REST and WebSockets. Docker desktops, embedded devices and the watchdog run as separate
-programs.
-
-This is a personal research and development project, not a packaged product. Running it requires
-Windows, private configuration, service credentials, local data and supported hardware.
+Every module is a subclass of one base class, on its own thread, holding live references to the others. A new module gets storage, settings, scheduling, authenticated routes and health monitoring by inheriting them, and the agents can operate it straight away. The price is a shared blast radius, so the runtime isolates faults per thread, restarts critical modules, and has a separate watchdog program for the day the whole process dies.
 
 ```mermaid
-flowchart TB
-    Clients["Dashboard · Discord · Mail · Embedded devices"]
+flowchart LR
+    Clients["Web dashboard<br/>Discord · mail<br/>devices"]
 
     subgraph proc ["One .NET 9 process"]
-        API["KliveAPI — 380 routes<br/>permissions · caching · body limits · statistics"]
-        Runtime["OmniService runtime<br/>per-module threads · crash recovery · monitoring"]
-        Shared["Logging · settings · scheduling · persistence"]
-        Modules["31 modules<br/>AI · data · trading · hardware · apps"]
+        direction LR
+        Gate["OmniDefence<br/>+ KliveAPI<br/>one gate, one evaluator"]
+        subgraph mods ["36 modules, one thread each"]
+            direction TB
+            Agents["Agents<br/>KliveAgent · Demiurge"]
+            Work["Systems<br/>OmniTrader · OmniBlox<br/>Omniscience · Stratum · …"]
+            Shared["Shared services<br/>KliveLLM · KliveRAG<br/>settings · scheduling · logs"]
+        end
     end
 
-    Watchdog["Process watchdog<br/>separate executable"]
-    Data["SQLite/FTS5 · JSONL · files"]
-    External["Docker desktops · external APIs · hardware"]
+    Outside["Models · markets<br/>Docker desktops<br/>hardware"]
+    Dog["Watchdog<br/>separate program"]
 
-    Clients --> API
-    API --> Runtime
-    Runtime --> Modules
-    Runtime --> Shared
-    Modules --> Data
-    Modules --> External
-    Watchdog -.->|relaunches on crash| proc
+    Clients --> Gate --> mods
+    Agents -->|operate| Work
+    Agents --> Shared
+    Work --> Shared
+    mods --> Outside
+    Dog -.->|relaunches| proc
 ```
 
-## Three systems worth reading
+The [dashboard](https://github.com/Klivess/Klives-Management-Website) is its own Nuxt 3 / Vue 3 project of 114 pages.
 
-### 1. The service runtime
+## The systems
 
-[`Service Manager/`](Omnipotent/Service%20Manager) · **[Full write-up →](Docs/service-runtime.md)**
+### OmniTrader: a trading terminal and a trading firm
 
-Custom lifecycle management for in-process modules. Each module declares a priority
-(`Low → Standard → High → Critical`) and gets a named OS thread at matching priority. A per-thread
-`SynchronizationContext` catches exceptions escaping `async void` handlers and attributes them to the
-module that caused them rather than letting them kill the process. Crashes funnel through one
-idempotent handler that logs, alerts the owner, terminates cleanly, and self-restarts modules marked
-Critical. Boot order is dependency-ordered with a bounded 30-second gate so a stuck prerequisite
-cannot freeze startup. `OmniServiceMonitor` samples per-thread CPU and memory, system CPU and RAM, and
-persists uptime periods so outage history survives restarts.
+The same strategy code runs in backtest, paper and live. Around it sits what a real desk needs: a [seven-layer risk engine](Omnipotent/Services/OmniTrader/README.md#22-risk-service) that must approve every order, an immutable ledger reconciled against the broker, and kill switches that survive a restart. Research has its own side: 92 indicators and a formula language, parameter sweeps, walk-forward and Monte Carlo tests, and an Alpha Lab that turns published papers into tested strategies. Market data comes from free sources, from Binance and SEC EDGAR to FRED and arXiv. [Guide →](Omnipotent/Services/OmniTrader/README.md)
 
-Recovery works in three widening tiers: thread, process, and an external watchdog executable that
-relaunches the host and posts the crash log to Discord as an attachment.
+### Omniscience: an archive that knows what it knows
 
-Key files: [`OmniService.cs`](Omnipotent/Service%20Manager/OmniService.cs) ·
-[`OmniServiceManager.cs`](Omnipotent/Service%20Manager/OmniServiceManager.cs) ·
-[`OmniServiceMonitor.cs`](Omnipotent/Service%20Manager/OmniServiceMonitor.cs) ·
-[`OmnipotentProcessMonitor`](OmnipotentProcessMonitor/Program.cs)
+5.7 million messages from linked conversations, searchable, with facts drawn from them that always carry their evidence. It maps who resembles whom, tracks how relationships move, and can simulate how someone writes, clearly labelled and never fed back as evidence. [Guide →](Docs/omniscience.md)
 
-### 2. The permissioned API control plane
+<a href="Docs/assets/readme/omniscience-people-map.png">
+  <img src="Docs/assets/readme/omniscience-people-map.png" alt="A map of 630 people as coloured dots in six neighbourhoods named by writing habit, with no names shown" width="100%">
+</a>
+<p align="center"><sub>630 people placed by how they write: topics, tone, style and hours. Names are removed.</sub></p>
 
-[`Services/KliveAPI/`](Omnipotent/Services/KliveAPI) · **[Full write-up →](Docs/api-and-security.md)**
+### Demiurge and KliveAgent: agents that run the place
 
-One HTTP/WebSocket surface for the whole platform. Modules register their own routes at startup, and
-**every registration must state a required permission** — the parameter is not optional, so no route
-exists without a deliberate access decision. Ranks form an ordered ladder
-(`Anybody → Guest → Manager → Associate → Admin → Klives`) checked by comparison, with a separate
-`CanLogin` flag so access can be revoked without demoting a profile.
+**KliveAgent** operates the live platform. It has native tools and, where none fits, writes a script that runs inside the process against the real services, so a new module needs no new tool. **Demiurge** takes objectives that last weeks: a commander plans and delegates to workers, each team has its own Docker desktop that I can take over live, plans face an adversarial council, and everything needed to carry on is on disk rather than in a context window. [Full write-up →](Docs/agent-and-rag.md)
 
-Four registration forms cover buffered, byte-capped, streamed and WebSocket routes, with limits
-enforced as bytes arrive rather than after buffering. A `/batch` endpoint collapses a dashboard's
-request burst into one round trip, still permission-checked per sub-request.
+### OmniBlox: an autonomous game studio
 
-The response cache is **dependency-versioned rather than TTL-based**: each request runs in a scope
-that records which stores it read, and writes to those stores invalidate the entries — so a cached
-response is never stale. Two throughput fixes are load-bearing and were bugs first: running
-`max(4, ProcessorCount)` concurrent accept loops, and offloading request handling before the pipeline's
-synchronous prologue could block the accept thread and serialise the entire site.
+It researches a Roblox game, builds it, tests it, draws its store page and launches it, on a budget of zero. It works from a library of 33,000 labelled 3D models, with its own reader and renderer for Roblox's file formats and a local engine for running tests. Two gates are mine alone: I play the build, and I approve the launch. [Guide →](Docs/omniblox.md)
 
-Key files: [`KliveAPI.cs`](Omnipotent/Services/KliveAPI/KliveAPI.cs) ·
-[`Caching/`](Omnipotent/Services/KliveAPI/Caching) ·
-[`KliveApiStatisticsStore.cs`](Omnipotent/Services/KliveAPI/KliveApiStatisticsStore.cs) ·
-[`KMProfileManager.cs`](Omnipotent/Klives%20Management/KMProfileManager.cs)
+<a href="Docs/assets/readme/omniblox-game.png">
+  <img src="Docs/assets/readme/omniblox-game.png" alt="OmniBlox showing a pumpkin harvest game at its launch stage: the stage checklist, the generated store page and the game's icon" width="100%">
+</a>
+<p align="center"><sub>A game at the launch stage. The studio wrote the store page and composed the icon from the game's own world.</sub></p>
 
-### 3. KliveAgent, Demiurge and cross-system retrieval
+### OmniDefence: knowing who is at the door
 
-[`Services/KliveAgent/`](Omnipotent/Services/KliveAgent) · **[Full write-up →](Docs/agent-and-rag.md)** · [Architecture notes](Omnipotent/Services/KliveAgent/AGENT_ARCHITECTURE.md)
+Every request is recorded and every visitor classified, from verified crawler to vulnerability scanner. Hostile ones are slowed in a tarpit, sent to honeypots or blocked. The gate is working within a second of a restart, before the database has opened. 1.8 million requests so far. [Full write-up →](Docs/api-and-security.md#omnidefence)
 
-A ReAct-style agent whose action surface is **the compiler, not a tool list**. It emits C# that Roslyn
-compiles and executes in-process against the live service graph, using the same reflective handles any
-module uses to reach its neighbours. The consequence: adding a module adds agent capability with no
-tool schema, no registration and no glue. Around that loop sit a per-category context budget, BM25
-persistent memory, compaction of the oldest turns, token streaming, self-scheduled future work, and a
-per-run token and wall-clock budget that force-finalises rather than capping iterations.
+<a href="Docs/assets/readme/omnidefence-map.png">
+  <img src="Docs/assets/readme/omnidefence-map.png" alt="A world map of 325 visitors in seven days, coloured by class: vulnerability scanners, research scanners, scrapers, crawlers and people" width="100%">
+</a>
+<p align="center"><sub>Seven days of visitors by class. My own addresses are hidden.</sub></p>
 
-**Demiurge** extends this to autonomous work lasting weeks: a commander delegating to staffed workers,
-durable event logs and digests so each wake reconstructs state, cross-wake repeat detection, budget
-ledgers, model-tier routing, a hard 64-tool cap enforced by folding related tools behind an `op`
-parameter, and isolated Docker desktops over VNC that the owner can take over live to clear a CAPTCHA.
+### Stratum and KliveTech: past the edge of software
 
-**KliveRAG** serves both: MiniLM ONNX embeddings and SQLite FTS5 fused by Reciprocal Rank Fusion,
-incremental connectors over agent history, distilled knowledge and repository docs, plus self-hosted
-SearXNG web search. Auto-injection races a ~300–400 ms timeout and fails soft — retrieval degrading
-must never stall a turn.
+**Stratum** designs hardware: CadQuery parts whose mating faces come from a shared contract, collision checks on the real geometry, PlatformIO firmware, and gmsh / CalculiX stress analysis. **KliveTech** connects the devices that result, directly or through a relay, with live telemetry and firmware storage.
 
-Key files: [`KliveAgentBrain.cs`](Omnipotent/Services/KliveAgent/KliveAgentBrain.cs) ·
-[`KliveAgentScriptEngine.cs`](Omnipotent/Services/KliveAgent/KliveAgentScriptEngine.cs) ·
-[`StewardCommanderRunner.cs`](Omnipotent/Services/Demiurge/StewardCommanderRunner.cs) ·
-[`ContainerOrchestrator.cs`](Omnipotent/Services/Demiurge/Containers/ContainerOrchestrator.cs) ·
-[`HybridRetriever.cs`](Omnipotent/Services/KliveRAG/HybridRetriever.cs)
+## Engineering worth a look
 
-## What the platform is used for
+- **A cache that isn't on a timer.** Each response remembers which stores it read, and a write to any of them retires it. [How →](Docs/api-and-security.md#response-cache)
+- **Every request, stage by stage.** Traces cover queueing, auth, the defence gate, the handler and compression, then join the browser's own timings into one waterfall. [How →](Docs/api-and-security.md#telemetry)
+- **One gate for everything.** HTTP routes, batched calls and WebSockets go through the same evaluator, and a route can't be registered without naming its permission. [How →](Docs/api-and-security.md#the-gate)
+- **One door for every model call.** KliveLLM routes each part of each system to its own model, prices every call, enforces budgets and protects prompt caches. [How →](Docs/klivellm.md)
+- **Search that can't stall an agent.** Local embeddings and full-text search are fused by rank, and time out to nothing rather than hold up a reply. [How →](Docs/agent-and-rag.md#kliverag--shared-retrieval)
 
-The modules below are evidence that the runtime above is genuinely extensible — they are applications
-of it, not the point of it. "Active" means enabled in my private deployment; it does not mean finished,
-supported for other users, or security-hardened.
+<a href="Docs/assets/readme/api-telemetry.png">
+  <img src="Docs/assets/readme/api-telemetry.png" alt="API telemetry over 30 days: request count, latency percentiles and error rate, above one chart for each stage of a request" width="100%">
+</a>
+<p align="center"><sub>Thirty days of the API, split by stage. The median request takes 11 ms. The slow tail is heavy analytical reads, and this page is how they get found.</sub></p>
 
-| Area | Includes | Status |
+## How it grew
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="Docs/assets/readme/charts/growth-dark.svg">
+  <img src="Docs/assets/readme/charts/growth-light.svg" alt="Lines of C# by month from April 2024: about 11,000 until early 2026, then rising to 385,000 of platform code and 144,000 of tests in December 2026" width="100%">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="Docs/assets/readme/charts/systems-dark.svg">
+  <img src="Docs/assets/readme/charts/systems-light.svg" alt="The 15 largest systems by lines of C#, led by Omniscience at 76,500, Demiurge at 58,800 and OmniTrader at 45,400" width="100%">
+</picture>
+
+## Every system
+
+"Active" means running on my server. It doesn't mean finished, or supported for anyone else.
+
+| System | What it does | Status |
 |---|---|---|
-| **AI and agents** | KliveAgent, Demiurge, KliveLLM, KliveRAG, local and hosted models | Active; some features need credentials |
-| **Data and search** | Import, SQLite/FTS5 search, retrieval, behavioural statistics, deductions | Active; needs linked data |
-| **Hardware and design** | Device control, telemetry, relays, firmware builds, CAD, electronics, FEA | Active with supported hardware and local tools |
-| **Trading and simulation** | Backtests, paper trading, market analysis, portfolio and risk | Paper and backtest active; adapters need credentials; execution and settlement partly experimental |
-| **Apps and communication** | KliveCloud, mail, chat, Discord, games, workout tools, social posting | Mixed; OmniTube is experimental |
+| [KliveAPI](Docs/api-and-security.md) | HTTP and WebSocket surface, permissions, caching, telemetry | Active |
+| [OmniDefence](Docs/api-and-security.md#omnidefence) | Visitor classification, blocking, tarpit, honeypots | Active |
+| [KliveLLM](Docs/klivellm.md) | Model routing, call ledger, budgets, local models | Active |
+| [KliveRAG](Docs/agent-and-rag.md#kliverag--shared-retrieval) | Search across agent history, knowledge, docs and the web | Active |
+| [KliveAgent](Docs/agent-and-rag.md#kliveagent--the-platform-operator) | Operates the platform by chat, voice and Discord | Active |
+| [Demiurge](Docs/agent-and-rag.md#demiurge--the-long-running-task-force) | Agent teams on objectives that last weeks | Built; teams paused for now |
+| [Omniscience](Docs/omniscience.md) | Conversation archive, facts with evidence, people map | Active |
+| [OmniTrader](Omnipotent/Services/OmniTrader/README.md) | Terminal, research lab, paper and live execution | Active on paper; live venues need credentials |
+| [CS2 Arbitrage](Docs/cs2-arbitrage-bot.md) | Prices CS2 listings against real order books | Active |
+| [OmniBlox](Docs/omniblox.md) | Autonomous Roblox studio | Three games in production, none public yet |
+| [OmniTumblr](Docs/omnitumblr.md) | Runs Tumblr blogs, and learns what works | Active |
+| [OmniGram](Docs/omnigram.md) | The same for Instagram, on the official API | Built; no account connected yet |
+| [MemeScraper](Omnipotent/Services/MemeScraper) | Collects the media the publishers draw on | Active |
+| [Stratum](Omnipotent/Services/Stratum) | Parts, assemblies, electronics, firmware, FEA | Works with local tools installed |
+| [KliveTech](Omnipotent/Services/KliveTechHub) | Embedded devices, relays, telemetry | Active with hardware |
+| [KliveLink](Omnipotent/Services/KliveLink) | Remote agent for my other machines | Active |
+| [KliveGames](Omnipotent/Services/KliveGames) | Deploys and manages game servers | Active |
+| KliveCloud, KliveMail, KliveChat | File storage with access lists, mail, chat rooms | Active |
 
-Two of these reach past the software boundary and are worth a note:
+<details>
+<summary><strong>The other modules</strong></summary>
 
-**Stratum** treats hardware designs as revisioned artefacts — generating CadQuery geometry, checking
-part and assembly constraints, managing electronics files, building PlatformIO firmware, and running
-gmsh/CalculiX simulations with results persisted for review.
-([`StratumContractEngine`](Omnipotent/Services/Stratum/StratumContractEngine.cs),
-[`StratumGeometryVerifier`](Omnipotent/Services/Stratum/StratumGeometryVerifier.cs))
+Account registry, host control, tripwires, notifications, settings, port forwarding, reachability monitoring, dashboard statistics, the Discord bot and its AutoGoat add-on, browser management, workout tracking, KliveMultiTool, the Discord reader that feeds Omniscience, and OmniTube (experimental).
 
-**KliveTech** connects embedded devices directly or through a relay, decoding device actions, streaming
-binary telemetry, tracking device state and storing firmware.
-([`KliveTechHub`](Omnipotent/Services/KliveTechHub/KliveTechHub.cs),
-[`KliveTechStreamProtocol`](Omnipotent/Services/KliveTechHub/KliveTechStreamProtocol.cs))
+</details>
 
-Omniscience runs locally, importing linked data and producing aggregate behavioural statistics and
-deductions. Its v2 investigation workspace adds temporal analysis, evidence exports and a clearly
-labelled, era-aware Replica engine. [Architecture and feature guide →](Docs/omniscience.md)
-Public screenshots hide people and source data.
+## Measured
 
-## Screenshots
-
-These came from the live private dashboard and show aggregate data only. They omit chats, memories,
-project names, identities, device identifiers, file paths, account data, balances and error details.
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <a href="Docs/assets/readme/kliveagent-analytics.png"><img src="Docs/assets/readme/kliveagent-analytics.png" alt="KliveAgent 30-day statistics for tokens, script results, iterations, latency, and daily use"></a><br>
-      <sub><strong>KliveAgent, last 30 days.</strong> Usage, script results, iterations, latency and token counts. Conversations and memories are hidden.</sub>
-    </td>
-    <td width="50%" valign="top">
-      <a href="Docs/assets/readme/omnitrader-systems.png"><img src="Docs/assets/readme/omnitrader-systems.png" alt="OmniTrader status for its paper venue, sessions, market data, order flow, reconciliation, and controls"></a><br>
-      <sub><strong>OmniTrader system status.</strong> Health checks for the internal paper venue, sessions, market data, order flow, reconciliation and controls.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td colspan="2" valign="top">
-      <a href="Docs/assets/readme/omniscience-command-center.png"><img src="Docs/assets/readme/omniscience-command-center.png" alt="Omniscience aggregate deduction counts with people and source data hidden"></a><br>
-      <sub><strong>Omniscience.</strong> Aggregate deduction counts. People, source material, suggestions and individual records are hidden.</sub>
-    </td>
-  </tr>
-</table>
-
-## Code and test metrics
-
-Measured at commit `139b9b7` on 11 August 2026.
+Counted at commit `38516ca3` on 23 December 2026. Lines are non-empty lines of C#.
 
 | Measurement | Result |
 |---|---:|
-| Modules started by `Program.cs` | **31** |
-| `CreateAPIRoute(...)` registrations | **380 across 36 files** |
-| Main C# project | **506 files · 135,905 non-empty lines** |
-| Test source | **105 files · 1,129 xUnit `Fact`/`Theory` declarations** |
-| Tests run | **1,363 passed · 0 failed · 0 skipped** |
-| Solution build | **0 errors; 8 package warnings** |
-| Projects in the solution | **4** |
-| Git history | **936 commits; work began in 2024** |
+| Modules started by [`Program.cs`](Omnipotent/Program.cs) | **36** |
+| Main project | **385,170 lines in 1,246 files** |
+| Tests | **144,190 lines, 6,294 `Fact` and `Theory` declarations** |
+| Last recorded full run, at `e28e6c05` | **9,375 passed · 0 failed · 66 skipped** |
+| HTTP routes | **650+** (649 found by a text search that misses some) |
+| Permissions | **205, in 5 tiers** |
+| Commits | **1,621 since March 2024** |
+
+The full run was made shortly before Omniscience's first engine and its tests were deleted, so the next one will count fewer.
+
+## Build and test
 
 ```powershell
 dotnet build Omnipotent.sln --nologo --verbosity minimal
-$env:DOTNET_ROLL_FORWARD='Major'
+$env:DOTNET_ROLL_FORWARD='Major'   # only if the .NET 9 runtime isn't installed
 dotnet test Omnipotent.Tests/Omnipotent.Tests.csproj --no-build --no-restore
 ```
 
-Tests target `net9.0`. The measuring machine had only .NET 8 and 10 runtimes installed, so the run used
-major-version roll-forward; a .NET 9 runtime does not need it. The build printed eight package
-compatibility warnings and a non-fatal XGBoost `libxgboost.so already exists` message.
+This is a personal research project, published to be read. Running it takes Windows, private configuration, service credentials and some of the hardware. It hasn't had an external security review: read the [security posture](Docs/api-and-security.md#security-posture--read-this-before-deploying-anything) before deploying any of it.
 
-## Repository map
+## Find your way around
 
 | Area | Path |
 |---|---|
 | Startup | [`Omnipotent/Program.cs`](Omnipotent/Program.cs) |
-| Runtime and shared base class | [`Omnipotent/Service Manager/`](Omnipotent/Service%20Manager) |
+| Runtime and base class | [`Omnipotent/Service Manager/`](Omnipotent/Service%20Manager) |
 | Modules | [`Omnipotent/Services/`](Omnipotent/Services) |
+| Profiles, permissions, sessions | [`Omnipotent/Klives Management/`](Omnipotent/Klives%20Management) |
 | Tests | [`Omnipotent.Tests/`](Omnipotent.Tests) |
-| KliveLink client | [`KliveLink/`](KliveLink) |
 | Watchdog | [`OmnipotentProcessMonitor/`](OmnipotentProcessMonitor) |
-| Documentation | [`Docs/`](Docs) |
 
-## Built with
+**Built with** C# and .NET 9, SQLite with FTS5, WebSockets, Roslyn, Jint, ONNX Runtime, LLamaSharp, Docker, VNC, CadQuery, PlatformIO, gmsh and CalculiX. The dashboard is Nuxt 3, Vue 3 and TypeScript.
 
-- **Backend:** C# 13, .NET 9, `HttpListener`, SQLite, JSON/JSONL, WebSockets
-- **AI and search:** Microsoft.Extensions.AI, Roslyn, LLamaSharp, ONNX Runtime, local embeddings, SQLite FTS5/BM25, Tesseract
-- **Agent environments:** Docker, VNC, Python, file-based action logs
-- **Dashboard:** Nuxt 3, Vue 3, TypeScript
-- **Hardware and engineering:** Bluetooth, relay protocols, CadQuery, PlatformIO, gmsh, CalculiX
-- **Connected services:** Discord, mail, model providers, market data providers
-
-## Related repositories
-
-- [Klives Management Website](https://github.com/Klivess/Klives-Management-Website) — Nuxt 3 / Vue 3 dashboard
-- [KliveTech-Ecosystem](https://github.com/Klivess/KliveTech-Ecosystem) — Arduino/C++ library for connecting hardware devices
-- [HevySharp](https://github.com/Klivess/HevySharp) — .NET wrapper for the Hevy API
+**Related:** [Klives Management Website](https://github.com/Klivess/Klives-Management-Website), the dashboard · [KliveTech-Ecosystem](https://github.com/Klivess/KliveTech-Ecosystem), the Arduino/C++ device library · [HevySharp](https://github.com/Klivess/HevySharp), a .NET wrapper for the Hevy API

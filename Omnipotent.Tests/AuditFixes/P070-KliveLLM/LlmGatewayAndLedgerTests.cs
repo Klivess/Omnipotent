@@ -267,7 +267,7 @@ namespace Omnipotent.Tests.AuditFixes.P070KliveLLM
             var llm = Service(_ => Task.FromResult(Reply("no", "stop")), doc, router => router.Id != LlmRouterIds.OpenRouterFree);
             llm.ReplaceDataManager(manager);
             var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
-                llm.PlanCallAsync(new LlmCaller("Omniscience", "extraction"), forceFreeModel: true, toolSession: false));
+                llm.PlanCallAsync(new LlmCaller("OmniscienceV3", "background"), forceFreeModel: true, toolSession: false));
             Assert.Contains("free model is switched off", error.Message);
         }
 

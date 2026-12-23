@@ -272,6 +272,37 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
             return (row.Resent == 0 ? 1.0 : (double)row.Served / row.Resent, row.N);
         }
 
+        /// <summary>See <see cref="ILlmClient.AnswerTokensWithinCacheLife"/>.</summary>
+        public int? AnswerTokensWithinCacheLife(AIRouterWorkClass workClass) => client.AnswerTokensWithinCacheLife(workClass);
+
+        /// <summary>How long background work waits, after a provider stopped serving its cache, before it tries again.</summary>
+        internal static readonly TimeSpan ColdProviderPause = TimeSpan.FromMinutes(30);
+        /// <summary>Only questions over a large prompt say whether the provider's cache works, and only they cost much when it does not.</summary>
+        internal const int ColdProviderMinTokens = 20_000;
+        internal const int ColdProviderCalls = 3;
+
+        /// <summary>
+        /// Whether the provider has stopped serving its prefix cache: the last <see cref="ColdProviderCalls"/> questions that sent
+        /// a large prompt again got next to none of it back, the latest of them within <see cref="ColdProviderPause"/>. On the
+        /// afternoons of 21 and 22 Dec 2026 NVIDIA served nothing for nine hours and more, and every question over a context of
+        /// 400,000 tokens was prefilled whole. <see cref="ResentEfficiency"/> did not see it: at two minutes a question an hour
+        /// held fewer calls than it needs to judge. A provider that never reported a cached token (some report no cache figures at
+        /// all) has not stopped anything, and is not held. It ends by itself: once the pause has passed, the next questions try the provider again.
+        /// </summary>
+        public bool ProviderCacheOff(string? workClass = null)
+        {
+            using var c = intel.OpenRead();
+            var rows = c.Query(null, $"""
+                SELECT cached_tokens, MIN(resent_tokens, prompt_tokens), provider FROM llm_calls
+                WHERE at_ms >= $since AND outcome='ok' AND ($w IS NULL OR work_class=$w) AND resent_tokens >= {ColdProviderMinTokens}
+                ORDER BY at_ms DESC, call_id DESC LIMIT {ColdProviderCalls}
+                """, r => (Cached: r.GetInt64(0), Resent: r.GetInt64(1), Provider: r.IsDBNull(2) ? null : r.GetString(2)),
+                ("$since", clock.NowMs - (long)ColdProviderPause.TotalMilliseconds), ("$w", workClass)).ToList();
+            if (rows.Count < ColdProviderCalls || rows.Any(r => r.Cached >= 0.1 * r.Resent || r.Provider != rows[0].Provider)) return false;
+            return c.Scalar<long>(null, "SELECT EXISTS(SELECT 1 FROM llm_calls WHERE at_ms >= $since AND provider=$p AND cached_tokens > 0)",
+                ("$since", clock.NowMs - (long)TimeSpan.FromDays(14).TotalMilliseconds), ("$p", rows[0].Provider)) == 1;
+        }
+
         private Task LogAsync(LlmCall call, LlmRequest request, LlmResult r, CancellationToken ct) =>
             intel.WriteAsync((c, tx) => c.Exec(tx, """
                 INSERT INTO llm_calls(at_ms, module_id, purpose, job_id, model, provider, work_class, prompt_tokens, cached_tokens,
@@ -452,6 +483,7 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
         public bool ShouldPause()
         {
             if (llm.CircuitOpen || llm.HeldReason != null) return true;
+            if (llm.ProviderCacheOff(AIRouterWorkClass.Background.ToString())) return true;
             var (eff, n) = llm.ResentEfficiency(TimeSpan.FromHours(1), AIRouterWorkClass.Background.ToString());
             return n >= minSamples && eff < efficiencyFloor;
         }

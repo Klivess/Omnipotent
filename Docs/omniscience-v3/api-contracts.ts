@@ -345,6 +345,42 @@ export interface BundleListDto {
   bundles: BundleDto[];
 }
 
+export interface CaptureAccountAddRequest {
+  token: string;
+  label?: string | null;
+}
+
+export interface CaptureAccountAddedDto {
+  platformUserId?: string | null;
+  username?: string | null;
+}
+
+export interface CaptureAccountDoneDto {
+  sourceId: string;
+}
+
+export interface CaptureAccountDto {
+  sourceId: string;
+  platform: string;
+  label?: string | null;
+  username?: string | null;
+  platformUserId?: string | null;
+  status: string;
+  statusDetail?: string | null;
+  connected: boolean;
+  addedAtMs: number;
+  lastFullSyncAtMs?: number | null;
+  lastEventAtMs?: number | null;
+}
+
+export interface CaptureAccountListDto {
+  accounts: CaptureAccountDto[];
+}
+
+export interface CaptureAccountRequest {
+  sourceId: string;
+}
+
 export interface ChoiceDto {
   option: string;
   probability: number;
@@ -3294,7 +3330,7 @@ export interface UnmergeRequest {
   mergeId: number;
 }
 
-export type V3Phase = "Disabled" | "Starting" | "Ready" | "Failed" | "Stopping";
+export type V3Phase = "Starting" | "Ready" | "Failed" | "Stopping";
 
 export interface V3StatusDto {
   phase: V3Phase;

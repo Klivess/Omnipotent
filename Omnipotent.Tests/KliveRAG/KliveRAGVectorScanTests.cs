@@ -3,7 +3,6 @@ using System.Runtime.InteropServices;
 using Microsoft.Data.Sqlite;
 using Omnipotent.Benchmarks;
 using Omnipotent.Services.KliveRAG;
-using Omnipotent.Services.Omniscience.Replica;
 
 namespace Omnipotent.Tests.KliveRAG
 {

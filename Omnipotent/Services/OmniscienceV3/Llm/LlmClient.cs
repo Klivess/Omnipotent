@@ -15,6 +15,13 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
         /// KliveLLM's own policy, which lasts until Klives changes it.
         /// </summary>
         Task<string?> RefusalAsync(AIRouterWorkClass workClass, CancellationToken ct) => Task.FromResult<string?>(null);
+
+        /// <summary>
+        /// How many tokens an answer may run to and still leave the provider's prefix cache warm for the next question over
+        /// the same evidence, or null when the provider keeps a prefix long enough not to matter. A provider that drops a
+        /// prefix a minute or two after reading it drops it while a long answer is being written.
+        /// </summary>
+        int? AnswerTokensWithinCacheLife(AIRouterWorkClass workClass) => null;
     }
 
     /// <summary>Adapter over the live KliveLLM service (resolved lazily: it may start after Omniscience).</summary>
@@ -61,6 +68,8 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
             var (ok, reason) = await llm.CheckRouteAsync(CallerFor(workClass)).ConfigureAwait(false);
             return ok ? null : reason ?? "KliveLLM refuses these calls.";
         }
+
+        public int? AnswerTokensWithinCacheLife(AIRouterWorkClass workClass) => resolved?.AnswerTokensWithinPrefixLife(CallerFor(workClass));
 
         /// <summary>Ends a kept session. A session can only exist once a query resolved the service.</summary>
         public void EndSession(string sessionKey) => resolved?.EndGatewaySession(sessionKey);

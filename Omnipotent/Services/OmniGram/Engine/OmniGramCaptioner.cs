@@ -47,15 +47,19 @@ namespace Omnipotent.Services.OmniGram.Engine
             try
             {
                 llm.StartToolSession(sessionId, systemPrompt);
+                // As in OmniTumblr: pictures first and no time, so a caption asked for again is served from the cache.
                 if (jpegImages.Count > 0)
                     llm.AppendUserContentToToolSession(sessionId, userPrompt,
-                        jpegImages.Select(b => (b, "image/jpeg")).ToList(), keepRecentImages: Math.Max(1, jpegImages.Count), preservePromptPrefix: true);
+                        jpegImages.Select(b => (b, "image/jpeg")).ToList(), keepRecentImages: Math.Max(1, jpegImages.Count), preservePromptPrefix: true,
+                        stampReceipt: false, imagesFirst: true);
                 else
-                    llm.AppendUserMessageToToolSession(sessionId, userPrompt);
+                    llm.AppendCacheStableWakeSeedToToolSession(sessionId, userPrompt);
 
                 var response = await llm.QueryToolSessionAsync(sessionId, null!, maxTokensOverride: maxTokens,
                     modelOverride: string.IsNullOrWhiteSpace(model) ? null : model, cancellationToken: ct, thinkingOverride: "low",
-                    workClass: Omnipotent.Services.KliveLLM.AIRouterWorkClass.OneShot);
+                    workClass: Omnipotent.Services.KliveLLM.AIRouterWorkClass.OneShot,
+                    // Without this AIRouter thinks at its own default whatever level is asked for.
+                    honourThinkingOnAIRouter: true);
                 if (!response.Success)
                     throw new InvalidOperationException(string.IsNullOrWhiteSpace(response.ErrorMessage) ? "The language model call failed." : response.ErrorMessage);
                 return new CaptionModelReply { Text = response.Response ?? "", Model = response.Model };
@@ -123,7 +127,7 @@ namespace Omnipotent.Services.OmniGram.Engine
                 ct.ThrowIfCancellationRequested();
                 try
                 {
-                    var reply = await model.CompleteAsync(system, user, vision ? request.Frames : Array.Empty<byte[]>(), settings.Model, 800, ct);
+                    var reply = await model.CompleteAsync(system, user, vision ? request.Frames : Array.Empty<byte[]>(), settings.Model, 4_000, ct);
                     var parsed = ParseReply(reply.Text, settings);
                     string? rejected = parsed == null ? null : RejectionReason(parsed.Caption, request);
                     if (parsed != null && rejected == null)

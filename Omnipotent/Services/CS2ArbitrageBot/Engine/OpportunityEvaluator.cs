@@ -29,6 +29,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         /// <summary>Haircut on the Steam price for drift over the 7-day trade protection.</summary>
         public double SteamPriceHaircutPercent { get; set; } = 3;
 
+        /// <summary>Off, nothing is bought for, valued at or sold through the Steam Market.</summary>
+        public bool AllowSteamExit { get; set; } = true;
         public bool AllowRelistExit { get; set; } = true;
         public double RelistUndercutPercent { get; set; } = 3;
         public double RelistPriceHaircutPercent { get; set; } = 2;
@@ -241,6 +243,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         public static ExitEstimate EvaluateSteamExit(SteamOrderBook? book, int costPence, double conversionCoefficient, EvaluationSettings settings)
         {
             const ExitRoute route = ExitRoute.SteamMarket;
+            if (!settings.AllowSteamExit) return ExitEstimate.Unavailable(route, "Steam exit disabled");
             if (book == null) return ExitEstimate.Unavailable(route, "no Steam order book");
             if (!book.HasBuyOrders) return ExitEstimate.Unavailable(route, "no Steam buy orders");
             if (book.BuyOrderCount < settings.MinimumSteamBuyOrders) return ExitEstimate.Unavailable(route, $"only {book.BuyOrderCount} Steam buy orders");

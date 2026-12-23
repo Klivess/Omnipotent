@@ -4,7 +4,6 @@ using System.Text;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.Tokenizers;
 using Omnipotent.Services.KliveRAG;
-using Omnipotent.Services.Omniscience.Replica;
 
 namespace Omnipotent.Benchmarks;
 

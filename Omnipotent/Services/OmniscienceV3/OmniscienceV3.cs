@@ -12,32 +12,21 @@ using Omnipotent.Services.ServiceTools;
 namespace Omnipotent.Services.OmniscienceV3
 {
     /// <summary>
-    /// Omniscience v3, the rewrite of the personal-intelligence service (plan: indexed-baking-dahl).
-    /// <para>
-    /// During the rewrite it runs in shadow mode beside v2: it is registered always but stays idle unless
-    /// <c>OmniscienceV3_ShadowEnabled</c> is true; then it tails v2's database (no Discord gateways of its own), so
-    /// its outputs can be compared with v2's before cutover. Its routes live under <c>/omniscience/v3/</c> and its
-    /// data under <c>SavedData/Omniscience/v3/</c>.
-    /// </para>
+    /// Omniscience, the personal-intelligence service. This is its third engine; it replaced the first service on
+    /// 2026-12-23, of which only the Discord capture (<see cref="OmniscienceCapture.OmniscienceCapture"/>) is left: this
+    /// engine copies what that service writes every two minutes, and also hears KliveBot itself. Its routes live under
+    /// <c>/omniscience/v3/</c> and its data under <c>SavedData/Omniscience/v3/</c>.
     /// Boot is staged and supervised (F363): routes register first and answer an honest 503 with the current stage,
     /// then the stores open, then the kernel starts its modules. Shutdown runs in reverse (F362).
     /// </summary>
-    [OmniServiceTools("omniscience_v3", "Omniscience v3 (shadow mode beside v2): the rebuilt personal-intelligence engine. Engine state, jobs, modules and LLM usage.")]
-    [OmniToolGroup("engine", "Omniscience v3 engine: status, background jobs (list, inspect, retry, cancel), modules and LLM usage with cache efficiency.")]
-    [OmniToolGroup("tactics", "Omniscience v3 tactics: list what can be run on a selection of people, messages or other data, start runs and read their results.")]
+    [OmniServiceTools("omniscience_v3", "Omniscience, the personal-intelligence engine. Engine state, jobs, modules and LLM usage.")]
+    [OmniToolGroup("engine", "Omniscience engine: status, background jobs (list, inspect, retry, cancel), modules and LLM usage with cache efficiency.")]
+    [OmniToolGroup("tactics", "Omniscience tactics: list what can be run on a selection of people, messages or other data, start runs and read their results.")]
     public sealed class OmniscienceV3 : OmniService
     {
-        public const string ShadowEnabledSetting = "OmniscienceV3_ShadowEnabled";
-
         /// <summary>The folder that should hold v3's databases (a full local path, for example on a faster drive). The next start
         /// moves them there (<see cref="StoreLocation"/>). Empty (the default): they stay where they are.</summary>
         public const string StoresFolderSetting = "OmniscienceV3_StoresFolder";
-
-        /// <summary>
-        /// Whether v3 feeds KliveRAG's "omniscience" source instead of v2 (off in shadow mode; on at cutover). The engine that
-        /// does not feed it has its documents removed from the index (KliveRAG's <c>OmniscienceV3Connector</c>).
-        /// </summary>
-        public const string FeedsKliveRagSetting = "OmniscienceV3_FeedsKliveRag";
 
         private readonly V3Host host = new();
         private readonly RouteRegistrar registrar;
@@ -91,7 +80,7 @@ namespace Omnipotent.Services.OmniscienceV3
                 host.SetStage("Registering routes");
                 try
                 {
-                    await new V3Routes(host, registrar, Queries).RegisterAsync(stopping).ConfigureAwait(false);
+                    await new V3Routes(host, registrar, Queries, () => GetActiveServices().OfType<OmniscienceCapture.OmniscienceCapture>().FirstOrDefault()).RegisterAsync(stopping).ConfigureAwait(false);
                 }
                 catch
                 {
@@ -101,13 +90,6 @@ namespace Omnipotent.Services.OmniscienceV3
             }
 
             host.SetStage("Reading settings");
-            if (!await GetBoolOmniSetting(ShadowEnabledSetting, false).ConfigureAwait(false))
-            {
-                host.SetDisabled("Off: set OmniscienceV3_ShadowEnabled=true to run v3 in shadow mode beside v2.");
-                await ServiceLog("OmniscienceV3 is installed but off (OmniscienceV3_ShadowEnabled=false); its routes answer 503 'disabled'.").ConfigureAwait(false);
-                return;
-            }
-
             // The page shows the stage the start is in; the log keeps how long each one took, so a slow start can be read
             // afterwards (the status only ever says where it is now).
             var stageWatch = System.Diagnostics.Stopwatch.StartNew();
@@ -139,7 +121,7 @@ namespace Omnipotent.Services.OmniscienceV3
                 await runtime.DisposeAsync().ConfigureAwait(false);
                 return;
             }
-            await ServiceLog($"OmniscienceV3 ready in shadow mode: {runtime.Host.Modules.Count} module(s), {registrar.Registered.Count} route(s).").ConfigureAwait(false);
+            await ServiceLog($"OmniscienceV3 ready: {runtime.Host.Modules.Count} module(s), {registrar.Registered.Count} route(s).").ConfigureAwait(false);
         }
 
         /// <summary>What the person behind a run may read: KliveAgent works for Klives, a signed-in profile has its own permissions
@@ -162,7 +144,7 @@ namespace Omnipotent.Services.OmniscienceV3
             return ProductionModules.Create(new ProductionModuleInputs
             {
                 LegacyDatabase = () => Omnipotent.Data_Handling.OmniPaths.GetPath(Omnipotent.Data_Handling.OmniPaths.GlobalPaths.OmniscienceDbFile),
-                // Discord through the connection the KliveBot service already holds; v3 opens none of its own. Off until cutover.
+                // Discord through the connection the KliveBot service already holds; v3 opens none of its own.
                 DiscordFeed = new Ingest.Discord.KliveBotFeed(() => GetActiveServices().OfType<KliveBot_Discord.KliveBotDiscord>().FirstOrDefault()?.Client, owner),
                 KliveBotToken = ReadKliveBotTokenAsync,
                 OwnerDiscordUserId = owner,

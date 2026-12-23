@@ -1,8 +1,8 @@
 using Omnipotent.Logging;
 using Omnipotent.Service_Manager;
-using Omnipotent.Services.Omniscience;
-using Omnipotent.Services.Omniscience.Ingest;
-using Omnipotent.Services.Omniscience.Ingest.Discord;
+using Omnipotent.Services.OmniscienceCapture;
+using Omnipotent.Services.OmniscienceCapture.Ingest;
+using Omnipotent.Services.OmniscienceCapture.Ingest.Discord;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
@@ -11,7 +11,7 @@ using System.Net.WebSockets;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
-using OmniscienceService = Omnipotent.Services.Omniscience.Omniscience;
+using OmniscienceService = Omnipotent.Services.OmniscienceCapture.OmniscienceCapture;
 
 namespace Omnipotent.Tests.AuditFixes.F6Rest;
 
@@ -146,6 +146,9 @@ public sealed class DiscordGatewayCloseTests : IDisposable
         var source = ingester.LoadActiveSources().Single();
         Assert.Equal("unauth", source.Status);
         Assert.Contains("4004", source.LastStatusMessage);
+        var listed = Assert.Single(ingester.ListSources()); // the Sources page still shows it, without its token
+        Assert.Equal((source.SourceId, "mine", "unauth", (byte[]?)null), (listed.SourceId, listed.Label, listed.Status, listed.TokenEncrypted));
+        Assert.False(ingester.IsRunning(source.SourceId));
         Assert.Single(server.Identifies);
         await Assert.ThrowsAsync<InvalidOperationException>(() => ingester.RequestBackfillAsync(source.SourceId, CancellationToken.None));
         await ingester.StopAsync();

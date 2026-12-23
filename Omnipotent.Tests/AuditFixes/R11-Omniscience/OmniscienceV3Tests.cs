@@ -24,7 +24,7 @@ using Omnipotent.Tests.OmniscienceV3.WsC;
 using SkiaSharp;
 using static Omnipotent.Tests.Profiles.AccessEvaluatorTests;
 using ApiService = Omnipotent.Services.KliveAPI.KliveAPI;
-using LegacyDb = Omnipotent.Services.Omniscience.OmniscienceDb;
+using LegacyDb = Omnipotent.Services.OmniscienceCapture.OmniscienceDb;
 
 namespace Omnipotent.Tests.AuditFixes.R11Omniscience;
 

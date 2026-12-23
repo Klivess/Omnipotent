@@ -1,7 +1,6 @@
 using System.Text;
 using Microsoft.Data.Sqlite;
 using Omnipotent.Services.KliveRAG;
-using Omnipotent.Services.Omniscience.Replica;
 
 namespace Omnipotent.Benchmarks;
 

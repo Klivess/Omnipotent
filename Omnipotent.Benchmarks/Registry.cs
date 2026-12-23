@@ -33,8 +33,6 @@ public static class Registry
         () => new StewardArtifactDegradedLookupBenchmark(),
         () => new ExploreEnginePassBenchmark(),
         () => new OverviewPassBenchmark(),
-        () => new OmniscienceProfileTargetsBenchmark(),
-        () => new OmniscienceBriefingComposeBenchmark(),
         () => new MediaVisualSweepBenchmark(),
         () => new MediaVisualFewImagesSweepBenchmark(),
         () => new LinksScanBenchmark(),

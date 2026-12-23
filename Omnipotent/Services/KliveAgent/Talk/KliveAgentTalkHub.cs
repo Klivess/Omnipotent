@@ -13,9 +13,6 @@ internal interface ITalkListener
     /// <summary>Pinned thinking level for spoken turns (off/low/medium).</summary>
     string ThinkingLevel { get; }
 
-    /// <summary>Pinned model for the whole conversation, or null for the provider default.</summary>
-    string? ModelOverride { get; }
-
     /// <summary>Above this many context tokens the warm session is rebuilt rather than extended.</summary>
     int SessionMaxTokens { get; }
 

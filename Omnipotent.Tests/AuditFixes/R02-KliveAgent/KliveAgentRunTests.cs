@@ -22,6 +22,24 @@ public class KliveAgentRunTests
 
     private static string Id() => "r02-" + Guid.NewGuid().ToString("N");
 
+    // ── KliveLLM alone chooses the model ──
+
+    [Fact]
+    public async Task ARun_UsesKliveLLMsModel_AndStoredModelSettingsAreDeleted()
+    {
+        using var bench = await AgentBench.StartAsync("v1");
+        foreach (string setting in KliveAgentRunSettings.RetiredModelSettings)
+            await bench.SetFromEarlierRunAsync(setting, "other/model");
+
+        bench.Model.Say("Hello.");
+        await bench.Agent.RunDurableAsync("hello", Id(), "Klives", background: false).WaitAsync(Limit);
+        Assert.Equal("test/model", (string?)bench.Model.Last!["model"]);
+
+        await KliveAgentRunSettings.DeleteRetiredModelSettingsAsync(bench.Agent);
+        Assert.All(KliveAgentRunSettings.RetiredModelSettings, setting => Assert.False(bench.HasSetting(setting)));
+        Assert.True(bench.HasSetting("KliveAgent_Engine"));
+    }
+
     // ── I0501: talk attached to a conversation that is set to v2 ──
 
     private static (AgentBench Bench, string Conversation, string File, (string, object) Delete) Spoken(AgentBench bench)

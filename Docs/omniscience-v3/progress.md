@@ -8,11 +8,17 @@ Fix-by-fix status is in [traceability.md](traceability.md).
 > "no new Discord anti-detection work" constraint were removed. See [safety-removals.md](safety-removals.md). The v3
 > suite then passed 587 tests (6 skipped, 0 failed).
 
+> **2026-12-23, cutover:** v3 is the only Omniscience. `Services/Omniscience/` was deleted except for its Discord reader,
+> which lives on as `Services/OmniscienceCapture/`; `OmniscienceV3_ShadowEnabled` and `OmniscienceV3_FeedsKliveRag` are gone
+> (the engine always runs and always feeds KliveRAG); the website's pages moved from `/omniscience-v3` to `/omniscience`.
+> Klives chose to keep the account reader and to have alerts on the website only. The parity gates were not run.
+> [omniscience.md](../omniscience.md) describes what there is now; what follows is the record of how it was built.
+
 ## Ground rules (from the plan)
-- **Additive until cutover:**
+- **Additive until cutover (over since 2026-12-23):**
   - v3 lives in `Omnipotent/Services/OmniscienceV3/` with service name `OmniscienceV3`, routes under `/omniscience/v3/*` and data in `SavedData/Omniscience/v3/`.
   - The legacy `Services/Omniscience/` keeps running untouched until cutover (plan R8).
-- **Shadow mode:** v3 works only when `OmniscienceV3_ShadowEnabled=true`; it then tails the legacy DB and opens no Discord gateways. While the setting is off the service starts, registers its routes (they answer 503 "disabled") and does nothing else.
+- **Shadow mode (removed at cutover):** v3 worked only when `OmniscienceV3_ShadowEnabled=true`; it then tails the legacy DB and opens no Discord gateways. While the setting is off the service starts, registers its routes (they answer 503 "disabled") and does nothing else.
 - **Architecture rules (R4):**
   - no `DateTime.Now/UtcNow/Today` in v3 code outside `Temporal/SystemClock`;
   - no empty `catch {}`;
@@ -37,7 +43,7 @@ Since 2026-11-18 `master` contains the branch, with v3 switched off. Later v3 wo
 | 0 | Branch, docs, contracts | done |
 | 1 | Foundations: temporal ✓, storage ✓, kernel ✓, LLM gateway ✓, ML runtime ✓, policy ✓, API skeleton ✓, legacy importer ✓, synthetic corpus + perf harness ✓ | done (contracts to freeze) |
 | 2 | Workstreams WS-A ingest/media/faces, WS-B knowledge/deduction/inquiry, WS-C classification/analytics/read models/signals, WS-D replica, WS-E UI | built on every branch (2026-11-12) and merged into `omniscience-v3` (2026-11-13). Captions and visual search (WS-A) and the website pages for the WS-A/B/D routes followed on 2026-11-13/14. Not built: faces (WS-A: the face stack and its model files are still to be chosen) |
-| 3 | Integration, shadow run, parity gates, cutover | integration done on `omniscience-v3` ("Next" items 2 and 3): merged A → C → B → D, the open wiring done, X17, X48 and X50 built, KliveRAG fed by v3 behind a switch. On `master`, switched off, since 2026-11-18 ("Next" item 4). Shadow run, parity gates and cutover not started |
+| 3 | Integration, shadow run, parity gates, cutover | integration done on `omniscience-v3` ("Next" items 2 and 3): merged A → C → B → D, the open wiring done, X17, X48 and X50 built, KliveRAG fed by v3 behind a switch. On `master`, switched off, since 2026-11-18 ("Next" item 4). Shadow run from 2026-11-19; cutover 2026-12-23, without the parity gates |
 
 ## Log
 - 2026-11-06:
@@ -345,7 +351,7 @@ Since 2026-11-18 `master` contains the branch, with v3 switched off. Later v3 wo
      `Ml/UnicodeTextTests`, `Api/AnswerGuardTests`, one more in `WsC/MonitorsTests`, three more in the website's domain spec. Not checked on the
      server: the first start after the pull runs intel migration 3 over about a million job rows (two index builds
      and two scans; the engine says "Starting" until it is done).
-7. Still to do: faces (N1) and the image pivot X24; the shadow run on live data (`OmniscienceV3_ShadowEnabled=true` on the
+7. **Cutover done 2026-12-23** (see the top). As written before it: still to do: faces (N1) and the image pivot X24; the shadow run on live data (`OmniscienceV3_ShadowEnabled=true` on the
    server, once it has pulled and rebuilt); parity gates,
    Quality Lab gates, and cutover, which switches `OmniscienceV3_FeedsKliveRag` and
    `ingest.discord_bot.enabled` on; then the website branch. Smaller open items: the general search does not union

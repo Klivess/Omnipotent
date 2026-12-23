@@ -15,7 +15,7 @@ saving durable memories. Until 22 Nov 2026 those scripts were C#, compiled by Ro
 "Scripts are JavaScript" below for why that changed.
 
 Personality: sarcastic, witty, fiercely loyal to Klives; punchy answers, no walls of text.
-Access: gated to Klives (API routes require `KMPermissions.Klives`; Discord is owner-only).
+Access: API routes each name a `kliveagent.*` permission; Discord is owner-only.
 
 The key consequence: KliveAgent's "tools" are **arbitrary runtime scripts**, not only a fixed set of
 JSON-schema functions. That is a deliberately *more* powerful action surface — one composite
@@ -35,7 +35,7 @@ build context (system prompt + tools + history)
         │                          │
         ▼                          │
  model emits actions               │ append observations
- (KliveAgent: C# script blocks)    │
+ (KliveAgent: tools and scripts)   │
         │                          │
         ▼                          │
  harness executes them ────────────┘
@@ -83,9 +83,9 @@ budget. Persistent memory (`KliveAgentMemory`) gives cross-conversation recall v
 
 | Aspect | KliveAgent | Canonical coding agent |
 |---|---|---|
-| Action surface | Arbitrary runtime C# (Roslyn) over the live service graph | Fixed JSON-schema tools (read/edit/shell) |
+| Action surface | Native tools, and arbitrary runtime JavaScript (Jint) over the live service graph | Fixed JSON-schema tools (read/edit/shell) |
 | Purpose | Operate & orchestrate Omnipotent services | Edit files, run build/test, modify code |
-| Tool invocation | Model emits `{{{ C# }}}`; harness regex-parses & compiles | Provider returns structured `tool_calls` |
+| Tool invocation | Structured `tool_calls`; local models and prose replies use `{{{ }}}` blocks the harness parses | Provider returns structured `tool_calls` |
 | Loop | Think→Script→Observe; no fixed iteration cap, bounded by a per-run token/time budget + no-op/stall breakers | ReAct loop, usually bounded |
 | Memory of its own actions | Persisted + replayed into later turns; shared memory pool deduped on save, recency-ranked | Native via tool/assistant/tool-result messages |
 | Streaming | Token streaming implemented (SSE from the provider, surfaced to the UI) | Streamed |
@@ -554,7 +554,7 @@ ends, a thinking note says it is finished (client delegations have no completion
 | Prompt context | Memory and knowledge are fetched as soon as Klives pauses (`PrepareTalkTurnContextAsync`), before GPT-Live delegates. |
 | Prefill | Unchanged: one append-only tool session per spoken conversation (`TalkEpoch`), warmed when talk opens and when he starts speaking after a while, rebuilt when its compatibility key changes, it goes idle past the prefix lifetime, exceeds `KliveAgent_TalkSessionMaxTokens`, or a tool exchange is unfinished. |
 | Model slot | Unchanged: one AIRouter slot held back from background work while talking (`KliveAgent_TalkReserveSlot`). |
-| Reasoning | Unchanged: spoken turns pinned to `KliveAgent_TalkThinking` (default low) on `KliveAgent_TalkModel`. |
+| Reasoning | Unchanged: spoken turns pinned to `KliveAgent_TalkThinking` (default low), on the model KliveLLM routes the KliveAgent talk lane to. |
 
 **Session settings.** Voice `KliveAgent_LiveVoice` (a built-in such as `marin`, or a custom voice id; fixed per
 session, so a new voice is a new call). Standby after `KliveAgent_LiveIdleSeconds` of silence (default 20;

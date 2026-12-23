@@ -405,6 +405,9 @@ namespace Omnipotent.Services.KliveAgent
                 return;
             }
 
+            await KliveAgentRunSettings.DeleteRetiredModelSettingsAsync(this);
+            if (Superseded()) return;
+
             var enabled = await GetBoolOmniSetting("KliveAgent_Enabled", defaultValue: true);
             if (Superseded()) return;
             if (!enabled)

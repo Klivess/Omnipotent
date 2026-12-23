@@ -27,8 +27,6 @@ namespace Omnipotent.Services.OmniscienceV3.Api
         public const string Forbidden = "forbidden";
         public const string Conflict = "conflict";
         public const string Unavailable = "unavailable";
-        /// <summary>v3 is installed but <c>OmniscienceV3_ShadowEnabled</c> is off.</summary>
-        public const string Disabled = "disabled";
         /// <summary>v3 is still opening its stores and modules; the message names the stage.</summary>
         public const string Starting = "starting";
         /// <summary>v3 failed to start; the message says why and the service log has the details.</summary>

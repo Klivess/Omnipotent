@@ -36,8 +36,8 @@ Four registration forms, each permission-gated:
 Body caps are enforced as bytes arrive, not after: exceeding the limit throws
 `RequestBodyTooLargeException` mid-read rather than buffering the overrun first.
 
-**About 530 HTTP routes and a dozen WebSocket routes are registered this way**, gated by **164
-permissions** across 22 services — the surface is large because the modules are, not because any one
+**More than 650 HTTP routes and about a dozen WebSocket routes are registered this way**, gated by **205
+permissions** — the surface is large because the modules are, not because any one
 of them is.
 
 ## Permissions
@@ -230,22 +230,18 @@ creator's own. An item-level refusal answers `403 {error: "ItemAccessDenied", re
 
 ## Request pipeline
 
-```
-http.sys
-   │
-   ▼
-N concurrent accept loops        max(4, ProcessorCount)
-   │
-   ▼  Task.Run — hand off immediately
-thread pool (min 128)
-   │
-   ├─ resolve route + method
-   ├─ OmniDefence gate            fire-and-forget; never awaited
-   ├─ authenticate + permission check   one evaluator for HTTP, /batch and WebSockets
-   ├─ response cache lookup       dependency-versioned
-   ├─ read body                   buffered or streamed, capped
-   ├─ handler
-   └─ record statistics + telemetry trace + cache fill
+```mermaid
+flowchart TB
+    A["http.sys"] --> B["Accept loops<br/>max(4, ProcessorCount) at once"]
+    B -->|"Task.Run: handed off at once"| C["Thread pool, at least 128"]
+    C --> D["Resolve route and method"]
+    D --> E["OmniDefence gate<br/>its database writes are never awaited"]
+    E --> F["Authenticate, then check permission<br/>one evaluator for HTTP, /batch and WebSockets"]
+    F --> G{"In the response cache?"}
+    G -->|yes| K["Send"]
+    G -->|no| H["Read body<br/>buffered or streamed, capped"]
+    H --> I["Handler"] --> J["Fill the cache"] --> K
+    K --> L["Statistics and telemetry"]
 ```
 
 Two details in that path are load-bearing, and both were bugs first:
@@ -306,6 +302,10 @@ becomes visible as a shape in a chart rather than a vague feeling that things go
 statistics above: every request is traced stage by stage, aggregated into mergeable histograms at
 several resolutions, and served to the website's **API telemetry** page (`/administration/api-telemetry`).
 
+<a href="assets/readme/api-telemetry.png"><img src="assets/readme/api-telemetry.png" alt="API telemetry over 30 days, with one chart for each stage of a request" width="100%"></a>
+
+<sub>Thirty days of the live API, 23 December 2026.</sub>
+
 **Stages.** A `RequestTrace` is always "in" exactly one stage, and `Enter(stage)` charges the time
 since the last transition to the current one — so stages partition a request's lifetime with no gaps:
 
@@ -352,6 +352,12 @@ route exemplars have separate bounded background snapshot workers, so HTTP handl
 Asking for resolution the retained data no longer has returns a coarser bucket with `degraded: true`
 and a `note`. Routes (`system.api.telemetry.read`):
 `/KliveAPI/telemetry/{overview,routes,route,runtime,rum,weekly,health,live,traces,trace}`.
+
+## OmniDefence
+
+<a href="assets/readme/omnidefence-map.png"><img src="assets/readme/omnidefence-map.png" alt="A world map of visitors in seven days, coloured by class" width="100%"></a>
+
+<sub>Seven days of visitors by class, 23 December 2026. The owner's addresses are hidden.</sub>
 
 `OmniDefence` consumes the same request outcomes for abuse tracking. Its writes are deliberately
 never awaited on the request path — doing so once turned a background SQLite write into a
@@ -418,7 +424,7 @@ Specifically:
   ([`CertificateInstaller.cs`](../Omnipotent/Services/KliveAPI/CertificateInstaller.cs)); clients
   must trust the self-signed one explicitly. The server falls back to a self-signed one only when no
   Let's Encrypt certificate for the domain can be opened, neither the saved file nor one installed in Windows.
-- The owner can execute arbitrary C# in-process through KliveAgent, and the Tier-5 permissions reach
+- The owner can run arbitrary scripts in-process through KliveAgent, and the Tier-5 permissions reach
   the host (terminal, desktop control, settings, live money). Compromise of the owner's sign-in — or of
   a profile given those permissions — is compromise of the host, not just of the API.
 - Rate limiting is handled by `OmniDefence` (plus the per-IP sign-in throttle) and is tuned for a

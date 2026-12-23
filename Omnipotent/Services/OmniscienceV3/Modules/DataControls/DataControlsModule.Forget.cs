@@ -144,7 +144,7 @@ namespace Omnipotent.Services.OmniscienceV3.Modules.DataControls
             };
             if (files.Any(f => f.StartsWith(MediaPaths.LegacyPrefix, StringComparison.Ordinal)))
                 notes.Add("Some of their media files live in the old database's folder. v3 never changes that folder: those files stay on disk until the old database is retired.");
-            notes.Add("The old (v2) database itself is not changed by this. While it is still running beside v3, it still holds this person.");
+            notes.Add("The Discord reader's own database is not changed by this: it still holds this person's messages and goes on collecting them. They are not copied into Omniscience again.");
             return new ForgetPreviewDto(person, name, persons.Count, identities.Count, messages, inChats - theirsInChats, directChats.Count, attachments,
                 files.Count(f => !f.StartsWith(MediaPaths.LegacyPrefix, StringComparison.Ordinal)), files.Count(f => f.StartsWith(MediaPaths.LegacyPrefix, StringComparison.Ordinal)), reactions, events, facts,
                 includeDirectChats, level, token, expires, notes);

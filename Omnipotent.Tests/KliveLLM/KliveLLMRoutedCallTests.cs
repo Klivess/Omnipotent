@@ -47,6 +47,28 @@ namespace Omnipotent.Tests.KliveLLM
             }
         }
 
+        [Fact]
+        public async Task HowLongARouterKeepsAPrefix_IsReadBackFromTheLedger_AfterARestart()
+        {
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            // More than a page of calls: 600 sessions of two, 20 s apart (kept) or 200 s apart (lost).
+            for (int i = 0; i < 1_200; i++)
+            {
+                bool second = i % 2 == 1, slow = i / 2 % 2 == 1;
+                long started = now - 86_400_000 + i / 2 * 1_000L + (second ? (slow ? 200_000 : 20_000) : 0);
+                ledger.Enqueue(new LlmCallRecord
+                {
+                    Id = i + 1, Service = "Demiurge", Lane = "commander", SessionId = "s" + i / 2, Kind = "tool", Router = "short", CacheEpochTurn = second ? 2 : 1,
+                    StartedMs = started, EndedMs = started + 1_000, Outcome = LlmOutcome.Ok, CacheMetrics = true, PromptTokens = 50_000, CachedTokens = second && slow ? 0 : 49_000,
+                });
+            }
+            await ledger.FlushAsync();
+            var llm = new LlmService();
+            Assert.Null(llm.PrefixSurvival.GoneAfter("short"));
+            llm.SeedPrefixSurvival(ledger.Db);
+            Assert.Equal(TimeSpan.FromSeconds(180), llm.PrefixSurvival.GoneAfter("short"));
+        }
+
         private LlmService Service(LlmRoutingDocument doc, LlmService.LLMProvider provider = LlmService.LLMProvider.OpenRouter)
         {
             var http = new HttpClient(new Handler((request, body) =>
