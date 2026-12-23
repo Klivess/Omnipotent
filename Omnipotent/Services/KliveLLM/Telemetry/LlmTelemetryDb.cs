@@ -351,6 +351,8 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         private void StoreRouterHour(SqliteConnection conn, SqliteTransaction tx, long ts, string router, string json)
         {
             CreateRouterHours(conn, tx);
+            // The check at this run's start failed: this hour would hide from the next one what an older build wrote.
+            if (!routerHoursChecked) Execute(conn, tx, "DELETE FROM router_hours WHERE router = '';");
             LlmRouterHourCounts? counts = null;
             try { counts = CountsOf(ts, router, json); } catch (JsonException) { }
             if (counts is { } h && router.Length > 0) { PutRouterHour(conn, tx, h, replace: true); return; }

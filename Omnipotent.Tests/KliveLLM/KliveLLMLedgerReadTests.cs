@@ -238,6 +238,32 @@ namespace Omnipotent.Tests.KliveLLM
         }
 
         [Fact]
+        public void AStartThatCouldNotCheckTheCounts_LeavesThemForTheNextOneToFill()
+        {
+            var db = NewDb();
+            SeedOldBuild(db, 3, "alpha", "beta");
+            db.CheckRouterHours();
+            db.FillRouterHours(CancellationToken.None);
+            long next = ThisHour + Hour;
+            WriteAsOldBuild(db, next, "alpha");
+            WriteAsOldBuild(db, next, "beta");
+
+            // Finding the older build's hours, the check cannot empty the counts.
+            Sql(db, "CREATE TRIGGER stuck BEFORE DELETE ON router_hours BEGIN SELECT RAISE(ABORT, 'the disk is full'); END;");
+            var unchecked_ = new LlmTelemetryDb(DbPath);
+            Assert.ThrowsAny<SqliteException>(() => unchecked_.CheckRouterHours());
+            Sql(db, "DROP TRIGGER stuck;");
+            Write(unchecked_, (next + Hour, "alpha", HourJson(next + Hour)), (next + Hour, "beta", HourJson(next + Hour)));
+            Assert.Null(unchecked_.ReadRouterHours(NowMs - Day, NowMs));
+
+            // The newest hour is in both tables by now; the older build's is not.
+            var restarted = new LlmTelemetryDb(DbPath);
+            Assert.False(restarted.CheckRouterHours());
+            restarted.FillRouterHours(CancellationToken.None);
+            AssertInStep(restarted);
+        }
+
+        [Fact]
         public async Task HoursWrittenDuringTheFill_AreKept()
         {
             var db = NewDb();
