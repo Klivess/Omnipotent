@@ -35,6 +35,14 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
         public readonly ConcurrentQueue<FakeCall> Calls = new();
         public int ContextWindow { get; set; } = 260_000;
         public int MaxOutput { get; set; } = 16_384;
+        /// <summary>What a router with a short-lived cache reports (null: one that keeps a prefix long enough).</summary>
+        public int? AnswerTokens { get; set; }
+        /// <summary>Sessions whose prompt the provider has been sent: a rewound question still finds it in the cache.</summary>
+        private readonly ConcurrentDictionary<string, bool> sent = new(StringComparer.Ordinal);
+
+        /// <summary>The provider reports nothing served from its cache.</summary>
+        public bool Uncached { get; set; }
+        public int? AnswerTokensWithinCacheLife(AIRouterWorkClass workClass) => AnswerTokens;
 
         public sealed record FakeCall(string Purpose, string SessionKey, string SystemPrompt, string Prompt, string Question, int Seed, int TurnInSession, AIRouterWorkClass WorkClass);
 
@@ -108,7 +116,9 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
             if (json == null) return Task.FromResult(new LlmResult(false, null, null, LlmErrorKind.Refused, "refused", "stop", "fake-model", "fake", 100, 0, 0, 10, 1));
             lock (history) history.Add(json);
             int promptTokens = prompt.Length / 4;
-            return Task.FromResult(new LlmResult(true, json, json, LlmErrorKind.None, null, "stop", "fake-model", "fake", promptTokens, turn > 1 ? promptTokens : 0, json.Length / 4, prompt.Length, 1));
+            bool again = !sent.TryAdd(request.SessionKey, true);
+            if (Uncached) return Task.FromResult(new LlmResult(true, json, json, LlmErrorKind.None, null, "stop", "fake-model", "fake", promptTokens, 0, json.Length / 4, prompt.Length, 1));
+            return Task.FromResult(new LlmResult(true, json, json, LlmErrorKind.None, null, "stop", "fake-model", "fake", promptTokens, again ? promptTokens : 0, json.Length / 4, prompt.Length, 1));
         }
 
         public Task<ModelContextInfo> GetContextAsync(string? model, CancellationToken ct) =>
@@ -119,6 +129,7 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
             Ended.Enqueue(sessionKey);
             Journal.Enqueue(new JournalEntry(sessionKey, null, null, true));
             sessions.TryRemove(sessionKey, out _);
+            sent.TryRemove(sessionKey, out _);
         }
 
         /// <summary>Thrown by a handler to make the call fail as a provider outage would (a transient failure, not an answer).</summary>

@@ -249,6 +249,97 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
             Assert.Equal(Statements(300), Claims(h));
             Assert.True(Facts(h) >= 1);
         }
+        /// <summary>
+        /// A provider that keeps a prefix for a minute drops it while a two-minute answer is being written (NVIDIA, 19 to 23 Dec
+        /// 2026). There a slice's reading is asked in pieces short enough to finish in time; everything after the reading
+        /// still happens once per slice, and what is found is what one question finds.
+        /// </summary>
+        [Fact]
+        public async Task WhereTheCacheIsShortLived_AReadingIsAskedInPieces_AndTheSliceStaysOneUnit()
+        {
+            async Task<(int Readings, int Critics, long Claims, long Slices, List<(int First, int Last)> Ranges)> RunAsync(int? answerTokens)
+            {
+                await using var h = await KnowledgeHarness.StartAsync(Now);
+                Wire(h);
+                h.Llm.AnswerTokens = answerTokens;
+                await SeedAsync(h, 900);
+                var failures = await TurnAsync(h);
+                Assert.True(failures.Count == 0, string.Join("\n", failures));
+                var asks = ExtractAsks(h);
+                Assert.All(asks, a => { Assert.Equal(asks[0].SessionKey, a.SessionKey); Assert.Equal(Opening(asks[0]), Opening(a)); });
+                using var intel = h.Stores.Intel.OpenRead();
+                return (asks.Count, h.Llm.Requests.Count(r => r.Purpose == "deduction.extract" && IsCritic(r.Turns[^1].Content)), Claims(h),
+                    intel.Scalar<long>(null, "SELECT slices FROM kn_extraction_runs WHERE person_id='dee'"), asks.Select(a => FakeLlm.Focus(a.Turns[^1].Content)!.Value).ToList());
+            }
+
+            var whole = await RunAsync(null);
+            var pieces = await RunAsync(1_500);
+
+            Assert.True(pieces.Readings >= 2 * whole.Readings, $"{pieces.Readings} against {whole.Readings} readings");
+            Assert.Equal(whole.Critics, pieces.Critics);
+            Assert.Equal(whole.Slices, pieces.Slices);
+            Assert.Equal(Statements(900), whole.Claims);
+            Assert.Equal(whole.Claims, pieces.Claims);
+            // Every message is asked about once, in order.
+            Assert.Equal(1, pieces.Ranges[0].First);
+            for (int i = 1; i < pieces.Ranges.Count; i++) Assert.Equal(pieces.Ranges[i - 1].Last + 1, pieces.Ranges[i].First);
+            Assert.Equal(900, pieces.Ranges[^1].Last);
+        }
+
+        [Fact]
+        public async Task AnAnswerThatRunsAway_CostsOnlyItsOwnPiece()
+        {
+            await using var h = await KnowledgeHarness.StartAsync(Now);
+            Wire(h);
+            await SeedAsync(h, 900);
+            h.Llm.AnswerTokens = 1_500;
+            int n = 0;
+            h.Llm.Intercept = request => request.Purpose != "deduction.extract" || IsCritic(request.Turns[^1].Content) || ++n != 3 ? null
+                : new LlmResult(false, "", null, LlmErrorKind.Truncated, "cut off", "length", "fake-model", "fake", 9_000, 8_000, 4_500, 30_000, 1);
+
+            var failures = await TurnAsync(h);
+
+            Assert.True(failures.Count == 0, string.Join("\n", failures));
+            var asks = ExtractAsks(h);
+            // Twice what an answer may run to, and the room for thinking.
+            Assert.All(asks, a => Assert.Equal(3_000 + 1_500, a.MaxOutputTokens));
+            var r = asks.Select(a => FakeLlm.Focus(a.Turns[^1].Content)!.Value).ToList();
+            // The question that opens the context is a short one: its answer waits for the whole context to be read.
+            Assert.True(r[0].Last - r[0].First < r[1].Last - r[1].First);
+            // The third was cut off: its halves are asked, and nothing before it again.
+            Assert.Equal((r[2].First, r[2].Last), (r[3].First, r[4].Last));
+            Assert.Equal(r[3].Last + 1, r[4].First);
+            Assert.Equal(r[4].Last + 1, r[5].First);
+            Assert.Equal(Statements(900), Claims(h));
+            using var intel = h.Stores.Intel.OpenRead();
+            Assert.Equal(0L, intel.Scalar<long>(null, "SELECT COUNT(*) FROM kn_evidence_queue WHERE person_id='dee'"));
+        }
+
+        [Fact]
+        public async Task WhenTheProviderServesNothingFromItsCache_TheJobStopsAfterASlice_AndTheRestWaits()
+        {
+            await using var h = await KnowledgeHarness.StartAsync(Now);
+            Wire(h);
+            await SeedAsync(h, 900);
+            h.Llm.Uncached = true;
+            // It did serve from its cache before (a provider that reports no cache figures is never held).
+            using (var intel = h.Stores.Intel.OpenRead()) Assert.Equal(0L, intel.Scalar<long>(null, "SELECT COUNT(*) FROM llm_calls"));
+            await h.Stores.Intel.WriteAsync((c, tx) => c.Exec(tx, "INSERT INTO llm_calls(at_ms, module_id, purpose, provider, work_class, prompt_tokens, cached_tokens, outcome) VALUES($n, 'm', 'p', 'fake', 'Background', 1000, 900, 'ok')",
+                ("$n", h.Clock.NowMs - 3_600_000)), CancellationToken.None);
+
+            var failures = await TurnAsync(h);
+
+            Assert.True(failures.Count == 0, string.Join("\n", failures));
+            // The first question of a context is new to the provider; three more that got nothing back are what it takes to tell.
+            Assert.InRange(h.Llm.Requests.Count(r => r.Purpose is "deduction.extract" or "deduction.values"), 4, 9);
+            using (var intel = h.Stores.Intel.OpenRead())
+            {
+                Assert.Equal(1L, intel.Scalar<long>(null, "SELECT pending FROM kn_person_state WHERE person_id='dee'"));
+                Assert.True(intel.Scalar<long>(null, "SELECT COUNT(*) FROM kn_evidence_queue WHERE person_id='dee'") > 0);
+            }
+            Assert.InRange(Claims(h), 1, Statements(900) - 1);
+        }
+
         // ── the gateway's side of it ─────────────────────────────────────────────
 
         private sealed class ScriptedLlm : ILlmClient

@@ -64,6 +64,14 @@ already produced output. After repeated failures a per-lane circuit skips the ro
 15 min, one half-open probe), so later calls do not pay the retry chain first. A session whose router
 changes rotates its cache epoch (its prefix restarts once on the new router).
 
+**Prefix lifetimes**: providers keep a prefix for very different times (AIRouter 7 minutes and more, NVIDIA about one),
+counted from the start of the call that last read it. `RouterPrefixSurvival` learns each router's from the ledger's own
+calls (read back at start-up) and it is used in two places: a Demiurge session idle past the point where its router has
+dropped the prefix is re-seeded instead of sent again whole, and Omniscience's extraction asks one reading as several
+shorter questions when a whole answer would outlast the cache or half of the five minutes a request may take
+(`AnswerTokensWithinPrefixLife`); the question that opens a context is a quarter of that, as it also waits for the prefill. Omniscience's background
+lane also waits 30 minutes when a provider that did serve its cache stops doing so (`OmniLlm.ProviderCacheOff`).
+
 **Budgets**: daily and monthly, in USD or tokens, per service or lane (UTC days and months). At 80% the page
 flags it; at 100% the budget's action applies: `warn`, `fallback` (to a free or flat-fee fallback, refused
 if there is none) or `block`.

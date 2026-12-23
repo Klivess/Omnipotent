@@ -215,6 +215,38 @@ namespace Omnipotent.Tests.OmniscienceV3.Llm
         }
 
         [Fact]
+        public async Task TheBackgroundGate_HoldsAfterThreeLargeQuestionsServedNothing_AndTriesAgainByItself()
+        {
+            var fake = new FakeClient { Respond = (_, _) => FakeClient.Ok("x", prompt: 300_000, cached: 0) };
+            var llm = new OmniLlm(fake, stores.Intel, clock, new TokenEstimator());
+            string background = AIRouterWorkClass.Background.ToString();
+            using var s = llm.OpenSession("m", "p", "omniscience-bg-off", "system", Evidence, AIRouterWorkClass.Background);
+            // A provider that never reported a cached token may simply not report them: nothing is held for it.
+            for (int i = 0; i < 5; i++) await s.AskAsync("n" + i, null, 100, null, CancellationToken.None);
+            Assert.False(llm.ProviderCacheOff(background));
+            fake.Respond = (_, _) => FakeClient.Ok("x", prompt: 300_000, cached: 290_000);
+            await s.AskAsync("served", null, 100, null, CancellationToken.None);
+            fake.Respond = (_, _) => FakeClient.Ok("x", prompt: 300_000, cached: 0);
+            for (int i = 0; i < 2; i++) await s.AskAsync("q" + i, null, 100, null, CancellationToken.None);
+            Assert.False(llm.ProviderCacheOff(background));
+            await s.AskAsync("q3", null, 100, null, CancellationToken.None);
+            Assert.True(new LlmBackgroundGate(llm).ShouldPause());
+            Assert.False(llm.ProviderCacheOff(AIRouterWorkClass.Interactive.ToString()));
+
+            // One that was served ends it at once; so does time.
+            clock.Advance(TimeSpan.FromMinutes(1));
+            fake.Respond = (_, _) => FakeClient.Ok("x", prompt: 300_000, cached: 290_000);
+            await s.AskAsync("q4", null, 100, null, CancellationToken.None);
+            Assert.False(llm.ProviderCacheOff(background));
+            clock.Advance(TimeSpan.FromMinutes(1));
+            fake.Respond = (_, _) => FakeClient.Ok("x", prompt: 300_000, cached: 0);
+            for (int i = 0; i < 3; i++) await s.AskAsync("r" + i, null, 100, null, CancellationToken.None);
+            Assert.True(llm.ProviderCacheOff(background));
+            clock.Advance(OmniLlm.ColdProviderPause + TimeSpan.FromMinutes(1));
+            Assert.False(new LlmBackgroundGate(llm).ShouldPause());
+        }
+
+        [Fact]
         public async Task TheBackgroundGate_JudgesWhatWasSentASecondTime_NotEvidenceReadForTheFirstTime()
         {
             var fake = new FakeClient { Respond = (_, _) => FakeClient.Ok("x", prompt: 10_000, cached: 1_000) };

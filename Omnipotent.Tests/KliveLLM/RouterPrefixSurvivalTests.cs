@@ -1,0 +1,115 @@
+using Newtonsoft.Json.Linq;
+using Omnipotent.Services.KliveLLM;
+using Omnipotent.Services.KliveLLM.Telemetry;
+using Xunit.Abstractions;
+
+namespace Omnipotent.Tests.KliveLLM;
+
+/// <summary>How long each router keeps a prefix, learned from the calls themselves.</summary>
+public class RouterPrefixSurvivalTests
+{
+    private readonly ITestOutputHelper output;
+    public RouterPrefixSurvivalTests(ITestOutputHelper output) => this.output = output;
+
+    private static LlmCallRecord Call(string router, string session, int turn, double atSeconds, bool served, int completion = 100, int providerMs = 1_000) => new()
+    {
+        Router = router, SessionId = session, CacheEpochTurn = turn, StartedMs = (long)(atSeconds * 1000), Outcome = LlmOutcome.Ok, CacheMetrics = true,
+        PromptTokens = 100_000, CachedTokens = served ? 98_000 : 0, CompletionTokens = completion, ProviderMs = providerMs,
+    };
+
+    /// <summary>A served call, and the next one of its session <paramref name="gap"/> seconds later.</summary>
+    internal static void Pair(RouterPrefixSurvival meter, string router, string session, double gap, bool kept, bool firstServed = true)
+    {
+        meter.Observe(Call(router, session, 1, 0, firstServed));
+        meter.Observe(Call(router, session, 2, gap, kept));
+    }
+
+    private static RouterPrefixSurvival ShortLived()
+    {
+        var meter = new RouterPrefixSurvival();
+        for (int i = 0; i < 20; i++)
+        {
+            Pair(meter, "short", "a" + i, 20, kept: true);
+            Pair(meter, "short", "b" + i, 50, kept: true);
+            Pair(meter, "short", "c" + i, 80, kept: i % 2 == 0);
+            Pair(meter, "short", "d" + i, 200, kept: false);
+        }
+        return meter;
+    }
+
+    [Fact]
+    public void ALifetimeIsLearnedPerRouter()
+    {
+        var meter = ShortLived();
+        Assert.Equal(TimeSpan.FromSeconds(60), meter.KeptFor("short"));
+        Assert.Equal(TimeSpan.FromSeconds(180), meter.GoneAfter("short"));
+        Assert.Null(meter.KeptFor("other"));
+        Assert.Null(meter.GoneAfter("other"));
+        Assert.Null(meter.KeptFor(null));
+
+        // A router never seen to lose one sets no limit.
+        for (int i = 0; i < 20; i++) Pair(meter, "long", "l" + i, 200, kept: true);
+        Assert.Null(meter.KeptFor("long"));
+    }
+
+    [Fact]
+    public void AProviderThatServesNothing_TeachesNothingAboutItsLifetime()
+    {
+        var meter = ShortLived();
+        for (int i = 0; i < 300; i++) Pair(meter, "short", "o" + i, 20, kept: false, firstServed: false);
+        Assert.Equal(TimeSpan.FromSeconds(60), meter.KeptFor("short"));
+    }
+
+    [Fact]
+    public void WhatWasLearnedOfLongGaps_OutlivesThousandsOfShortOnes()
+    {
+        var meter = ShortLived();
+        for (int i = 0; i < 6_000; i++) Pair(meter, "short", "n" + i, 20, kept: true);
+        Assert.Equal(TimeSpan.FromSeconds(60), meter.KeptFor("short"));
+    }
+
+    [Fact]
+    public void AnAnswerMayRunAsLongAsThePrefixIsKept_AtThePaceOfTheRouter()
+    {
+        var meter = ShortLived();
+        Assert.Equal(1_920, meter.AnswerTokens("short")); // no pace known yet: 48 s at the assumed 40
+        for (int i = 0; i < 30; i++) meter.Observe(Call("short", "v" + i, 1, 0, true, completion: 5_000, providerMs: 100_000));
+        // 60 s, less a fifth, at 50 tokens a second.
+        Assert.Equal(2_400, meter.AnswerTokens("short"));
+        // A router that keeps a prefix for long is still bound by the time one request may take (half of five minutes).
+        Assert.Equal(6_000, meter.AnswerTokens("other"));
+        Assert.Null(meter.AnswerTokens(null));
+    }
+
+    [Fact]
+    public void AQuestionAskedAgainInOtherWords_BeginsWithTheSamePictures()
+    {
+        var llm = new global::Omnipotent.Services.KliveLLM.KliveLLM();
+        var sessions = (Dictionary<string, global::Omnipotent.Services.KliveLLM.KliveLLM.KliveLLMSession>)typeof(global::Omnipotent.Services.KliveLLM.KliveLLM)
+            .GetField("sessions", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(llm)!;
+        string Sent(string id, string words)
+        {
+            llm.StartToolSession(id, "system");
+            llm.AppendUserContentToToolSession(id, words, new List<(byte[], string)> { (new byte[] { 1, 2, 3 }, "image/jpeg") }, preservePromptPrefix: true, stampReceipt: false, imagesFirst: true);
+            return Newtonsoft.Json.JsonConvert.SerializeObject(sessions[id].structuredMessages);
+        }
+        string first = Sent("a", "Write the JSON now."), again = Sent("b", "Write the JSON now. Your previous reply could not be used.");
+        int same = first.Zip(again).TakeWhile(p => p.First == p.Second).Count();
+        Assert.True(same >= first.IndexOf("Write the JSON now.", StringComparison.Ordinal) + "Write the JSON now.".Length);
+        Assert.True(first.IndexOf("base64", StringComparison.Ordinal) < first.IndexOf("Write the JSON", StringComparison.Ordinal));
+    }
+
+    /// <summary>The live ledger, when a copy is given (pages of /klivellm/calls, which name two fields differently): what the meter makes of each router. Not run without one.</summary>
+    [Fact]
+    public void OnTheRealLedger()
+    {
+        string? dir = Environment.GetEnvironmentVariable("KLIVELLM_LEDGER_JSON");
+        if (string.IsNullOrEmpty(dir)) return;
+        var calls = Directory.GetFiles(dir, "calls_*.json").SelectMany(f => JToken.Parse(File.ReadAllText(f)) is JArray a ? a : new JArray())
+            .Select(j => { ((JObject)j).Remove("flags"); var c = j.ToObject<LlmCallRecord>()!; c.SessionId = (string?)j["session"]; c.CacheEpochTurn = (int?)j["epochTurn"] ?? 0; return c; }).OrderBy(c => c.EndedMs).ToList();
+        var meter = new RouterPrefixSurvival();
+        foreach (var c in calls) meter.Observe(c);
+        foreach (string router in calls.Select(c => c.Router).Distinct())
+            output.WriteLine($"{router}: kept {meter.KeptFor(router)?.TotalSeconds}, gone {meter.GoneAfter(router)?.TotalSeconds}, answer {meter.AnswerTokens(router)}");
+    }
+}

@@ -299,6 +299,26 @@ public class BriefContinuityTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public void ASession_IsJudgedByTheRouterThatServedIt()
+    {
+        var llm = new Llm();
+        Begin(llm);
+        var session = Session(llm);
+        session.lastUpdated = Now;
+        session.lastRouterId = "short";
+        // Nothing known about the router: the constant.
+        Assert.False(llm.PrefixIsGone(session, Now + TimeSpan.FromMinutes(6)));
+        for (int i = 0; i < 40; i++) RouterPrefixSurvivalTests.Pair(llm.PrefixSurvival, "short", "s" + i, i % 2 == 0 ? 20 : 200, kept: i % 2 == 0);
+        Assert.True(llm.PrefixIsGone(session, Now + TimeSpan.FromMinutes(6)));
+        Assert.False(llm.PrefixIsGone(session, Now + TimeSpan.FromMinutes(2)));
+        session.lastRouterId = "other";
+        Assert.False(llm.PrefixIsGone(session, Now + TimeSpan.FromMinutes(6)));
+        session.lastRouterId = "short";
+        session.briefState = null;
+        Assert.False(llm.PrefixIsGone(session, Now.AddHours(4)));
+    }
+
+    [Fact]
     public void PrefixIsDead_TracksTheEffectiveLimit_AndOnlyAppliesToBriefedSessions()
     {
         var llm = new Llm();

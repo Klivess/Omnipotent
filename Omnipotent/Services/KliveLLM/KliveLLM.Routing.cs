@@ -387,6 +387,7 @@ public partial class KliveLLM
 
     private void RecordCall(LlmCallTrace trace, LlmCallRecord record)
     {
+        PrefixSurvival.Observe(record);
         if (Ledger is { } ledger && record.Id != 0) ledger.End(trace, record);
         else Book(record);
     }
@@ -467,7 +468,6 @@ public partial class KliveLLM
     /// <summary>Tool sessions held per lane: how many, how many are still warm, and which router served each last.</summary>
     internal Dictionary<string, List<(string? Router, bool Warm, DateTime LastUpdated)>> SessionsByLane()
     {
-        var limit = EffectiveBriefIdleLimit();
         var now = DateTime.UtcNow;
         var result = new Dictionary<string, List<(string?, bool, DateTime)>>(StringComparer.OrdinalIgnoreCase);
         lock (sessions)
@@ -476,7 +476,7 @@ public partial class KliveLLM
             {
                 if (s.caller == null || s.structuredMessages.Count == 0) continue;
                 if (!result.TryGetValue(s.caller.Key, out var list)) result[s.caller.Key] = list = new();
-                list.Add((s.lastRouterId, now - s.lastUpdated <= limit, s.lastUpdated));
+                list.Add((s.lastRouterId, now - s.lastUpdated <= BriefIdleLimitOn(s.lastRouterId), s.lastUpdated));
             }
         }
         return result;
