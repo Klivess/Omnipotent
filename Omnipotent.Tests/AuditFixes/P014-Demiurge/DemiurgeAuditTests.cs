@@ -557,7 +557,7 @@ namespace Omnipotent.Tests.AuditFixes.P014_Demiurge
 
             // No KliveLLM here, so the wake fails at once and goes straight through its closing block.
             var run = (Task)typeof(StewardSubAgentRunner).GetMethod("ExecuteWakeAsync", Private)!.Invoke(svc.SubAgentRunner,
-                new object[] { steward, agent, "w-fin", lease.Generation, "go", new CancellationTokenSource() })!;
+                new object?[] { steward, agent, "w-fin", lease.Generation, "go", new CancellationTokenSource(), null })!;
             await run.WaitAsync(TimeSpan.FromSeconds(30));
 
             await redelivered.Task.WaitAsync(TimeSpan.FromSeconds(10));

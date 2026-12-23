@@ -2587,7 +2587,7 @@ namespace Omnipotent.Services.Demiurge
                 Files = Files,
                 Observables = Observables,
                 Stories = Stories,
-                StoryChanged = Story.Forget,
+                StoryChanged = id => Story?.Forget(id),
                 RuntimeState = RuntimeState,
                 ApprovalDedupe = Settings.Get(steward.StewardID).ApprovalDedupe,
                 PlanApprovalRequired = Settings.Get(steward.StewardID).PlanApprovalRequired,

@@ -267,8 +267,10 @@ public sealed class StewardStoryTests : IDisposable
         Assert.True(artifacts.GetRecord(steward.StewardID, shot)!.Kept);
     }
 
-    [Fact]
-    public async Task WholeStoryAndMapRowComeFromTheRealStores()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // plan approval is off by default, so most plans are the Steward's own decision
+    public async Task WholeStoryAndMapRowComeFromTheRealStores(bool planAdoptedWithoutApproval)
     {
         var store = new StewardStore(_ => { }, Path.Combine(root, "stewards.json"));
         var steward = store.CreateSteward("Mug shop", "Run a shop.", 100, 0, 0, 5);
@@ -302,8 +304,10 @@ public sealed class StewardStoryTests : IDisposable
         var plan = parent.GrandPlans.SubmitVersion(id, new GrandPlanContent
         {
             Mission = "Sell mugs.", Milestones = [new() { Title = "Open the shop" }, new() { Title = "Sell fifty" }], SuccessCriteria = [new() { Text = "Fifty sold" }],
-        }, "Open, then sell.", "", material: false, "w1");
-        parent.GrandPlans.MarkApproved(id, plan.Version, null, null);
+        }, "Open, then sell.", "", material: true, "w1");
+        Assert.Empty(parent.Story.Get(steward).Milestones);
+        if (planAdoptedWithoutApproval) parent.GrandPlans.Adopt(id, plan.Version, 1);
+        else parent.GrandPlans.MarkApproved(id, plan.Version, null, null);
         string first = parent.GrandPlans.GetCurrentApproved(id)!.Content!.Milestones[0].ID;
         parent.GrandPlans.UpdateMilestoneStatus(id, first, MilestoneStatus.Done, new PlanEvidence { Summary = "It opened.", EventSequence = 1 });
         string shot = parent.Artifacts.Save(id, Png, "image/png", "Desktop", agentID: "commander").ArtifactID;
