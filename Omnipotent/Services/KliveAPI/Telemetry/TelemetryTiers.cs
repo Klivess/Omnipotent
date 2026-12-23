@@ -284,20 +284,24 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
         /// <summary>
         /// Merges every series in [fromMs, toMs) at once: one pass, one aggregate per series.
         /// </summary>
-        public Dictionary<string, T> MergeAllSeries(long fromMs, long toMs, Func<string, bool>? include = null)
+        public Dictionary<string, T> MergeAllSeries(long fromMs, long toMs, Func<string, bool>? include = null) =>
+            MergeAllSeries(fromMs, toMs, _factory, _mergeInto, include);
+
+        /// <summary>The same pass into another aggregate, for callers that need only part of a bucket.</summary>
+        public Dictionary<string, TAcc> MergeAllSeries<TAcc>(long fromMs, long toMs, Func<TAcc> factory, Action<TAcc, T> mergeInto, Func<string, bool>? include)
         {
-            var result = new Dictionary<string, T>(StringComparer.Ordinal);
+            var result = new Dictionary<string, TAcc>(StringComparer.Ordinal);
             void Add(Dictionary<string, T> set)
             {
                 foreach (var (series, b) in set)
                 {
                     if (include != null && !include(series)) continue;
-                    if (!result.TryGetValue(series, out T? acc))
+                    if (!result.TryGetValue(series, out TAcc? acc))
                     {
-                        acc = _factory();
+                        acc = factory();
                         result[series] = acc;
                     }
-                    _mergeInto(acc, b);
+                    mergeInto(acc, b);
                 }
             }
             foreach (var (start, set) in _closed)
