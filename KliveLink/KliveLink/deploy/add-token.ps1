@@ -4,7 +4,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+$repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path
 $path = Join-Path $repo $TokenFile
 $dir = Split-Path $path -Parent
 New-Item -ItemType Directory -Force -Path $dir | Out-Null

@@ -10,8 +10,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
-$project = Join-Path $repo "KliveLink\KliveLink.csproj"
+$repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path
+$project = Join-Path $repo "KliveLink\KliveLink\KliveLink.csproj"
 $outPath = Join-Path $repo $Output
 
 Write-Host "Publishing $AssemblyName to $outPath" -ForegroundColor Cyan

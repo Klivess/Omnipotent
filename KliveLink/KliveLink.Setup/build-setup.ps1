@@ -7,7 +7,7 @@
 )
 
 $ErrorActionPreference = "Stop"
-$repo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $outPath = Join-Path $repo $Output
 New-Item -ItemType Directory -Force -Path $outPath | Out-Null
 
@@ -17,7 +17,7 @@ if (-not $vsPath) { $vsPath = "D:\VSIDE\Product" }
 $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars32.bat"
 if (-not (Test-Path $vcvars)) { throw "vcvars32.bat not found." }
 
-$source = Join-Path $repo "KliveLink.Setup"
+$source = Join-Path $repo "KliveLink\KliveLink.Setup"
 $setupExe = Join-Path $outPath "setup.exe"
 $setupCmd = "`"$vcvars`" >nul && cl /nologo /std:c++20 /EHsc /O2 /MT /utf-8 /DUNICODE /D_UNICODE `"$source\Setup.cpp`" /Fe:`"$setupExe`" /link /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup shell32.lib advapi32.lib user32.lib shlwapi.lib && mt.exe -manifest `"$source\setup.manifest`" -outputresource:`"$setupExe`";#1"
 cmd.exe /d /s /c $setupCmd

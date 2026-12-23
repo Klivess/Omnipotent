@@ -3,7 +3,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$repo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $outPath = Join-Path $repo $Output
 New-Item -ItemType Directory -Force -Path $outPath | Out-Null
 
@@ -13,7 +13,7 @@ if (-not $vsPath) { $vsPath = "D:\VSIDE\Product" }
 $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
 if (-not (Test-Path $vcvars)) { throw "vcvars64.bat not found." }
 
-$source = Join-Path $repo "KliveLink.InfectStub\Stub.cpp"
+$source = Join-Path $repo "KliveLink\KliveLink.InfectStub\Stub.cpp"
 $exe = Join-Path $outPath "InfectStub.exe"
 $cmd = "`"$vcvars`" >nul && cl /nologo /std:c++20 /EHsc /O2 /MT /utf-8 /DUNICODE /D_UNICODE `"$source`" /Fe:`"$exe`" /link /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup shell32.lib advapi32.lib user32.lib shlwapi.lib"
 cmd.exe /d /s /c $cmd

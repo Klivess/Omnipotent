@@ -4,8 +4,8 @@
 )
 
 $ErrorActionPreference = "Stop"
-$repo = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$native = Join-Path $repo "KliveLink.Native"
+$repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+$native = Join-Path $repo "KliveLink\KliveLink.Native"
 $outPath = Join-Path $repo $Output
 New-Item -ItemType Directory -Force -Path $outPath | Out-Null
 

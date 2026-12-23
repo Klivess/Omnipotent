@@ -123,7 +123,7 @@
 	</ItemGroup>
 
 	<ItemGroup>
-	  <ProjectReference Include="..\KliveLink.Contracts\KliveLink.Contracts.csproj" />
+	  <ProjectReference Include="..\KliveLink\KliveLink.Contracts\KliveLink.Contracts.csproj" />
 	</ItemGroup>
 
 	<!-- Two builds of BouncyCastle arrive with other packages and declare the same types. The old one (for Certes)
