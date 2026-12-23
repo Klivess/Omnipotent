@@ -151,6 +151,20 @@ namespace Omnipotent.Tests.OmniscienceV3.Ingest
         }
 
         [Fact]
+        public async Task ASweepThatFailsWhileQueueing_IsCompletedByTheNextOne()
+        {
+            await rt.Host.Settings.SetAsync(MediaModule.SweepBatchSetting, 10, "test");
+            var all = new List<string>();
+            for (int i = 0; i < 6; i++) all.Add(await AttachAsync("stored" + i, "u-ada", Picture(i)));
+            await rt.Stores.Intel.WriteAsync((c, tx) => { c.Exec(tx, $"CREATE TRIGGER refuse BEFORE INSERT ON jobs WHEN NEW.subject_id='{all[3]}' BEGIN SELECT RAISE(ABORT, 'refused'); END"); });
+            await Assert.ThrowsAnyAsync<Exception>(() => SweepAsync(MediaModule.ModuleId, MediaModule.SweepKind, Lane.Io));
+
+            await rt.Stores.Intel.WriteAsync((c, tx) => { c.Exec(tx, "DROP TRIGGER refuse"); });
+            await SweepAsync(MediaModule.ModuleId, MediaModule.SweepKind, Lane.Io);
+            Assert.Equal(all.Order(StringComparer.Ordinal), Queued(MediaModule.ModuleId).Select(q => q.Subject).Order(StringComparer.Ordinal));
+        }
+
+        [Fact]
         public async Task TheCaptionSweep_TakesThePeopleWhoComeFirst_APageAtATime_AndStopsWhenEnoughWaits()
         {
             await rt.Host.Settings.SetAsync(MediaCaptionModule.SweepBatchSetting, 3, "test");

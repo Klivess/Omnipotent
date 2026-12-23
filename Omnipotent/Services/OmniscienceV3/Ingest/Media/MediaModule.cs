@@ -211,13 +211,18 @@ CREATE INDEX ix_media_objects_state ON media_objects(state) WHERE state <> 'ok';
                 using (var c = Context.Stores.Intel.OpenRead())
                     known = c.QueryIn(null, "SELECT sha256 FROM media_objects WHERE sha256 IN ({keys})", page.Select(p => p.Sha).ToList(), r => r.GetString(0))
                         .ToHashSet(StringComparer.Ordinal);
+                var jobs = new List<JobRequest>();
+                string reached = sweepCursor;
                 foreach (var (sha, attachmentId) in page)
                 {
-                    sweepCursor = sha;
+                    reached = sha;
                     if (known.Contains(sha)) continue;
-                    await Context.Jobs.EnqueueAsync(Job(ProbeKind, "attachment", attachmentId, priority: 150, lane: Lane.Cpu), ct).ConfigureAwait(false);
+                    jobs.Add(Job(ProbeKind, "attachment", attachmentId, priority: 150, lane: Lane.Cpu));
                     if (++probes >= budget) break;
                 }
+                await Context.Jobs.EnqueueManyAsync(jobs, ct).ConfigureAwait(false);
+                // Moved once they are queued: a sweep that fails before that offers them again.
+                sweepCursor = reached;
                 if (page.Count < 500)
                 {
                     sweepCursor = "";
@@ -239,11 +244,11 @@ CREATE INDEX ix_media_objects_state ON media_objects(state) WHERE state <> 'ok';
                         SELECT attachment_id FROM attachments INDEXED BY ix_attachments_pending
                         WHERE download_state <> 'done' AND download_state='pending' ORDER BY rowid DESC LIMIT $n
                         """, r => r.GetString(0), ("$n", budget));
-                foreach (var id in pending)
+                foreach (var batch in pending.Chunk(JobQueue.EnqueueBatch))
                 {
                     if (clock.Spent) break;
-                    await Context.Jobs.EnqueueAsync(Job(DownloadKind, "attachment", id, priority: 160), ct).ConfigureAwait(false);
-                    if (++downloads % 200 == 0) await job.ReportProgressAsync(new { stage = "downloads", probesQueued = probes, downloadsQueued = downloads }).ConfigureAwait(false);
+                    await Context.Jobs.EnqueueManyAsync(batch.Select(id => Job(DownloadKind, "attachment", id, priority: 160)).ToList(), ct).ConfigureAwait(false);
+                    if ((downloads += batch.Length) % 200 == 0) await job.ReportProgressAsync(new { stage = "downloads", probesQueued = probes, downloadsQueued = downloads }).ConfigureAwait(false);
                 }
             }
             return new { probesQueued = probes, downloadsQueued = downloads };

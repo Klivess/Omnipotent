@@ -191,14 +191,19 @@ CREATE TABLE media_text(
                     await job.ReportProgressAsync(new { stage = "priority", pages, queued }).ConfigureAwait(false);
                     var page = Page(priorityCursor, images, sound);
                     var read = Read(page.Where(p => p.Author != null && authors.ContainsKey(p.Author)).ToList(), ocrVersion, speechModel);
+                    var jobs = new List<JobRequest>();
+                    string reached = priorityCursor;
                     foreach (var (id, author, _, _) in page)
                     {
-                        priorityCursor = id;
+                        reached = id;
                         if (author == null || !authors.TryGetValue(author, out int priority) || read.Contains(id)) continue;
-                        await Context.Jobs.EnqueueAsync(Job(ExtractKind, "attachment", id, priority: priority), ct).ConfigureAwait(false);
+                        jobs.Add(Job(ExtractKind, "attachment", id, priority: priority));
                         first++;
                         if (++queued >= budget) break;
                     }
+                    await Context.Jobs.EnqueueManyAsync(jobs, ct).ConfigureAwait(false);
+                    // Moved once they are queued: a sweep that fails before that offers them again.
+                    priorityCursor = reached;
                     bool walked = page.Count < PageSize && (page.Count == 0 || priorityCursor == page[^1].Id);
                     if (walked) { priorityDoneKey = key; priorityCursor = ""; break; }
                     // Otherwise the budget ran out, or the page was full: the next sweep (or page) resumes from the cursor.
@@ -220,13 +225,17 @@ CREATE TABLE media_text(
                 if (page.Count > 0)
                 {
                     var read = Read(page, ocrVersion, speechModel);
+                    var jobs = new List<JobRequest>();
+                    string reached = sweepCursor;
                     foreach (var (id, _, _, _) in page)
                     {
-                        sweepCursor = id;
+                        reached = id;
                         if (read.Contains(id)) continue;
-                        await Context.Jobs.EnqueueAsync(Job(ExtractKind, "attachment", id, priority: BacklogPriority), ct).ConfigureAwait(false);
+                        jobs.Add(Job(ExtractKind, "attachment", id, priority: BacklogPriority));
                         if (++queued >= budget) break;
                     }
+                    await Context.Jobs.EnqueueManyAsync(jobs, ct).ConfigureAwait(false);
+                    sweepCursor = reached;
                 }
                 // A budget that ran out part-way down the last page leaves the rest of it to the next sweep.
                 if (page.Count < PageSize && (page.Count == 0 || sweepCursor == page[^1].Id))

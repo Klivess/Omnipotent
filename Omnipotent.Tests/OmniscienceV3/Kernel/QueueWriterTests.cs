@@ -77,6 +77,55 @@ namespace Omnipotent.Tests.OmniscienceV3.Kernel
         }
 
         [Fact]
+        public async Task ManyJobsAtOnce_AreTheJobsThatOneAtATimeMakes_InAFewWrites()
+        {
+            JobRequest Ask(string module, int i) => new()
+            {
+                ModuleId = module, Kind = "probe", SubjectKind = "attachment", SubjectId = "a" + i, DedupeKey = i % 7 == 0 ? null : "key-" + module + i,
+                Priority = 100 + i % 3, Lane = i % 2 == 0 ? Lane.Io : Lane.Cpu, NotBeforeMs = i % 5 == 0 ? today + Day : 0, MaxAttempts = 1 + i % 4, PayloadJson = "{\"i\":" + i + "}", RunId = i % 2 == 0 ? "r" : null,
+            };
+            List<string> Rows(string sql, string module)
+            {
+                using var c = stores.Intel.OpenRead();
+                return c.Query(null, sql, r => string.Join("|", Enumerable.Range(0, r.FieldCount).Select(i => r.IsDBNull(i) ? "-" : r.GetValue(i).ToString())), ("$m", module));
+            }
+            // 450 requests with twenty asked for twice, and one whose key a live job of another priority holds already.
+            var numbers = Enumerable.Range(0, 450).Select(i => i % 430).ToList();
+            foreach (string module in new[] { "one", "many" }) await queue.EnqueueAsync(Ask(module, 8) with { Priority = 900 });
+            int woken = 0;
+            queue.JobEnqueued += _ => Interlocked.Increment(ref woken);
+
+            foreach (int n in numbers) await queue.EnqueueAsync(Ask("one", n));
+            int wokenByOne = Interlocked.Exchange(ref woken, 0);
+            await queue.EnqueueManyAsync(numbers.Select(n => Ask("many", n)).ToList());
+
+            const string Jobs = "SELECT kind, subject_kind, subject_id, priority, lane, state, attempts, max_attempts, not_before_ms, payload_json, created_at_ms, run_id FROM jobs WHERE module_id=$m ORDER BY job_id";
+            Assert.Equal(Rows(Jobs, "one"), Rows(Jobs, "many"));
+            const string Counts = "SELECT lane, state, n FROM job_counts WHERE module_id=$m ORDER BY lane, state";
+            Assert.NotEmpty(Rows(Counts, "many"));
+            Assert.Equal(Rows(Counts, "one"), Rows(Counts, "many"));
+            Assert.Equal(wokenByOne, woken);
+        }
+
+        [Fact]
+        public async Task ManyJobs_ThatFailPartWay_KeepWholeBatches_AndAskingAgainAddsOnlyTheRest()
+        {
+            var asked = Enumerable.Range(0, JobQueue.EnqueueBatch + 50).Select(i => new JobRequest { ModuleId = "m", Kind = "k", SubjectId = "s" + i, DedupeKey = "k" + i }).ToList();
+            await stores.Intel.WriteAsync((c, tx) => { c.Exec(tx, $"CREATE TRIGGER refuse BEFORE INSERT ON jobs WHEN NEW.subject_id='s{JobQueue.EnqueueBatch + 20}' BEGIN SELECT RAISE(ABORT, 'refused'); END"); });
+            await Assert.ThrowsAnyAsync<Exception>(() => queue.EnqueueManyAsync(asked));
+            Assert.Equal(JobQueue.EnqueueBatch, Count(JobStates.Queued));
+
+            await stores.Intel.WriteAsync((c, tx) => { c.Exec(tx, "DROP TRIGGER refuse"); });
+            await queue.EnqueueManyAsync(asked);
+            Assert.Equal(asked.Count, Count(JobStates.Queued));
+            Assert.Equal(asked.Count, Counted(JobStates.Queued));
+
+            // A request that is not valid is refused before anything is written.
+            await Assert.ThrowsAnyAsync<ArgumentException>(() => queue.EnqueueManyAsync(new[] { asked[0] with { DedupeKey = "new" }, asked[1] with { MaxAttempts = 0 } }));
+            Assert.Equal(asked.Count, Count(JobStates.Queued));
+        }
+
+        [Fact]
         public async Task FinishedJobsPastTheirTime_GoAFewAtATime_OldestFirst_AndTheLookStopsWhereNothingIsOldEnough()
         {
             (JobQueue.PruneBatch, JobQueue.PruneBatches) = (50, 2);
