@@ -40,5 +40,10 @@ public static class Registry
         () => new RollupIdleDrainBenchmark(),
         () => new OmniBloxOverviewBenchmark(),
         () => new LogMessageBenchmark(),
+        () => new RuntimeSamplerBenchmark(),
+        () => new V3IdleKernelPassBenchmark(),
+        () => new V3EmptyLeaseBenchmark(),
+        () => new V3JobStartBenchmark(told: true),
+        () => new V3JobStartBenchmark(told: false),
     ];
 }
