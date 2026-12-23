@@ -116,7 +116,7 @@ namespace Omnipotent.Services.OmniDefence
             }
         }
 
-        public object Status()
+        public object Status(bool showError = true)
         {
             lock (gate)
             {
@@ -137,7 +137,7 @@ namespace Omnipotent.Services.OmniDefence
                     steps = new Dictionary<string, long>(stepMs),
                     // Where a step's time went, for the steps that can say.
                     details = new Dictionary<string, string>(stepDetail),
-                    error,
+                    error = error == null || showError ? error : OmniDefence.FailedForMost,
                 };
             }
         }

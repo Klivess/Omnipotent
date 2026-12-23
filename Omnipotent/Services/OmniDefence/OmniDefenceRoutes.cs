@@ -120,7 +120,7 @@ namespace Omnipotent.Services.OmniDefence
             await parent.CreateRouteAsync("/omnidefence/overview/status", async req =>
             {
                 CacheDeps.MarkUncacheable("OmniDefence overview build status");
-                await req.ReturnResponse(JsonConvert.SerializeObject(parent.OverviewStatus()), "application/json");
+                await req.ReturnResponse(JsonConvert.SerializeObject(parent.OverviewStatus(req.Can(OmniDefencePerms.SettingsManage))), "application/json");
             }, HttpMethod.Get, OmniDefencePerms.OverviewView, duringStartup: true);
 
             // Requests filtered query

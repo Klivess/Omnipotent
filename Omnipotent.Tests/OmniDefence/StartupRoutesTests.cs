@@ -76,7 +76,8 @@ public sealed class StartupRoutesTests : IAsyncLifetime
             var (status, body, headers) = await CallAsync(path, owner, route.method);
             Assert.True(status == HttpStatusCode.ServiceUnavailable, $"{path} answered {(int)status}");
             Assert.False(body!.Value<bool>("ready"));
-            Assert.False(string.IsNullOrEmpty(body.Value<string>("stage")));
+            if (route.permission?.Kind == PermissionKind.Public) Assert.Equal("{\"ready\":false}", body.ToString(Newtonsoft.Json.Formatting.None));
+            else Assert.False(string.IsNullOrEmpty(body.Value<string>("stage")));
             // The page takes either of these to mean that the start has failed.
             Assert.Null(body["error"]);
             Assert.Null(body["failed"]);
@@ -96,7 +97,7 @@ public sealed class StartupRoutesTests : IAsyncLifetime
         Assert.Equal("opening the database", body["startup"]!.Value<string>("step"));
         Assert.Equal("opening the database", (await CallAsync("/omnidefence/overview", viewer)).Body!.Value<string>("stage"));
         // A route anyone may call does not say what the server is doing.
-        Assert.Equal("starting", (await CallAsync("/omnidefence/fp/nonce", null)).Body!.Value<string>("stage"));
+        Assert.Equal("{\"ready\":false}", (await CallAsync("/omnidefence/fp/nonce", null)).Body!.ToString(Newtonsoft.Json.Formatting.None));
 
         opening.SetResult();
         await step;
@@ -132,6 +133,18 @@ public sealed class StartupRoutesTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task AnEarlierStartEndingLast_DoesNotCloseTheRoutesAgain()
+    {
+        await FinishStartAsync();
+        var overtaken = new IpThreatTracker(store);
+
+        defence.OpenRoutes(overtaken);
+
+        Assert.True(defence.RoutesOpen);
+        Assert.Equal(HttpStatusCode.OK, (await CallAsync("/omnidefence/events", owner)).Status);
+    }
+
+    [Fact]
     public async Task ADatabaseThatDoesNotOpen_IsAFailedStart_NotALoadingOne()
     {
         // A folder where the file should be.
@@ -144,18 +157,17 @@ public sealed class StartupRoutesTests : IAsyncLifetime
         Assert.False(body!.Value<bool>("ready"));
         Assert.True(body.Value<bool>("failed"));
         Assert.Equal("opening the database", body.Value<string>("stage"));
-        Assert.Equal(failure.Message, body.Value<string>("error"));
+        Assert.Equal(DefenceService.FailedForMost, body.Value<string>("error"));
+        Assert.Equal(failure.Message, (await CallAsync("/omnidefence/overview", owner)).Body!.Value<string>("error"));
         Assert.False(headers.Contains("Retry-After"));
 
         var startup = (await CallAsync("/omnidefence/overview/status", viewer)).Body!["startup"]!;
         Assert.False(startup.Value<bool>("ready"));
-        Assert.Equal(failure.Message, startup.Value<string>("error"));
+        Assert.Equal(DefenceService.FailedForMost, startup.Value<string>("error"));
+        Assert.Equal(failure.Message, (await CallAsync("/omnidefence/overview/status", owner)).Body!["startup"]!.Value<string>("error"));
 
-        // Anyone may call this one: that it failed, not why or where.
-        var open = (await CallAsync("/omnidefence/fp/nonce", null)).Body!;
-        Assert.True(open.Value<bool>("failed"));
-        Assert.Equal("starting", open.Value<string>("stage"));
-        Assert.Equal("OmniDefence failed to start.", open.Value<string>("error"));
+        // Anyone may call this one: it does not say that the defence is down.
+        Assert.Equal("{\"ready\":false}", (await CallAsync("/omnidefence/fp/nonce", null)).Body!.ToString(Newtonsoft.Json.Formatting.None));
     }
 
     [Fact]

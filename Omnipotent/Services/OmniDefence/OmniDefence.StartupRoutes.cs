@@ -25,7 +25,13 @@ namespace Omnipotent.Services.OmniDefence
 
         internal bool RoutesOpen => readyRecords is { } records && ReferenceEquals(records, tracker);
 
-        internal void OpenRoutes(IpThreatTracker records) => readyRecords = records;
+        /// <summary>Under the lock that swaps the records: a start that a later one has overtaken must not take its place here.</summary>
+        internal void OpenRoutes(IpThreatTracker records)
+        {
+            lock (heldLock) if (ReferenceEquals(records, tracker)) readyRecords = records;
+        }
+
+        internal const string FailedForMost = "OmniDefence failed to start. The reason is in its log.";
 
         private void CloseRoutes() => readyRecords = null;
 
@@ -61,7 +67,8 @@ namespace Omnipotent.Services.OmniDefence
             return routeApi;
         }
 
-        /// <summary><paramref name="anyone"/>: a route without a permission says neither the step nor the error.</summary>
+        /// <summary><paramref name="anyone"/>: a route without a permission says only that it is not available, never that
+        /// the defence is loading or down.</summary>
         private Func<KliveAPI.KliveAPI.UserRequest, Task> GuardUntilReady(Func<KliveAPI.KliveAPI.UserRequest, Task> handler, bool anyone) => async req =>
         {
             if (RoutesOpen)
@@ -72,7 +79,12 @@ namespace Omnipotent.Services.OmniDefence
 
             CacheDeps.MarkUncacheable("OmniDefence has not finished starting");
             var (step, seconds, error) = startup.Progress();
-            string stage = anyone || step.Length == 0 ? "starting" : step;
+            if (anyone)
+            {
+                await req.ReturnResponse("{\"ready\":false}", "application/json", new NameValueCollection { ["Retry-After"] = "5" }, HttpStatusCode.ServiceUnavailable);
+                return;
+            }
+            string stage = step.Length == 0 ? "starting" : step;
             if (error != null)
             {
                 // 503 like the rest of the start, because the page reads the body of a 503 only. No
@@ -82,7 +94,7 @@ namespace Omnipotent.Services.OmniDefence
                     ready = false,
                     failed = true,
                     stage,
-                    error = anyone ? "OmniDefence failed to start." : error,
+                    error = req.Can(OmniDefencePerms.SettingsManage) ? error : FailedForMost,
                 }), "application/json", null, HttpStatusCode.ServiceUnavailable);
                 return;
             }

@@ -76,14 +76,15 @@ namespace Omnipotent.Services.OmniDefence
         /// <summary>The overview builder names each step as it starts it, so a stalled build can say where it is.</summary>
         internal void OverviewStep(string step) => overviewSnapshot?.ReportStep(step);
         /// <summary>How the overview build is going. Answers whether or not an overview exists.</summary>
-        internal object OverviewStatus() => new
+        /// <param name="showError">Whether to show why a start failed: the text can name files on the server.</param>
+        internal object OverviewStatus(bool showError) => new
         {
             overview = overviewSnapshot?.Status(),
             auditQueue = store?.PendingAuditRows ?? 0,
             auditRowsDropped = store?.DroppedAuditRows ?? 0,
             readPoolTimeouts = store?.ReadPoolTimeouts ?? 0,
             // How long the last start took, step by step, or how far this one is.
-            startup = startup.Status(),
+            startup = startup.Status(showError),
             // The pass that follows start-up: which audit rows it read to link IPs to profiles.
             profileLinks = profileLinkStatus,
         };
