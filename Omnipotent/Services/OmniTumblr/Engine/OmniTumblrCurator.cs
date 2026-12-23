@@ -499,8 +499,17 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             string user = BuildScreenUserPrompt(post, tag, now, picture != null, video);
             try
             {
-                var reply = await model.CompleteAsync(system, user, picture == null ? Array.Empty<byte[]>() : new[] { picture }, view.Strategy.Ai.Model, 400, ct);
+                var pictures = picture == null ? Array.Empty<byte[]>() : new[] { picture };
+                var budget = ReplyBudget.Screening;
+                var reply = await model.CompleteAsync(system, user, pictures, view.Strategy.Ai.Model, budget, ct);
                 var parsed = ParseVerdict(reply.Text);
+                if (parsed == null && reply.CutOff)
+                {
+                    budget = budget.AfterCutOff();
+                    reply = await model.CompleteAsync(system, user, pictures, view.Strategy.Ai.Model, budget, ct);
+                    parsed = ParseVerdict(reply.Text);
+                    if (parsed == null && reply.CutOff) log($"OmniTumblr curator: the screening reply was cut off twice, the second time at {budget.MaxTokens} tokens.");
+                }
                 if (parsed == null) return null;
                 return new Verdict(parsed.Value.Ok, parsed.Value.Reason, hasPicture ? picture != null && !video : true, unseen, previewPath);
             }
@@ -575,7 +584,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         internal static (bool Ok, string Reason)? ParseVerdict(string? raw)
         {
             if (string.IsNullOrWhiteSpace(raw)) return null;
-            string text = Regex.Replace(raw, "<think>.*?</think>", "", RegexOptions.Singleline | RegexOptions.IgnoreCase).Trim();
+            string text = OmniTumblrCaptioner.StripThinking(raw);
             int start = text.IndexOf('{');
             int end = text.LastIndexOf('}');
             if (start < 0 || end <= start) return null;
