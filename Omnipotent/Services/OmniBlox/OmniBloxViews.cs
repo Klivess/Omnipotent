@@ -30,6 +30,7 @@ namespace Omnipotent.Services.OmniBlox
         /// <summary>A switched-on harvester that has added nothing for this long is stuck, not resting.</summary>
         internal static readonly TimeSpan HarvesterIdleAlert = TimeSpan.FromHours(24);
 
+        /// <summary>One game's card. Lists give it a <see cref="GameDossier.WithoutHistory"/> copy, so nothing that copy drops may be used here.</summary>
         public static object GameSummary(StudioContext ctx, GameDossier g)
         {
             var checklist = StageGates.Checklist(g, ctx);
@@ -86,14 +87,17 @@ namespace Omnipotent.Services.OmniBlox
             };
         }
 
-        public static object Overview(StudioContext ctx, StudioStatus status)
+        public static object Overview(StudioContext ctx, StudioStatus status) => Overview(ctx, status, wholeCopies: false);
+
+        /// <param name="wholeCopies">Copies everything, for the test that both give the same overview: it fails when this starts to read something the smaller copies leave out.</param>
+        internal static object Overview(StudioContext ctx, StudioStatus status, bool wholeCopies)
         {
             var now = ctx.Clock();
             var (games, tasks, events, studio, lessons) = ctx.Store.Read(s => (
-                s.Games.Values.Select(OmniBloxStore.Clone).ToList(),
+                s.Games.Values.Select(g => OmniBloxStore.Clone(wholeCopies ? g : g.WithoutHistory())).ToList(),
                 s.Studio.OwnerTasks.Where(t => t.Status == OwnerTaskStatus.Open).Select(OmniBloxStore.Clone).ToList(),
                 s.Events.TakeLast(40).Reverse().Select(OmniBloxStore.Clone).ToList(),
-                OmniBloxStore.Clone(s.Studio),
+                OmniBloxStore.Clone(wholeCopies ? s.Studio : s.Studio.WithoutLists()),
                 s.Playbook.Count));
             string today = now.ToString("yyyy-MM-dd");
             string weekAgo = now.AddDays(-7).ToString("yyyy-MM-dd");
@@ -226,7 +230,7 @@ namespace Omnipotent.Services.OmniBlox
 
         public static object Games(StudioContext ctx)
         {
-            var games = ctx.Store.Read(s => s.Games.Values.OrderByDescending(g => g.CreatedUtc).Select(OmniBloxStore.Clone).ToList());
+            var games = ctx.Store.Read(s => s.Games.Values.OrderByDescending(g => g.CreatedUtc).Select(g => OmniBloxStore.Clone(g.WithoutHistory())).ToList());
             return new { Games = games.Select(g => GameSummary(ctx, g)).ToList() };
         }
 

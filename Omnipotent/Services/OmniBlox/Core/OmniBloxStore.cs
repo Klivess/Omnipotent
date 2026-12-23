@@ -157,7 +157,7 @@ namespace Omnipotent.Services.OmniBlox.Core
 
         /// <summary>A detached deep copy, safe to use outside the lock.</summary>
         public static T Clone<T>(T value) =>
-            JsonConvert.DeserializeObject<T>(JsonConvert.SerializeObject(value, JsonSettings), JsonSettings)!;
+            JsonConvert.DeserializeObject<T>(JsonConvert.SerializeObject(value, Formatting.None, JsonSettings), JsonSettings)!;
 
         internal void MarkDirty(string key) => dirty.Add(key);
 

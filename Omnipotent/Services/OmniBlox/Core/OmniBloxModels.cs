@@ -114,6 +114,25 @@ namespace Omnipotent.Services.OmniBlox.Core
         [JsonIgnore]
         public bool InProduction => Stage is GameStage.Research or GameStage.Build or GameStage.Test or GameStage.Launch;
 
+        /// <summary>
+        /// The dossier without the histories a summary never shows (all but the newest cycle, decisions, facts…), which
+        /// are most of its size. It shares the rest with this one: clone it before the store lock is let go. A view that
+        /// starts to use one of these lists must take it off here.
+        /// </summary>
+        internal GameDossier WithoutHistory()
+        {
+            var copy = (GameDossier)MemberwiseClone();
+            copy.Cycles = Cycles.TakeLast(1).ToList();
+            copy.Decisions = new();
+            copy.KeyFacts = new();
+            copy.Research = new();
+            copy.Maintenance = new();
+            copy.PostMortems = new();
+            copy.DroppedProducts = new();
+            copy.Playtest = new();
+            return copy;
+        }
+
         public const int MaxCycleReports = 80;
         public const int MaxKeyFacts = 40;
         public const int MaxKeyFactLength = 600;
@@ -962,6 +981,16 @@ namespace Omnipotent.Services.OmniBlox.Core
         /// owner switched away from (the old key may still reach them, but they are not where games should go now).
         /// </summary>
         public List<long> RetiredExperiences { get; set; } = new();
+
+        /// <summary>The state without the lists the overview does not take from it (owner tasks are never deleted, so theirs only grows). Shares the rest: clone it under the store lock.</summary>
+        internal StudioState WithoutLists()
+        {
+            var copy = (StudioState)MemberwiseClone();
+            copy.OwnerTasks = new();
+            copy.LicensedAudio = new();
+            copy.Chores = new();
+            return copy;
+        }
     }
 
     /// <summary>Roblox's own description of an API key (Open Cloud introspection), never the key itself.</summary>
