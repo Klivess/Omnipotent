@@ -85,9 +85,11 @@ public class BriefContinuityTests(ITestOutputHelper output)
         Begin(llm);
         Assert.False(Begin(llm, system: "NEW ASSIGNMENT").Continued);
         var tools = new List<HFWrapper.HFTool>();
-        string first = StewardPromptContinuity.CompatibilityKey("provider", new[] { "route" }, tools, null);
+        string first = StewardPromptContinuity.CompatibilityKey("provider", "model", tools);
+        // A model changed on the KliveLLM page starts a fresh session: the old one's prefix is not in its cache.
+        Assert.NotEqual(first, StewardPromptContinuity.CompatibilityKey("provider", "other-model", tools));
         tools.Add(new() { function = new() { name = "new-tool", description = "changed" } });
-        Assert.NotEqual(first, StewardPromptContinuity.CompatibilityKey("provider", new[] { "route" }, tools, null));
+        Assert.NotEqual(first, StewardPromptContinuity.CompatibilityKey("provider", "model", tools));
     }
 
     [Fact]

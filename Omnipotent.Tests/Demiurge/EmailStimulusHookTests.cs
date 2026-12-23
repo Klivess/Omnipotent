@@ -52,9 +52,7 @@ namespace Omnipotent.Tests.Demiurge
             var delivered = new List<StimulusEnvelope>();
             // Empty criterion -> triage confirms without a model call (the fake is never invoked).
             var triage = new StimulusAgent(
-                (_, prompt, routes) => throw new InvalidOperationException("triage must not run on an empty criterion"),
-                _ => ((IReadOnlyList<string>)new[] { "free" },
-                    (IReadOnlyList<string>)Array.Empty<string>()),
+                (_, _) => throw new InvalidOperationException("triage must not run on an empty criterion"),
                 _ => { });
             var bus = new StimulusBus(hooks, queue, triage, log, store, _ => { });
             bus.DeliverToAgent = env =>

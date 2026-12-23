@@ -255,8 +255,7 @@ namespace Omnipotent.Tests.Demiurge
             var hooks = new StimulusHookStore(log);
             var queue = new StimulusQueue(_ => { });
             var store = new StewardStore(_ => { });
-            var triage = new StimulusAgent((_, _) => Task.FromResult<string?>("CONFIRM: relevant"),
-                _ => ("free", "fallback"), _ => { });
+            var triage = new StimulusAgent((_, _) => Task.FromResult<string?>("CONFIRM: relevant"), _ => { });
             var bus = new StimulusBus(hooks, queue, triage, log, store, _ => { });
             string stewardID = "stimulus_corr_" + Guid.NewGuid().ToString("N");
             store.CreateSteward("correlation", "verify correlation", 1, 0, 0, 1, stewardID);
@@ -286,8 +285,7 @@ namespace Omnipotent.Tests.Demiurge
 
     public class StimulusAgentTests
     {
-        private static StimulusAgent Agent(Func<string, IReadOnlyList<string>, Task<string?>> query) =>
-            new(query, _ => ("free-model", "fallback-model"), _ => { });
+        private static StimulusAgent Agent(Func<string, string, Task<string?>> query) => new(query, _ => { });
 
         private static StimulusEnvelope Env(string payload) => new() { SourceKind = "email", Payload = payload };
 
@@ -332,71 +330,23 @@ namespace Omnipotent.Tests.Demiurge
         }
 
         [Fact]
-        public async Task PreferredAndFallbackRoutes_ArePassedAsOneOrderedListToOpenRouter()
+        public async Task Triage_AsksOnce_ForTheStewardOfTheEvent()
         {
-            // Fallback now lives at the OpenRouter level: the agent makes ONE call handing the whole
-            // ordered route list (preferred first, then fallback) to the provider, which steps down
-            // internally. It must not loop model-by-model itself.
-            int calls = 0;
-            IReadOnlyList<string>? seen = null;
-            var agent = Agent((_, routes) =>
-            {
-                calls++;
-                seen = routes;
-                return Task.FromResult<string?>("CONFIRM: provider handled routing");
-            });
+            // Fallback routers are KliveLLM's business: the agent must not loop over models itself.
+            var asked = new List<string>();
+            var agent = Agent((stewardID, _) => { asked.Add(stewardID); return Task.FromResult<string?>(null); });
+            var env = Env("x");
+            env.StewardID = "steward-1";
 
-            var r = await agent.EvaluateAsync(Env("x"), "some criterion");
+            var r = await agent.EvaluateAsync(env, "some criterion");
 
+            Assert.Equal(new[] { "steward-1" }, asked);
             Assert.True(r.Confirmed);
-            Assert.Equal(1, calls); // one call — OpenRouter, not the agent, does the fallback
-            Assert.Equal(new[] { "free-model", "fallback-model" }, seen);
+            Assert.False(r.Evaluated);
         }
 
         [Fact]
-        public async Task OrderedRouteLists_ArePassedInExactOrder_DedupedAcrossPreferredAndFallback()
-        {
-            var calls = new List<IReadOnlyList<string>>();
-            var agent = new StimulusAgent(
-                (_, _, routes) =>
-                {
-                    calls.Add(routes);
-                    return Task.FromResult<string?>("CONFIRM: provider routed it");
-                },
-                _ => ((IReadOnlyList<string>)new[] { "free-1", "free-2" },
-                    (IReadOnlyList<string>)new[] { "free-2", "paid-1", "unused" }),
-                _ => { });
-
-            var result = await agent.EvaluateAsync(Env("x"), "criterion");
-
-            Assert.True(result.Confirmed);
-            var passed = Assert.Single(calls);
-            // Preferred then fallback, in order, with duplicates removed ("free-2" appears once).
-            Assert.Equal(new[] { "free-1", "free-2", "paid-1", "unused" }, passed);
-        }
-
-        [Fact]
-        public async Task TriageRouteChain_UsesOnePrimaryAndAtMostThreeFallbacks()
-        {
-            IReadOnlyList<string>? seen = null;
-            var agent = new StimulusAgent(
-                (_, _, routes) =>
-                {
-                    seen = routes;
-                    return Task.FromResult<string?>("CONFIRM: provider routed it");
-                },
-                _ => ((IReadOnlyList<string>)new[] { "free-1", "free-2", "free-3" },
-                    (IReadOnlyList<string>)new[] { "paid-1", "paid-2" }),
-                _ => { });
-
-            var result = await agent.EvaluateAsync(Env("x"), "criterion");
-
-            Assert.True(result.Confirmed);
-            Assert.Equal(new[] { "free-1", "free-2", "free-3", "paid-1" }, seen);
-        }
-
-        [Fact]
-        public async Task BothModelsFail_FailsOpen()
+        public async Task ModelFails_FailsOpen()
         {
             var agent = Agent((_, _) => throw new Exception("down"));
             var r = await agent.EvaluateAsync(Env("x"), "criterion");
@@ -414,7 +364,7 @@ namespace Omnipotent.Tests.Demiurge
             var hooks = new StimulusHookStore(log);
             var queue = new StimulusQueue(_ => { });
             var store = new StewardStore(_ => { });
-            var triage = new StimulusAgent((_, _) => Task.FromResult<string?>("CONFIRM: x"), _ => ("free", "fallback"), _ => { });
+            var triage = new StimulusAgent((_, _) => Task.FromResult<string?>("CONFIRM: x"), _ => { });
             var bus = new StimulusBus(hooks, queue, triage, log, store, _ => { });
             var mgr = new StimulusAdapterManager(bus, hooks, _ => { });
             if (withMailSource) mgr.MailSource = _ => new ActionDisposable(() => { });
@@ -499,7 +449,7 @@ namespace Omnipotent.Tests.Demiurge
             string uniqueFilter = "urgent-" + Guid.NewGuid().ToString("N");
             int matchingTriageCalls = 0;
             string? promptSeen = null;
-            var triage = new StimulusAgent((_, prompt, _) =>
+            var triage = new StimulusAgent((_, prompt) =>
             {
                 if (prompt.Contains(uniqueFilter, StringComparison.Ordinal))
                 {
@@ -507,8 +457,7 @@ namespace Omnipotent.Tests.Demiurge
                     promptSeen = prompt;
                 }
                 return Task.FromResult<string?>("REJECT: literal absent");
-            }, _ => ((IReadOnlyList<string>)new[] { "free" },
-                (IReadOnlyList<string>)Array.Empty<string>()), _ => { });
+            }, _ => { });
             var bus = new StimulusBus(hooks, queue, triage, log, stewards, _ => { });
             var manager = new StimulusAdapterManager(bus, hooks, _ => { });
             Func<InboundDiscordStimulus, Task>? inbound = null;

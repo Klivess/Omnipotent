@@ -14,9 +14,8 @@ namespace Omnipotent.Services.Demiurge
     }
 
     /// <summary>
-    /// Capability tiers per design doc §6.1. A tier controls both model routing
-    /// (OmniSetting maps tier → model) and tool gating (computer control requires
-    /// video-tier perception; text tier gets scripts/HTTP/files only).
+    /// Capability tiers per design doc §6.1. A tier decides which tools and which perception an agent
+    /// gets (see StewardTierRouter), not its model: KliveLLM's routing picks that for every tier alike.
     /// </summary>
     public enum StewardAgentTier
     {

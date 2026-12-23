@@ -1,9 +1,8 @@
 namespace Omnipotent.Services.Demiurge
 {
     /// <summary>
-    /// Maps a capability tier to (a) the model that serves it and (b) the tools it may use
-    /// (§6.1). Model routing now reads from PER-STEWARD settings (StewardSettingsStore), not
-    /// OmniSettings — every Steward owns its own price/model list. Tool gating is a static table:
+    /// Maps a capability tier to the tools it may use (§6.1). The model is not a tier's business: every
+    /// worker runs on what KliveLLM routes Demiurge's sub-agents to. Tool gating is a static table:
     /// every tier owns a desktop; text workers operate it through structured OCR/DOM tools while
     /// image-capable workers also receive the complete pixel/coordinate surface.
     /// </summary>
@@ -15,13 +14,6 @@ namespace Omnipotent.Services.Demiurge
         {
             this.settings = settings;
         }
-
-        public string GetModelForTier(string stewardID, StewardAgentTier tier) => settings.Get(stewardID).ModelForTier(tier);
-        public string GetCommanderModel(string stewardID) => settings.Get(stewardID).CommanderModel;
-        public string GetUtilityModel(string stewardID) => settings.Get(stewardID).UtilityModel;
-        public IReadOnlyList<string> GetRoutesForTier(string stewardID, StewardAgentTier tier) => settings.Get(stewardID).RoutesForTier(tier);
-        public IReadOnlyList<string> GetCommanderRoutes(string stewardID) => settings.Get(stewardID).CommanderRoutes;
-        public IReadOnlyList<string> GetUtilityRoutes(string stewardID) => settings.Get(stewardID).UtilityRoutes;
 
         // ── Tool gating ──
 

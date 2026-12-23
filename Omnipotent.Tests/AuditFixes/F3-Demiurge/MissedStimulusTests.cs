@@ -33,8 +33,8 @@ namespace Omnipotent.Tests.AuditFixes.F3_Demiurge
 
         private StimulusBus NewBus()
         {
-            var triage = new StimulusAgent((_, prompt, _) => { lock (prompts) prompts.Add(prompt); return Task.FromResult(reply); },
-                _ => ((IReadOnlyList<string>)new[] { "free" }, (IReadOnlyList<string>)Array.Empty<string>()), _ => { });
+            var triage = new StimulusAgent((_, prompt) => { lock (prompts) prompts.Add(prompt); return Task.FromResult(reply); },
+                _ => { });
             return new StimulusBus(hooks, queue, triage, log, stewards, _ => { }, dir)
             {
                 FleetAdmissionBlock = () => halt,

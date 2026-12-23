@@ -18,12 +18,12 @@ namespace Omnipotent.Tests.AuditFixes.R05_DemiurgeCore
             var store = new StewardStore(_ => { });
             var steward = store.CreateSteward("r05-stimulus", "test", 100, 100, 10, 5);
             var prompts = new List<string>();
-            var triage = new StimulusAgent((_, prompt, _) =>
+            var triage = new StimulusAgent((_, prompt) =>
             {
                 // Other tests' hooks can share the store; keep only this test's prompts.
                 if (marker.Length > 0 && prompt.Contains(marker)) lock (prompts) prompts.Add(prompt);
                 return Task.FromResult<string?>("CONFIRM: a supplier quote");
-            }, _ => ((IReadOnlyList<string>)new[] { "free" }, (IReadOnlyList<string>)Array.Empty<string>()), _ => { });
+            }, _ => { });
             var bus = new StimulusBus(hooks, new StimulusQueue(_ => { }), triage, log, store, _ => { });
             var delivered = new List<StimulusEnvelope>();
             bus.DeliverToAgent = env =>

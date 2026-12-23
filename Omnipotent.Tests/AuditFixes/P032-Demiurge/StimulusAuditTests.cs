@@ -121,11 +121,11 @@ namespace Omnipotent.Tests.AuditFixes.P032_Demiurge
             var stewards = new StewardStore(_ => { });
             var prompts = new List<string>();
             var delivered = new List<StimulusEnvelope>();
-            var triage = new StimulusAgent((_, prompt, _) =>
+            var triage = new StimulusAgent((_, prompt) =>
             {
                 lock (prompts) prompts.Add(prompt);
                 return Task.FromResult<string?>(null); // refused or failed: triage would fail open
-            }, _ => ((IReadOnlyList<string>)new[] { "free" }, (IReadOnlyList<string>)Array.Empty<string>()), _ => { });
+            }, _ => { });
             var bus = new StimulusBus(hooks, queue, triage, log, stewards, _ => { });
             bus.DeliverToAgent = env =>
             {

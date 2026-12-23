@@ -104,29 +104,6 @@ namespace Omnipotent.Tests.Demiurge
         private static StewardTierRouter Router() => new(new StewardSettingsStore());
 
         [Fact]
-        public void ModelRouting_UsesPerStewardDefaults()
-        {
-            var store = new StewardSettingsStore();
-            string pid = "test_" + Guid.NewGuid().ToString("N");
-            store.EnsureCreated(pid);
-            var r = new StewardTierRouter(store);
-            Assert.Equal(StewardSettings.Defaults.TierTextModel, r.GetModelForTier(pid, StewardAgentTier.Text));
-            Assert.Equal(StewardSettings.Defaults.TierTextImageVideoModel, r.GetModelForTier(pid, StewardAgentTier.TextImageVideo));
-        }
-
-        [Fact]
-        public void ModelRouting_ReflectsPerStewardOverride()
-        {
-            var store = new StewardSettingsStore();
-            string pid = "test_" + Guid.NewGuid().ToString("N");
-            var s = store.Get(pid);
-            s.TierTextModel = "custom/cheap-model";
-            store.Save(s);
-            var r = new StewardTierRouter(store);
-            Assert.Equal("custom/cheap-model", r.GetModelForTier(pid, StewardAgentTier.Text));
-        }
-
-        [Fact]
         public void EveryTierCanOperateItsDesktop_AtItsPerceptionLevel()
         {
             var r = Router();

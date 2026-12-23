@@ -308,7 +308,7 @@ namespace Omnipotent.Tests.AuditFixes.F3_Demiurge
                 static void Change(StewardSettings s)
                 {
                     s.AllowHostShell = s.AllowOutboundEmail = s.AllowAccountCreation = true;
-                    s.CommanderModel = "custom/commander";
+                    s.DesktopImage = "custom/desktop";
                     s.BlockedDomains = new List<string> { "example.com" };
                     s.CouncilMaxPerDay = 7;
                 }
@@ -326,7 +326,7 @@ namespace Omnipotent.Tests.AuditFixes.F3_Demiurge
                     DamageInPlace(path, damaged);
                     var settings = read();
                     Assert.True(settings.AllowHostShell && settings.AllowOutboundEmail && settings.AllowAccountCreation);
-                    Assert.Equal(("custom/commander", 7), (settings.CommanderModel, settings.CouncilMaxPerDay));
+                    Assert.Equal(("custom/desktop", 7), (settings.DesktopImage, settings.CouncilMaxPerDay));
                     Assert.Equal("example.com", Assert.Single(settings.BlockedDomains));
                     Assert.Equal(saved, File.ReadAllText(path + ".bak")); // reading a damaged file never touches its backup
                 }

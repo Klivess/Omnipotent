@@ -30,56 +30,31 @@ public static class StewardAgentToolCatalog
     }
 
     /// <summary>
-    /// Images may be attached only when the Steward permits them, the tier can consume them and
-    /// every configured route accepts image input. Requiring fallback compatibility prevents a
-    /// primary-provider failure from handing an image-bearing transcript to a text-only fallback.
+    /// Images may be attached only when the Steward permits them, the tier can consume them and the
+    /// model KliveLLM routes <paramref name="caller"/> to accepts image input.
     /// </summary>
     public static async Task<bool> ResolveEffectiveVisionAsync(
         KliveLLM.KliveLLM llm,
         bool stewardVisionEnabled,
         StewardAgentTier tier,
-        IReadOnlyList<string> modelRoutes,
-        CancellationToken ct = default,
-        KliveLLM.LlmCaller? caller = null)
+        KliveLLM.LlmCaller caller,
+        CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(llm);
-        var routes = modelRoutes
-            .Where(route => !string.IsNullOrWhiteSpace(route))
-            .Select(route => route.Trim())
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToList();
-        if (!stewardVisionEnabled || tier == StewardAgentTier.Text || routes.Count == 0)
-            return false;
-
-        return await AllRoutesSupportImageInputAsync(
-            routes, (route, token) => llm.GetModelCapabilitiesAsync(route, token, caller), ct);
+        if (!stewardVisionEnabled || tier == StewardAgentTier.Text) return false;
+        return await SupportsImageInputAsync(token => llm.GetModelCapabilitiesAsync(null, token, caller), ct);
     }
 
     /// <summary>
-    /// Conservative route-set check kept as a seam for the fallback matrix tests. A capability
-    /// lookup outage disables the optional image channel for this wake instead of taking down an
+    /// A capability lookup outage disables the optional image channel for this wake instead of taking down an
     /// otherwise fully capable text/DOM/CLI agent.
     /// </summary>
-    internal static async Task<bool> AllRoutesSupportImageInputAsync(
-        IReadOnlyList<string> modelRoutes,
-        Func<string, CancellationToken, Task<ModelCapabilities>> getCapabilitiesAsync,
-        CancellationToken ct = default)
+    internal static async Task<bool> SupportsImageInputAsync(
+        Func<CancellationToken, Task<ModelCapabilities>> getCapabilitiesAsync, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(getCapabilitiesAsync);
-        if (modelRoutes.Count == 0) return false;
-        foreach (string route in modelRoutes)
-        {
-            try
-            {
-                var capabilities = await getCapabilitiesAsync(route, ct);
-                if (!capabilities.ImageInput) return false;
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch
-            {
-                return false;
-            }
-        }
-        return true;
+        try { return (await getCapabilitiesAsync(ct)).ImageInput; }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch { return false; }
     }
 }

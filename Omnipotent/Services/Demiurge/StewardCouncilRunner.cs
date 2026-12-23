@@ -40,12 +40,10 @@ namespace Omnipotent.Services.Demiurge
         private readonly StewardEventLogStore eventLog;
         private readonly Action<string> log;
 
-        /// <summary>Fresh session: (stewardID, sessionId, systemPrompt, userMessage, modelRoutes, maxTokens, ct) → turn.
-        /// The ordered route list is OpenRouter's own fallback set for the single request. stewardID is
-        /// carried so the implementation can apply that Steward's council-route sampling parameters.</summary>
-        public Func<string, string, string?, string, IReadOnlyList<string>, int, CancellationToken, Task<CouncilTurn?>>? QueryAsync { get; set; }
-        /// <summary>Continue an existing session (rebuttal round): (stewardID, sessionId, userMessage, modelRoutes, maxTokens, ct) → turn.</summary>
-        public Func<string, string, string, IReadOnlyList<string>, int, CancellationToken, Task<CouncilTurn?>>? ContinueAsync { get; set; }
+        /// <summary>Fresh session: (stewardID, sessionId, systemPrompt, userMessage, maxTokens, ct) → turn.</summary>
+        public Func<string, string, string?, string, int, CancellationToken, Task<CouncilTurn?>>? QueryAsync { get; set; }
+        /// <summary>Continue an existing session (rebuttal round): (stewardID, sessionId, userMessage, maxTokens, ct) → turn.</summary>
+        public Func<string, string, string, int, CancellationToken, Task<CouncilTurn?>>? ContinueAsync { get; set; }
         /// <summary>Reserves budget for a provider turn without serializing the provider call.</summary>
         public Func<string, CancellationToken, Task<IAsyncDisposable?>>? AcquireTurnAsync { get; set; }
         /// <summary>Books a turn's spend to the ledger: (stewardID, prompt, completion, genId, cost).</summary>
@@ -78,25 +76,14 @@ namespace Omnipotent.Services.Demiurge
         /// unwinds normally.
         /// </summary>
         public Task<CouncilSession> ConveneAsync(Steward steward, string? wakeID, string topic, string briefing,
-            string[]? roles, string urgency, string purpose, string model, int maxPerWake, int maxPerDay, CancellationToken ct)
-            => ConveneAsync(steward, wakeID, topic, briefing, roles, urgency, purpose,
-                (IReadOnlyList<string>)new[] { model }, maxPerWake, maxPerDay, double.PositiveInfinity, ct);
-
-        public Task<CouncilSession> ConveneAsync(Steward steward, string? wakeID, string topic, string briefing,
-            string[]? roles, string urgency, string purpose, IReadOnlyList<string> configuredRoutes,
-            int maxPerWake, int maxPerDay, CancellationToken ct) =>
-            ConveneAsync(steward, wakeID, topic, briefing, roles, urgency, purpose, configuredRoutes,
+            string[]? roles, string urgency, string purpose, int maxPerWake, int maxPerDay, CancellationToken ct) =>
+            ConveneAsync(steward, wakeID, topic, briefing, roles, urgency, purpose,
                 maxPerWake, maxPerDay, double.PositiveInfinity, ct);
 
         public async Task<CouncilSession> ConveneAsync(Steward steward, string? wakeID, string topic, string briefing,
-            string[]? roles, string urgency, string purpose, IReadOnlyList<string> configuredRoutes,
-            int maxPerWake, int maxPerDay, double maxCostUsd, CancellationToken ct)
+            string[]? roles, string urgency, string purpose, int maxPerWake, int maxPerDay, double maxCostUsd, CancellationToken ct)
         {
             string pid = steward.StewardID;
-            var modelRoutes = configuredRoutes.Where(x => !string.IsNullOrWhiteSpace(x))
-                .Select(x => x.Trim()).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-            if (modelRoutes.Count == 0) return Unavailable("No council model routes are configured; continue without a council verdict.");
-            string model = modelRoutes[0];
 
             // ── guardrails ──
             if (IsBudgetPaused?.Invoke(pid) == true)
@@ -114,7 +101,6 @@ namespace Omnipotent.Services.Demiurge
                 InputFingerprint = InputFingerprint(topic, briefing),
                 Urgency = NormalizeUrgency(urgency),
                 Roles = panel.ToList(),
-                Model = model,
                 Status = CouncilStatus.Running,
             };
             if (store.TryCreateWithGuards(session, maxPerWake, maxPerDay, out string? availabilityReason) == null)
@@ -122,7 +108,7 @@ namespace Omnipotent.Services.Demiurge
 
             AppendEvent(session, StewardEventTypes.CouncilConvened, "commander",
                 $"Council convened: {Trunc(session.Topic, 140)} — panel: {string.Join(", ", panel)} + Chair.",
-                new { councilID = session.CouncilID, topic = session.Topic, roles = panel, urgency = session.Urgency, purpose = session.Purpose, modelRoutes });
+                new { councilID = session.CouncilID, topic = session.Topic, roles = panel, urgency = session.Urgency, purpose = session.Purpose });
 
             try
             {
@@ -137,7 +123,7 @@ namespace Omnipotent.Services.Demiurge
                 var openingByRole = new Dictionary<string, string>(StringComparer.Ordinal);
                 foreach (string role in panel)
                 {
-                    string? opening = await RunOpeningAsync(session, role, sharedSystem, modelRoutes, ct);
+                    string? opening = await RunOpeningAsync(session, role, sharedSystem, ct);
                     if (opening != null) openingByRole[role] = opening;
                     if (ReachedCostCeiling(session, maxCostUsd))
                         return FinishAtCostCeiling(session, openingByRole, maxCostUsd);
@@ -161,7 +147,7 @@ namespace Omnipotent.Services.Demiurge
                 var respondents = panel.Where(openingByRole.ContainsKey).ToArray();
                 foreach (string role in respondents)
                 {
-                    await RunRebuttalAsync(session, role, openingByRole, modelRoutes, ct);
+                    await RunRebuttalAsync(session, role, openingByRole, ct);
                     if (ReachedCostCeiling(session, maxCostUsd))
                         return FinishAtCostCeiling(session, openingByRole, maxCostUsd);
                     if (IsBudgetPaused?.Invoke(pid) == true)
@@ -177,8 +163,8 @@ namespace Omnipotent.Services.Demiurge
                 await using (var lease = AcquireTurnAsync == null ? null : await AcquireTurnAsync(pid, ct))
                 {
                     if (AcquireTurnAsync == null || lease != null)
-                        chair = await QueryRoutesAsync(session, $"demiurge-council-{session.CouncilID}-chair",
-                            sharedSystem, chairPrompt, modelRoutes, ChairMaxTokens, ct);
+                        chair = await QueryAsync(pid, $"demiurge-council-{session.CouncilID}-chair",
+                            sharedSystem, chairPrompt, ChairMaxTokens, ct);
                     if (chair is { Success: true } && !string.IsNullOrWhiteSpace(chair.Text))
                         await RecordStatementAsync(session, "Chair", 3, chair);
                 }
@@ -246,8 +232,7 @@ namespace Omnipotent.Services.Demiurge
 
         // ── rounds ──
 
-        private async Task<string?> RunOpeningAsync(CouncilSession session, string role, string sharedSystem,
-            IReadOnlyList<string> modelRoutes, CancellationToken ct)
+        private async Task<string?> RunOpeningAsync(CouncilSession session, string role, string sharedSystem, CancellationToken ct)
         {
             string prompt = RoleBrief(role) +
                 $"\n\nYou are the {role} seat. Give your OPENING position:\n" +
@@ -258,15 +243,15 @@ namespace Omnipotent.Services.Demiurge
                 "Be concrete. Play your seat's perspective hard. ≤400 words.";
             await using var lease = AcquireTurnAsync == null ? null : await AcquireTurnAsync(session.StewardID, ct);
             if (AcquireTurnAsync != null && lease == null) return null;
-            var turn = await QueryRoutesAsync(session, $"demiurge-council-{session.CouncilID}-{Slug(role)}",
-                sharedSystem, prompt, modelRoutes, OpeningMaxTokens, ct);
+            var turn = await QueryAsync!(session.StewardID, $"demiurge-council-{session.CouncilID}-{Slug(role)}",
+                sharedSystem, prompt, OpeningMaxTokens, ct);
             if (turn is not { Success: true } || string.IsNullOrWhiteSpace(turn.Text)) return null;
             await RecordStatementAsync(session, role, 1, turn);
             return turn.Text.Trim();
         }
 
         private async Task RunRebuttalAsync(CouncilSession session, string role,
-            Dictionary<string, string> openingByRole, IReadOnlyList<string> modelRoutes, CancellationToken ct)
+            Dictionary<string, string> openingByRole, CancellationToken ct)
         {
             var others = openingByRole.Where(kv => kv.Key != role).ToList();
             string othersBlock = string.Join("\n\n", others.Select(kv => $"--- {kv.Key} ---\n{kv.Value}"));
@@ -276,25 +261,15 @@ namespace Omnipotent.Services.Demiurge
                 "Then restate your FINAL position in ≤250 words, explicitly noting anything you changed your mind about.";
             await using var lease = AcquireTurnAsync == null ? null : await AcquireTurnAsync(session.StewardID, ct);
             if (AcquireTurnAsync != null && lease == null) return;
-            // Fallback across routes is OpenRouter's job: one request uses route 0 as primary and the
-            // remaining configured routes as ordered backups.
             CouncilTurn? turn = null;
             try
             {
-                turn = await ContinueAsync!(session.StewardID, $"demiurge-council-{session.CouncilID}-{Slug(role)}", prompt, modelRoutes, RebuttalMaxTokens, ct);
+                turn = await ContinueAsync!(session.StewardID, $"demiurge-council-{session.CouncilID}-{Slug(role)}", prompt, RebuttalMaxTokens, ct);
             }
             catch (OperationCanceledException) { throw; }
-            catch (Exception ex) { log($"Council rebuttal routes failed: {ex.Message}"); }
+            catch (Exception ex) { log($"Council rebuttal failed: {ex.Message}"); }
             if (turn is { Success: true } && !string.IsNullOrWhiteSpace(turn.Text))
                 await RecordStatementAsync(session, role, 2, turn);
-        }
-
-        private async Task<CouncilTurn?> QueryRoutesAsync(CouncilSession session, string sessionID,
-            string? systemPrompt, string prompt, IReadOnlyList<string> modelRoutes, int maxTokens, CancellationToken ct)
-        {
-            // Fallback across routes is handled by OpenRouter (a primary plus ordered backups in one
-            // request), so this is a single delegate call rather than a per-model retry loop.
-            return await QueryAsync!(session.StewardID, sessionID, systemPrompt, prompt, modelRoutes, maxTokens, ct);
         }
 
         private CouncilSession FinishOnBudget(CouncilSession session, Dictionary<string, string> openingByRole)
@@ -349,6 +324,8 @@ namespace Omnipotent.Services.Demiurge
             lock (session)
             {
                 session.Statements.Add(statement);
+                // The council's model is whatever KliveLLM routed its first answer to.
+                if (session.Model.Length == 0) session.Model = turn.Model ?? "";
                 session.TotalCostUsd += statement.CostUsd;
                 store.Update(session);
             }

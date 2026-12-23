@@ -4,42 +4,22 @@ namespace Omnipotent.Services.Demiurge.Stimulus
 {
     /// <summary>
     /// Triage (§5.3): evaluates a raw stimulus against its hook's natural-language recognition
-    /// criterion using a free omni model, with a cheap paid fallback when the free tier throttles.
+    /// criterion with one small model call on Demiurge's utility lane.
     /// Only confirmed stimuli reach the (expensive) destination agent, and they arrive as raw
     /// payload + a one-line verdict.
     ///
-    /// The model call is injected (prompt, modelOverride) → response, so the agent is testable
-    /// and the service controls session naming / model settings.
+    /// The model call is injected (stewardID, prompt) → response, so the agent is testable and the
+    /// service controls session naming.
     /// </summary>
     public class StimulusAgent
     {
-        // (stewardID, prompt, orderedRoutes) → response. The route list is handed to OpenRouter as its
-        // own fallback set, so one call tries every route in turn rather than the agent looping.
-        private readonly Func<string, string, IReadOnlyList<string>, Task<string?>> queryModelAsync;
-        private readonly Func<string, (IReadOnlyList<string> preferred, IReadOnlyList<string> fallback)> modelsForSteward;
+        private readonly Func<string, string, Task<string?>> queryModelAsync;
         private readonly Action<string> log;
 
-        public StimulusAgent(
-            Func<string, string, IReadOnlyList<string>, Task<string?>> queryModelAsync,
-            Func<string, (IReadOnlyList<string> preferred, IReadOnlyList<string> fallback)> modelsForSteward,
-            Action<string> log)
+        public StimulusAgent(Func<string, string, Task<string?>> queryModelAsync, Action<string> log)
         {
             this.queryModelAsync = queryModelAsync;
-            this.modelsForSteward = modelsForSteward;
             this.log = log ?? (_ => { });
-        }
-
-        public StimulusAgent(
-            Func<string, IReadOnlyList<string>, Task<string?>> queryModelAsync,
-            Func<string, (string free, string fallback)> modelsForSteward,
-            Action<string> log)
-            : this((_, prompt, routes) => queryModelAsync(prompt, routes), pid =>
-            {
-                var routes = modelsForSteward(pid);
-                return ((IReadOnlyList<string>)new[] { routes.free },
-                    (IReadOnlyList<string>)new[] { routes.fallback });
-            }, log)
-        {
         }
 
         /// <summary><paramref name="Evaluated"/> is false when no model judged the stimulus and it was
@@ -52,9 +32,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
 
         /// <summary>
         /// Decides whether a raw stimulus meets its hook's criterion. Returns the confirm/reject
-        /// decision plus a one-line verdict. The preferred + fallback routes are handed to OpenRouter
-        /// as one ordered fallback set (free tier first, cheap paid model behind it), so a throttled
-        /// free model steps down server-side within a single call. If the whole set fails, triage
+        /// decision plus a one-line verdict. If the model call fails, triage
         /// fails OPEN (confirm) so a real event is never silently dropped — over-delivery is cheaper
         /// than a missed stimulus. <paramref name="emailContext"/> is mail content only triage may see.
         /// </summary>
@@ -70,36 +48,24 @@ namespace Omnipotent.Services.Demiurge.Stimulus
 
             string prompt = BuildPrompt(env, recognitionCriterion, emailContext);
 
-            var (preferred, fallback) = modelsForSteward(env.StewardID);
-            var routes = preferred.Concat(fallback)
-                .Select(m => (m ?? "").Trim())
-                .Where(m => m.Length > 0)
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                // One primary plus the three fallback slots OpenRouter accepts for this request.
-                .Take(4)
-                .ToList();
+            var result = await TryEvaluate(env.StewardID, prompt);
+            if (result != null) return result;
 
-            if (routes.Count > 0)
-            {
-                var result = await TryEvaluate(env.StewardID, prompt, routes);
-                if (result != null) return result;
-            }
-
-            log("StimulusAgent: every configured triage route failed — failing open (delivering).");
+            log("StimulusAgent: triage got no answer — failing open (delivering).");
             return new TriageResult(true, "Triage unavailable; delivered without evaluation.", Evaluated: false);
         }
 
-        private async Task<TriageResult?> TryEvaluate(string stewardID, string prompt, IReadOnlyList<string> routes)
+        private async Task<TriageResult?> TryEvaluate(string stewardID, string prompt)
         {
             try
             {
-                string? resp = await queryModelAsync(stewardID, prompt, routes);
+                string? resp = await queryModelAsync(stewardID, prompt);
                 if (string.IsNullOrWhiteSpace(resp)) return null;
                 return Parse(resp);
             }
             catch (Exception ex)
             {
-                log($"StimulusAgent: triage routes [{string.Join(", ", routes)}] failed ({ex.Message}).");
+                log($"StimulusAgent: triage failed ({ex.Message}).");
                 return null;
             }
         }

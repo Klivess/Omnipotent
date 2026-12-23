@@ -63,8 +63,8 @@ internal static class StewardPromptContinuity
         return Math.Min(budget, Llm.MaxBriefSessionTokens);
     }
 
-    internal static string CompatibilityKey(string providerKey, IReadOnlyList<string> routes,
-        IReadOnlyList<HFWrapper.HFTool> tools, object? parameters) =>
+    internal static string CompatibilityKey(string providerKey, string model,
+        IReadOnlyList<HFWrapper.HFTool> tools) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-            JsonConvert.SerializeObject(new { providerKey, routes, tools, parameters }))));
+            JsonConvert.SerializeObject(new { providerKey, model, tools }))));
 }

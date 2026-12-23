@@ -107,8 +107,7 @@ namespace Omnipotent.Services.KliveLLM
     /// <summary>
     /// Per-call sampling overrides. Every member is optional: a null is simply not sent, so the
     /// provider's own default applies and a caller that pins nothing produces the identical request it
-    /// did before this type existed. Callers (Demiurge's per-route parameter configuration) are
-    /// responsible for range validation — see <c>ModelParameterCatalog</c>.
+    /// did before this type existed. Callers are responsible for range validation.
     ///
     /// <see cref="TopK"/>, <see cref="RepetitionPenalty"/>, <see cref="MinP"/>, <see cref="TopA"/>,
     /// <see cref="ServiceTier"/> and <see cref="ProviderOnly"/> are OpenRouter extensions rather
