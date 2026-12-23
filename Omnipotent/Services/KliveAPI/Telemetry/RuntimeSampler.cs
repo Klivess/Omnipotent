@@ -91,8 +91,8 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
 
             try
             {
-                process.Refresh();
-                s[(int)RuntimeGauge.WorkingSetMB] = process.WorkingSet64 / (1024.0 * 1024.0);
+                // Not process.WorkingSet64: on Windows that takes a snapshot of every process and thread on the machine.
+                s[(int)RuntimeGauge.WorkingSetMB] = Environment.WorkingSet / (1024.0 * 1024.0);
                 TimeSpan cpu = process.TotalProcessorTime;
                 s[(int)RuntimeGauge.CpuPct] = Math.Clamp((cpu - _prevCpu).TotalSeconds / seconds / Environment.ProcessorCount * 100, 0, 100);
                 _prevCpu = cpu;
