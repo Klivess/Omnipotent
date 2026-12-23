@@ -448,6 +448,95 @@ INSERT INTO assets (asset_id, name, has_thumbnail, discovered_utc) SELECT 900000
             finally { library.Dispose(); TestSqlitePools.ClearUnder(dir.Path); }
         }
 
+        private const string IndexCount = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'ix_assets_downloadable'";
+
+        /// <summary>A library as the server's is before its first start with the download index: 3,000 models, many of the same rank.</summary>
+        private static string OlderLibrary(string directory)
+        {
+            using (var library = new AssetLibrary(directory)) library.Open();
+            string file = Path.Combine(directory, "library.db");
+            Sql(file, @"DROP INDEX ix_assets_downloadable;
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+INSERT INTO assets (asset_id, name, status, attempts, placeable, category, triangles, script_count, priority, discovered_utc)
+SELECT 1000 + (i * 7919) % 3001, 'crate ' || i, CASE i % 3 WHEN 0 THEN 'discovered' WHEN 1 THEN 'previewed' ELSE 'labeled' END,
+  CASE WHEN i % 3 = 2 THEN 0 ELSE i % 5 END, i % 2, CASE i % 4 WHEN 0 THEN 'prop' ELSE '' END, (i * 37) % 200000, i % 15, i % 2, '2026-10-01T00:00:00.0000000Z' FROM n");
+            return file;
+        }
+
+        [Fact]
+        public void AnOlderLibrary_IsRightWithoutTheDownloadIndex_WhileItIsGivenUp_AndOnceItIsBuilt()
+        {
+            using var dir = new TempDir();
+            string file = OlderLibrary(dir.Path);
+            // The download list as it was asked for before the index: no index named, and SQLite free to choose.
+            var order = Sql(file, $@"SELECT asset_id, * FROM assets WHERE {AssetLibrary.DownloadableWhere}
+ORDER BY priority DESC, (CASE WHEN has_scripts = 0 THEN 2 ELSE 0 END) + creator_verified + (CASE WHEN up_percent >= 80 AND up_votes >= 5 THEN 1 ELSE 0 END) DESC, up_votes DESC LIMIT 60");
+            long downloadable = Sql(file, $"SELECT COUNT(*) FROM assets NOT INDEXED WHERE {AssetLibrary.DownloadableWhere}").Single();
+            var labelled = new Queue<long>(Sql(file, "SELECT asset_id FROM assets WHERE status = 'labeled'"));
+            Assert.Equal(60, order.Count);
+            Assert.True(downloadable > 60);
+
+            var library = new AssetLibrary(dir.Path);
+            void SameAnswers()
+            {
+                library.MarkFailed(labelled.Dequeue(), "a test"); // the counts are made again; none of them changes
+                Assert.Equal((3000L, downloadable), (library.CurrentStats().Total, library.CurrentStats().Downloadable));
+                Assert.Equal(order, library.NextForDownload(60).Select(r => r.AssetId));
+            }
+            try
+            {
+                library.Open();
+                Assert.Null(library.OpenNote); // opening did not build it
+                Assert.Equal(0, Sql(file, IndexCount).Single());
+                SameAnswers();
+
+                // Out of time in either half, it is left for later and the library goes on.
+                var minute = TimeSpan.FromMinutes(1);
+                Assert.Contains("next start", library.BuildDownloadableIndex(TimeSpan.Zero, minute));
+                Assert.Contains("next start", library.BuildDownloadableIndex(minute, TimeSpan.Zero));
+                Assert.Equal(0, Sql(file, IndexCount).Single());
+                SameAnswers();
+
+                Assert.StartsWith("built ix_assets_downloadable", library.BuildDownloadableIndex());
+                Assert.Contains("COVERING INDEX ix_assets_downloadable", library.ExplainStats());
+                SameAnswers();
+                Assert.Null(library.BuildDownloadableIndex());
+            }
+            finally { library.Dispose(); }
+
+            library = new AssetLibrary(dir.Path);
+            try
+            {
+                library.Open();
+                Assert.Null(library.OpenNote);
+                Assert.Null(library.BuildDownloadableIndex());
+                SameAnswers();
+            }
+            finally { library.Dispose(); TestSqlitePools.ClearUnder(dir.Path); }
+        }
+
+        [Fact]
+        public void ClosingTheLibrary_StopsTheIndexBuild()
+        {
+            using var dir = new TempDir();
+            string file = OlderLibrary(dir.Path);
+            var library = new AssetLibrary(dir.Path);
+            library.Open();
+            Task<string?>? build = null;
+            Task? close = null;
+            library.HoldLockFor(() =>
+            {
+                build = Task.Run(() => library.BuildDownloadableIndex()); // gets as far as the library's lock
+                Assert.False(build.Wait(TimeSpan.FromMilliseconds(300)));
+                close = Task.Run(library.Dispose);
+                Assert.True(SpinWait.SpinUntil(() => library.IsClosing, TimeSpan.FromSeconds(10)));
+            });
+            Assert.True(Task.WaitAll(new[] { build!, close! }, TimeSpan.FromSeconds(30)));
+            Assert.Null(build!.Result);
+            Assert.Equal(0, Sql(file, IndexCount).Single());
+            TestSqlitePools.ClearUnder(dir.Path);
+        }
+
         [Fact]
         public void LookupsAndLists_NeverWaitForWhateverHoldsTheLibrary()
         {

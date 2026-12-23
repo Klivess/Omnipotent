@@ -337,15 +337,76 @@ CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(asset_id UNINDEXED, nam
                 ("ix_assets_recency", $"CREATE INDEX ix_assets_recency ON assets({RecencyExpr})"),
                 ("ix_assets_status_recency", $"CREATE INDEX ix_assets_status_recency ON assets(status, {RecencyExpr})"),
                 ("ix_assets_counts", "CREATE INDEX ix_assets_counts ON assets(status, placeable, category)"),
-                // Holds only the rows the download step takes. SQLite uses it only for a query with the same condition, word
-                // for word; its columns are the condition's, or the planner prefers an index on status alone and looks up every row.
-                ("ix_assets_downloadable", $"CREATE INDEX ix_assets_downloadable ON assets(status, attempts, triangles, script_count) WHERE {DownloadableWhere}"),
-            };
+            }.ToList();
+            // Nothing to read in an empty library; one with models gets it from BuildDownloadableIndex, once it is in use.
+            if (IsEmpty(conn)) wanted.Add((DownloadableIndex, DownloadableIndexSql));
             var missing = wanted.Where(w => !HasIndex(conn, w.Name)).ToList();
             if (missing.Count == 0) return;
             var timer = System.Diagnostics.Stopwatch.StartNew();
             foreach (var (_, sql) in missing) Exec(conn, sql);
             AddOpenNote($"built {missing.Count} asset library index(es) ({string.Join(", ", missing.Select(m => m.Name))}) in {timer.Elapsed.TotalSeconds:0.0} s");
+        }
+
+        private const string DownloadableIndex = "ix_assets_downloadable";
+
+        /// <summary>
+        /// Holds only the rows the download step takes. SQLite uses it only for a query with the same condition, word
+        /// for word; its columns are the condition's, or the planner prefers an index on status alone and looks up every row.
+        /// </summary>
+        private const string DownloadableIndexSql = $"CREATE INDEX IF NOT EXISTS {DownloadableIndex} ON assets(status, attempts, triangles, script_count) WHERE {DownloadableWhere}";
+
+        // The table is read for at most the first of these with nothing held, and writes wait at most about the second.
+        private static readonly TimeSpan IndexReadLimit = TimeSpan.FromMinutes(10);
+        private static readonly TimeSpan IndexWriteLimit = TimeSpan.FromSeconds(10);
+        private readonly CancellationTokenSource closing = new();
+        internal bool IsClosing => closing.IsCancellationRequested;
+
+        /// <summary>
+        /// Gives a library that has models the index its download backlog is counted from (run in the background after
+        /// <see cref="Open"/>). Building it reads every row, which on the server's cold disk could take minutes, so the
+        /// rows are first read on a read connection, while the library is in use, and only the build itself, by then
+        /// from the file cache, makes writes wait. Without it the counts and lists are the same, only slower. Out of
+        /// time, it is left to the next start; <see cref="Dispose"/> stops it. Returns what to log, if anything.
+        /// </summary>
+        public string? BuildDownloadableIndex() => BuildDownloadableIndex(IndexReadLimit, IndexWriteLimit);
+
+        internal string? BuildDownloadableIndex(TimeSpan readLimit, TimeSpan writeLimit)
+        {
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                bool built = Read(conn =>
+                {
+                    if (HasIndex(conn, DownloadableIndex)) return true;
+                    ExecBounded(conn, $"SELECT COUNT(*) FROM assets NOT INDEXED WHERE {DownloadableWhere}", readLimit);
+                    return false;
+                });
+                if (built) return null;
+                var read = timer.Elapsed;
+                lock (sync) ExecBounded(Db, DownloadableIndexSql, writeLimit);
+                return $"built {DownloadableIndex}: {read.TotalSeconds:0.0} s reading the library, {(timer.Elapsed - read).TotalSeconds:0.0} s building it";
+            }
+            catch (Exception) when (IsClosing) { return null; }
+            catch (SqliteException ex) when (ex.SqliteErrorCode == SQLitePCL.raw.SQLITE_INTERRUPT)
+            {
+                return $"{DownloadableIndex} was not built in time ({timer.Elapsed.TotalSeconds:0.0} s); the next start tries again";
+            }
+        }
+
+        /// <summary>Runs a statement that is given up (SQLITE_INTERRUPT) after <paramref name="limit"/>, or when the library closes.</summary>
+        private void ExecBounded(SqliteConnection conn, string sql, TimeSpan limit)
+        {
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(closing.Token);
+            if (limit > TimeSpan.Zero) stop.CancelAfter(limit);
+            else stop.Cancel();
+            using (KliveRAG.KliveRAGDb.BindDeadline(conn, stop.Token)) Exec(conn, sql);
+        }
+
+        private static bool IsEmpty(SqliteConnection conn)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT 1 FROM assets LIMIT 1";
+            return cmd.ExecuteScalar() == null;
         }
 
         private static bool HasIndex(SqliteConnection conn, string name)
@@ -368,6 +429,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(asset_id UNINDEXED, nam
 
         public void Dispose()
         {
+            closing.Cancel(); // an index being built holds the lock: it stops
             lock (sync)
             {
                 if (db is { } open)
