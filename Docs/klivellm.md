@@ -91,6 +91,8 @@ a single writer thread does the rest (drops are counted, never block). SQLite in
   attempts, tokens incl. cached / cache-write / reasoning, cost reported, timings, flags, routing revision).
 - `agg_1m`, `agg_1h`, `agg_1d`: rollups keyed by time × service × lane × router × provider × model × kind,
   with log histograms for latency and sizes; `subject_1d`; `router_1m` / `router_1h` (health and gauges);
+  `router_hours` (the counts of `router_1h` by router, written in the same transaction and used only once it is
+  filled; it can be dropped and is filled again at the next start; `KliveLLM_RouterHoursTable` off reads `router_1h`);
   `marks` (routing changes, restarts, the Demiurge import).
 - Retention: calls 90 days (`KliveLLM_LedgerCallRetentionDays`, 7–730), minute rollups 14 days, hourly
   400 days, daily forever. Queries are time-bounded, index-driven and keyset-paged.

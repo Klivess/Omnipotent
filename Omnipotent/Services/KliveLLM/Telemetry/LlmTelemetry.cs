@@ -67,6 +67,7 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
         private volatile bool closing;
 
         private Task? writer;
+        private Task? derived;
         private long nextId;
         private long enqueued;
         private long processed;
@@ -126,7 +127,21 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
             try { LoadUsageTotals(); } catch (Exception ex) { log($"KliveLLM ledger: budget totals could not be loaded ({ex.Message}); they start from zero."); }
             foreach (var record in recovered) CountUsage(record);
             AddMark("restart", "Omnipotent started", null);
+            // Before the writer's first write, which would hide what an older build wrote.
+            bool fill = false;
+            try { fill = !Db.CheckRouterHours(); }
+            catch (Exception ex) { log($"KliveLLM ledger: router_hours could not be checked ({ex.Message}); router uptime is read from the full hours."); }
             writer = Task.Run(WriteLoopAsync);
+            derived = Task.Run(() => BuildDerived(fill));
+        }
+
+        /// <summary>Builds what only makes reads faster, beside the running writer. Reads go the slower way until it
+        /// is there, and when it fails, until the next start.</summary>
+        private void BuildDerived(bool fillRouterHours)
+        {
+            try { if (fillRouterHours) Db.FillRouterHours(stop.Token); }
+            catch (Exception) when (stop.IsCancellationRequested) { }
+            catch (Exception ex) { log($"KliveLLM ledger: router_hours could not be filled ({ex.Message}); router uptime is read from the full hours."); }
         }
 
         // ── the request path ──
@@ -569,6 +584,10 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
             if (writer != null)
             {
                 try { await writer.WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false); } catch { }
+            }
+            if (derived != null)
+            {
+                try { await derived.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false); } catch { }
             }
         }
 

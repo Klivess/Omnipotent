@@ -265,6 +265,25 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
             return a;
         }
 
+        /// <summary><see cref="Calls"/> and <see cref="TotalTokens"/> of a stored row, without its histograms.</summary>
+        public static (long Calls, long Tokens) CallsAndTokens(byte[]? blob)
+        {
+            if (blob == null || blob.Length == 0) return default;
+            using var ms = new MemoryStream(blob, writable: false);
+            using var r = new BinaryReader(ms);
+            if (r.ReadByte() != Version) return default;
+            int n = r.ReadByte();
+            long calls = 0, tokens = 0;
+            for (int i = 0; i < n; i++)
+            {
+                long v = r.Read7BitEncodedInt64();
+                // The places SetCounters reads Calls, PromptTokens and CompletionTokens from.
+                if (i == 0) calls = v;
+                else if (i is 3 or 6) tokens += v;
+            }
+            return (calls, tokens);
+        }
+
         // ── metrics ──
 
         /// <summary>Every metric a query can ask for, by the name the API uses.</summary>

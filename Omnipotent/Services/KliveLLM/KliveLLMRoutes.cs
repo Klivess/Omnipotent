@@ -922,16 +922,16 @@ namespace Omnipotent.Services.KliveLLM
             var ledger = llm.Ledger;
             var live = ledger?.Health.Live().ToDictionary(l => l.Router, StringComparer.OrdinalIgnoreCase) ?? new();
             long now = Now();
-            var hours = ledger?.Db.ReadRouterRows("router_1h", now - 30L * 86_400_000, now + 3_600_000) ?? new();
+            long dayAgo = LlmTiers.Align(now - 86_400_000, LlmTier.H1);
+            var counts = ledger != null && await UseRouterHoursAsync(llm) ? ledger.Db.ReadRouterHours(now - 30L * 86_400_000, now + 3_600_000) : null;
+            var countsByRouter = counts?.GroupBy(h => h.Router, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
+            // With the counts at hand the full hours are only needed for the last day's latency.
+            var hours = ledger?.Db.ReadRouterRows("router_1h", counts != null ? dayAgo : now - 30L * 86_400_000, now + 3_600_000) ?? new();
             var byRouter = hours.GroupBy(h => h.Router, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
             var traffic = new Dictionary<string, (long Calls, long Tokens)>(StringComparer.OrdinalIgnoreCase);
             try
             {
-                foreach (var row in ledger?.Db.ReadAggregates(LlmTier.H1, LlmTiers.Align(now - 86_400_000, LlmTier.H1), now + 3_600_000) ?? new())
-                {
-                    traffic.TryGetValue(row.Router, out var t);
-                    traffic[row.Router] = (t.Calls + row.Agg.Calls, t.Tokens + row.Agg.TotalTokens);
-                }
+                if (ledger != null) traffic = ledger.Db.ReadTraffic(LlmTier.H1, dayAgo, now + 3_600_000);
             }
             catch { }
             long totalCalls = Math.Max(1, traffic.Values.Sum(t => t.Calls));
@@ -960,6 +960,8 @@ namespace Omnipotent.Services.KliveLLM
                 }
                 else keySet = true;
                 byRouter.TryGetValue(router.Id, out var rows);
+                var (uptime, latency) = ReadHours(rows, dayAgo);
+                if (countsByRouter != null) uptime = countsByRouter.GetValueOrDefault(router.Id) ?? new();
                 live.TryGetValue(router.Id, out var state);
                 traffic.TryGetValue(router.Id, out var t);
                 list.Add(new
@@ -971,8 +973,8 @@ namespace Omnipotent.Services.KliveLLM
                     defaultModel = defaultModel ?? router.DefaultModel,
                     endpoint,
                     live = state,
-                    uptime = new { h24 = Uptime(rows, now - 86_400_000), d7 = Uptime(rows, now - 7 * 86_400_000L), d30 = Uptime(rows, now - 30 * 86_400_000L) },
-                    latency24h = Latency(rows, now - 86_400_000),
+                    uptime = new { h24 = Uptime(uptime, now - 86_400_000), d7 = Uptime(uptime, now - 7 * 86_400_000L), d30 = Uptime(uptime, now - 30 * 86_400_000L) },
+                    latency24h = Latency(latency),
                     traffic24h = new { calls = t.Calls, tokens = t.Tokens, share = Math.Round((double)t.Calls / totalCalls, 4) },
                     circuits = llm.Circuits.Describe().Where(c => string.Equals(c.Router, router.Id, StringComparison.OrdinalIgnoreCase)).ToList(),
                     keySetting = router.IsLocal ? null : router.KeySetting,
@@ -981,14 +983,36 @@ namespace Omnipotent.Services.KliveLLM
             return new { asOf = now, routers = list, defaultRouter = llm.Routing.Current.Default.Router ?? llm.DefaultRouterIdNow() };
         }
 
-        private static object Uptime(List<(long Ts, string Router, string Json)>? rows, long sinceMs)
+        /// <summary>Whether router uptime may come from router_hours, the ledger's narrow copy of the hours' counts.
+        /// Off, or unreadable, reads the full hours.</summary>
+        private static async Task<bool> UseRouterHoursAsync(KliveLLM llm)
         {
-            int up = 0, degraded = 0, down = 0, none = 0;
+            try { return await llm.GetBoolOmniSetting("KliveLLM_RouterHoursTable", true); }
+            catch (InvalidDataException) { return false; }
+        }
+
+        /// <summary>One router's stored hours, each parsed once: the counts of all, and the latency of those since a time.</summary>
+        private static (List<LlmRouterHourCounts> Counts, KliveAPI.Telemetry.LogHistogram Latency) ReadHours(List<(long Ts, string Router, string Json)>? rows, long latencySinceMs)
+        {
+            var counts = new List<LlmRouterHourCounts>(rows?.Count ?? 0);
+            var latency = new KliveAPI.Telemetry.LogHistogram();
             foreach (var row in rows ?? new())
             {
-                if (row.Ts < LlmTiers.Align(sinceMs, LlmTier.H1)) continue;
                 var hour = JsonConvert.DeserializeObject<LlmRouterHour>(row.Json);
                 if (hour == null) continue;
+                counts.Add(new LlmRouterHourCounts(row.Ts, row.Router, hour.Up, hour.Degraded, hour.Down, hour.NoData, hour.ProbeOk, hour.ProbeFail));
+                if (row.Ts >= latencySinceMs && hour.LatencyHist != null) latency.Merge(LlmRouterHealth.Decode(hour.LatencyHist));
+            }
+            return (counts, latency);
+        }
+
+        private static object Uptime(List<LlmRouterHourCounts> hours, long sinceMs)
+        {
+            int up = 0, degraded = 0, down = 0, none = 0;
+            long since = LlmTiers.Align(sinceMs, LlmTier.H1);
+            foreach (var hour in hours)
+            {
+                if (hour.Ts < since) continue;
                 up += hour.Up; degraded += hour.Degraded; down += hour.Down; none += hour.NoData;
             }
             int measured = up + degraded + down;
@@ -1003,15 +1027,8 @@ namespace Omnipotent.Services.KliveLLM
             };
         }
 
-        private static object Latency(List<(long Ts, string Router, string Json)>? rows, long sinceMs)
+        private static object Latency(KliveAPI.Telemetry.LogHistogram merged)
         {
-            var merged = new KliveAPI.Telemetry.LogHistogram();
-            foreach (var row in rows ?? new())
-            {
-                if (row.Ts < LlmTiers.Align(sinceMs, LlmTier.H1)) continue;
-                var hour = JsonConvert.DeserializeObject<LlmRouterHour>(row.Json);
-                if (hour?.LatencyHist != null) merged.Merge(LlmRouterHealth.Decode(hour.LatencyHist));
-            }
             return merged.Count == 0 ? new { count = 0L, p50 = (double?)null, p95 = (double?)null, p99 = (double?)null }
                 : new { count = merged.Count, p50 = (double?)Math.Round(merged.Percentile(0.5)), p95 = (double?)Math.Round(merged.Percentile(0.95)), p99 = (double?)Math.Round(merged.Percentile(0.99)) };
         }
@@ -1024,7 +1041,11 @@ namespace Omnipotent.Services.KliveLLM
             if (!LlmQuerySpec.TryParse(parameters, Now(), Earliest(ledger), ledger.Options, out var spec, out string? error))
                 throw new RouteError(error ?? "Invalid query.");
             long now = Now();
-            var strip = ledger.Db.ReadRouterRows("router_1h", LlmTiers.Align(now - 90L * 86_400_000, LlmTier.H1), now + 3_600_000, router.Id)
+            long stripFrom = LlmTiers.Align(now - 90L * 86_400_000, LlmTier.H1);
+            var counts = await UseRouterHoursAsync(llm) ? ledger.Db.ReadRouterHours(stripFrom, now + 3_600_000, router.Id) : null;
+            var strip = counts?
+                .Select(h => new { ts = h.Ts, up = h.Up, degraded = h.Degraded, down = h.Down, noData = h.NoData, probeOk = h.ProbeOk, probeFail = h.ProbeFail })
+                .ToList() ?? ledger.Db.ReadRouterRows("router_1h", stripFrom, now + 3_600_000, router.Id)
                 .Select(r => JsonConvert.DeserializeObject<LlmRouterHour>(r.Json))
                 .Where(h => h != null)
                 .Select(h => new { ts = h!.Ts, up = h.Up, degraded = h.Degraded, down = h.Down, noData = h.NoData, probeOk = h.ProbeOk, probeFail = h.ProbeFail })

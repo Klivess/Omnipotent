@@ -39,6 +39,9 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
         };
     }
 
+    /// <summary>What router_hours keeps of one router_1h row: its counts, without the histogram and gauges.</summary>
+    public readonly record struct LlmRouterHourCounts(long Ts, string Router, int Up, int Degraded, int Down, int NoData, long ProbeOk, long ProbeFail);
+
     public sealed class LlmCallFilter
     {
         public long FromMs;
@@ -267,6 +270,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                     cmd.Parameters.AddWithValue("$r", router);
                     cmd.Parameters.AddWithValue("$p", json);
                     cmd.ExecuteNonQuery();
+                    if (table == "router_1h") StoreRouterHour(conn, tx, ts, router, json);
                 }
                 foreach (var (ts, kind, title, detail) in batch.Marks)
                 {
@@ -282,6 +286,194 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 tx.Commit();
             }
             finally { WriteLock.Release(); }
+        }
+
+        // ── router_hours: the counts of router_1h ──
+
+        // The routers list adds up 30 days of hours and a router's page shows 90: four to six numbers from a row whose
+        // JSON also holds a histogram and gauges. router_hours keeps only those numbers, by router.
+        //
+        // router_1h is the source of truth. It is written by Write (LlmTelemetry.Process: closed minutes, those held
+        // through a fault included) and Prune, and both change router_hours in the same transaction. Recovered and
+        // imported calls and renamed services do not touch it. An older build writes router_1h alone; CheckRouterHours
+        // finds that at the next start. A router_1h row changed by hand is not noticed: drop router_hours and restart,
+        // and it is filled again. Nothing else reads it, so it can be dropped at any time.
+        //
+        // The row with no router says from when it is complete. Without that row it is not used.
+
+        /// <summary>Days of router_1h copied when router_hours is filled: the longest any page reads, and a day.</summary>
+        private const int RouterHoursDays = 91;
+        /// <summary>One seek for each router there is, not a walk of every hour kept.</summary>
+        private const string EachRouter = "WITH RECURSIVE r(router) AS (SELECT MIN(router) FROM router_hours WHERE router > '' " +
+            "UNION ALL SELECT (SELECT MIN(router) FROM router_hours WHERE router > r.router) FROM r WHERE r.router IS NOT NULL) ";
+        private volatile bool routerHoursChecked;
+        private volatile bool routerHoursDamaged;
+
+        private static void CreateRouterHours(SqliteConnection conn, SqliteTransaction tx)
+            => Execute(conn, tx, "CREATE TABLE IF NOT EXISTS router_hours (router TEXT NOT NULL, ts INTEGER NOT NULL, up INTEGER NOT NULL, degraded INTEGER NOT NULL, " +
+                                 "down INTEGER NOT NULL, nodata INTEGER NOT NULL, probe_ok INTEGER NOT NULL, probe_fail INTEGER NOT NULL, PRIMARY KEY (router, ts)) WITHOUT ROWID;");
+
+        private static void Execute(SqliteConnection conn, SqliteTransaction tx, string sql)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = sql;
+            cmd.ExecuteNonQuery();
+        }
+
+        /// <summary>The counts in a router_1h payload; null for an empty one. Throws <see cref="JsonException"/> when it is damaged.</summary>
+        private static LlmRouterHourCounts? CountsOf(long ts, string router, string json)
+        {
+            var hour = JsonConvert.DeserializeObject<LlmRouterHour>(json);
+            if (hour == null) return null;
+            if (hour.Ts != ts) throw new JsonSerializationException($"The hour of {router} at {ts} says it is {hour.Ts}.");
+            return new LlmRouterHourCounts(ts, router, hour.Up, hour.Degraded, hour.Down, hour.NoData, hour.ProbeOk, hour.ProbeFail);
+        }
+
+        private static void PutRouterHour(SqliteConnection conn, SqliteTransaction tx, LlmRouterHourCounts h, bool replace)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = $"INSERT OR {(replace ? "REPLACE" : "IGNORE")} INTO router_hours(router, ts, up, degraded, down, nodata, probe_ok, probe_fail) VALUES ($r, $ts, $up, $deg, $down, $none, $ok, $fail);";
+            cmd.Parameters.AddWithValue("$r", h.Router);
+            cmd.Parameters.AddWithValue("$ts", h.Ts);
+            cmd.Parameters.AddWithValue("$up", h.Up);
+            cmd.Parameters.AddWithValue("$deg", h.Degraded);
+            cmd.Parameters.AddWithValue("$down", h.Down);
+            cmd.Parameters.AddWithValue("$none", h.NoData);
+            cmd.Parameters.AddWithValue("$ok", h.ProbeOk);
+            cmd.Parameters.AddWithValue("$fail", h.ProbeFail);
+            cmd.ExecuteNonQuery();
+        }
+
+        private void StoreRouterHour(SqliteConnection conn, SqliteTransaction tx, long ts, string router, string json)
+        {
+            CreateRouterHours(conn, tx);
+            LlmRouterHourCounts? counts = null;
+            try { counts = CountsOf(ts, router, json); } catch (JsonException) { }
+            if (counts is { } h && router.Length > 0) { PutRouterHour(conn, tx, h, replace: true); return; }
+            // An hour that cannot be copied: from here on only router_1h has everything.
+            routerHoursDamaged = true;
+            Execute(conn, tx, "DELETE FROM router_hours WHERE router = '';");
+        }
+
+        /// <summary>
+        /// Whether router_hours is complete and in step. Call it before this run's first write: an older build that
+        /// ran in between always leaves its last write in the newest hour of router_1h, as a row router_hours lacks or
+        /// one with more minutes in it. When it is not in step it is emptied, for <see cref="FillRouterHours"/>.
+        /// </summary>
+        public bool CheckRouterHours()
+        {
+            WriteLock.Wait();
+            try
+            {
+                using var conn = Open();
+                using var tx = conn.BeginTransaction();
+                CreateRouterHours(conn, tx);
+                bool complete = CoveredFrom(conn, tx) != null && NewestRouterHoursMatch(conn, tx);
+                if (!complete) Execute(conn, tx, "DELETE FROM router_hours;");
+                tx.Commit();
+                routerHoursChecked = true;
+                return complete;
+            }
+            finally { WriteLock.Release(); }
+        }
+
+        private static long? CoveredFrom(SqliteConnection conn, SqliteTransaction tx)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "SELECT ts FROM router_hours WHERE router = '';";
+            return cmd.ExecuteScalar() is long from ? from : null;
+        }
+
+        private static bool NewestRouterHoursMatch(SqliteConnection conn, SqliteTransaction tx)
+        {
+            var newest = new List<(long Ts, string Router, string Json)>();
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "SELECT ts, router, payload FROM router_1h WHERE ts = (SELECT MAX(ts) FROM router_1h);";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read()) newest.Add((reader.GetInt64(0), reader.GetString(1), reader.GetString(2)));
+            }
+            foreach (var (ts, router, json) in newest)
+            {
+                LlmRouterHourCounts? counts;
+                try { counts = CountsOf(ts, router, json); } catch (JsonException) { return false; }
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "SELECT ts, router, up, degraded, down, nodata, probe_ok, probe_fail FROM router_hours WHERE router = $r AND ts = $ts;";
+                cmd.Parameters.AddWithValue("$r", router);
+                cmd.Parameters.AddWithValue("$ts", ts);
+                using var reader = cmd.ExecuteReader();
+                if (!reader.Read() || ReadCounts(reader) != counts) return false;
+            }
+            return newest.Count > 0;
+        }
+
+        private static LlmRouterHourCounts ReadCounts(SqliteDataReader r)
+            => new(r.GetInt64(0), r.GetString(1), r.GetInt32(2), r.GetInt32(3), r.GetInt32(4), r.GetInt32(5), r.GetInt64(6), r.GetInt64(7));
+
+        /// <summary>
+        /// Copies the counts of the last <see cref="RouterHoursDays"/> days into the emptied router_hours, a day at a
+        /// time. router_1h is read without the write lock, and a row <see cref="Write"/> has put there meanwhile is
+        /// newer and stays. Throws on a damaged hour; router_hours then stays unused.
+        /// </summary>
+        public void FillRouterHours(CancellationToken ct)
+        {
+            const long day = 86_400_000;
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            long from = LlmTiers.Align(now - RouterHoursDays * day, LlmTier.H1);
+            for (long start = from; ; start += day)
+            {
+                ct.ThrowIfCancellationRequested();
+                bool last = start + day > now;
+                var hours = new List<LlmRouterHourCounts>();
+                foreach (var (ts, router, json) in ReadRouterRows("router_1h", start, last ? long.MaxValue : start + day))
+                    if (router.Length > 0 && CountsOf(ts, router, json) is { } h) hours.Add(h);
+                if (hours.Count > 0 || last)
+                {
+                    WriteLock.Wait(ct);
+                    try
+                    {
+                        using var conn = Open();
+                        using var tx = conn.BeginTransaction();
+                        foreach (var h in hours) PutRouterHour(conn, tx, h, replace: false);
+                        if (last && !routerHoursDamaged) PutRouterHour(conn, tx, new LlmRouterHourCounts(from, "", 0, 0, 0, 0, 0, 0), replace: true);
+                        tx.Commit();
+                    }
+                    finally { WriteLock.Release(); }
+                }
+                if (last) return;
+            }
+        }
+
+        /// <summary>The counts of router_1h's hours in [from, to), each router's in time order, or null when
+        /// router_hours cannot answer: then read router_1h itself.</summary>
+        public List<LlmRouterHourCounts>? ReadRouterHours(long fromMs, long toMs, string? router = null)
+        {
+            if (!routerHoursChecked || routerHoursDamaged) return null;
+            try
+            {
+                using var conn = Open();
+                using var tx = conn.BeginTransaction(deferred: true);
+                if (CoveredFrom(conn, tx) is not { } covered || covered > fromMs) return null;
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                const string columns = "h.ts, h.router, h.up, h.degraded, h.down, h.nodata, h.probe_ok, h.probe_fail";
+                cmd.CommandText = router == null
+                    ? EachRouter + $"SELECT {columns} FROM r CROSS JOIN router_hours h WHERE h.router = r.router AND h.ts >= $from AND h.ts < $to;"
+                    : $"SELECT {columns} FROM router_hours h WHERE h.router = $r AND h.router > '' AND h.ts >= $from AND h.ts < $to ORDER BY h.ts;";
+                cmd.Parameters.AddWithValue("$from", fromMs);
+                cmd.Parameters.AddWithValue("$to", toMs);
+                if (router != null) cmd.Parameters.AddWithValue("$r", router);
+                var rows = new List<LlmRouterHourCounts>();
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read()) rows.Add(ReadCounts(reader));
+                return rows;
+            }
+            catch (SqliteException) { return null; }
         }
 
         // ── a one-time import's progress ──
@@ -483,6 +675,26 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 });
             }
             return rows;
+        }
+
+        /// <summary>Calls and tokens of each router in [from, to), without decoding the rows' histograms.</summary>
+        public Dictionary<string, (long Calls, long Tokens)> ReadTraffic(LlmTier tier, long fromMs, long toMs)
+        {
+            var traffic = new Dictionary<string, (long Calls, long Tokens)>(StringComparer.OrdinalIgnoreCase);
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"SELECT router, payload FROM {LlmTiers.Table(tier)} WHERE ts >= $from AND ts < $to;";
+            cmd.Parameters.AddWithValue("$from", fromMs);
+            cmd.Parameters.AddWithValue("$to", toMs);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                string router = reader.GetString(0);
+                var (calls, tokens) = LlmAggregate.CallsAndTokens((byte[])reader.GetValue(1));
+                traffic.TryGetValue(router, out var t);
+                traffic[router] = (t.Calls + calls, t.Tokens + tokens);
+            }
+            return traffic;
         }
 
         private static readonly Dictionary<string, string> FilterColumns = new(StringComparer.OrdinalIgnoreCase)
@@ -742,10 +954,20 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             try
             {
                 using var conn = Open();
+                using var tx = conn.BeginTransaction();
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = $"DELETE FROM {table} WHERE {column} < $cut;";
+                cmd.Transaction = tx;
                 cmd.Parameters.AddWithValue("$cut", olderThanMs);
-                return cmd.ExecuteNonQuery();
+                if (table == "router_1h")
+                {
+                    CreateRouterHours(conn, tx);
+                    cmd.CommandText = $"DELETE FROM router_hours WHERE router IN ({EachRouter}SELECT router FROM r WHERE router IS NOT NULL) AND ts < $cut;";
+                    cmd.ExecuteNonQuery();
+                }
+                cmd.CommandText = $"DELETE FROM {table} WHERE {column} < $cut;";
+                int removed = cmd.ExecuteNonQuery();
+                tx.Commit();
+                return removed;
             }
             finally { WriteLock.Release(); }
         }
