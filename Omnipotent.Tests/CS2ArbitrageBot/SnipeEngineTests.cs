@@ -186,6 +186,30 @@ public class SnipeEngineTests
     }
 
     [Fact]
+    public async Task WithTheSteamExitOffNothingIsBoughtForSteamOrLookedUpThere()
+    {
+        var csfloat = CSFloat();
+        var steam = Steam(new() { ["Good"] = (1200, 1250) });
+        var host = new FakeSnipeHost(csfloat, steam);
+        host.Settings.Evaluation.AllowSteamExit = false;
+        var engine = new SnipeEngine(host);
+        var cycle = new ScanCycleSummary();
+        await engine.ProcessListingsAsync(new[] { L("g", "Good", 1000, null) }, "feed", cycle, CancellationToken.None);
+        await engine.RunStructuralScanAsync(CancellationToken.None);
+
+        Assert.Equal(1, cycle.Evaluated);
+        Assert.Equal(0, cycle.SteamLookups);
+        Assert.Empty(steam.Requests);
+        Assert.Empty(Buys(csfloat));
+        Assert.Contains("switched off", engine.GetStatus().LastStructuralSummary);
+
+        // An extreme discount still gets its Steam corroboration, whatever the Steam bar says.
+        host.Settings.Evaluation.MinimumSteamRoiPercent = 888;
+        await engine.ProcessListingsAsync(new[] { L("x", "Good", 500, 1500) }, "feed", cycle, CancellationToken.None);
+        Assert.Equal(1, cycle.SteamLookups);
+    }
+
+    [Fact]
     public async Task PurchaseGuardsBlockWithoutCallingCSFloat()
     {
         var csfloat = CSFloat();

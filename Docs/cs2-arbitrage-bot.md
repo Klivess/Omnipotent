@@ -175,6 +175,7 @@ The result is published as the "liquidity plan" (KM page and `/produceliquidityp
 | `PurchaseCSFloatArbitrageOpportunities` | true | Buy; when false, opportunities are only alerted |
 | `CS2ArbitrageMinimumSteamROIPercent` | 10 | ROI bar for the Steam exit |
 | `CS2ArbitrageMinimumRelistROIPercent` | 10 | ROI bar for the CSFloat-relist exit |
+| `CS2ArbitrageAllowSteamExit` | true | Consider selling on the Steam Market. Off: nothing is bought for or sold on Steam, live relists are never withdrawn to Steam, and the structural scan is skipped. With both exits off, held items wait |
 | `CS2ArbitrageAllowCSFloatRelistExit` | true | Consider relisting on CSFloat |
 | `CS2ArbitrageMinimumProfitPence` | 40 | Minimum absolute profit per trade (each trade costs a manual trade accept) |
 | `CS2ArbitrageMinimumListingPriceCents` | 200 | Feed and sweep price floor (USD cents) |

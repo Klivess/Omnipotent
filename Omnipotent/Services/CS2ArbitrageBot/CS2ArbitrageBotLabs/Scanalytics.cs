@@ -110,7 +110,9 @@ namespace Omnipotent.Services.CS2ArbitrageBot.CS2ArbitrageBotLabs
             {
                 aggregate.Record(evaluation);
                 aggregateDirty = true;
-                double nearestThreshold = Math.Min(settings.MinimumSteamRoiPercent, settings.MinimumRelistRoiPercent) / 100.0;
+                double nearestThreshold = (!settings.AllowSteamExit ? settings.MinimumRelistRoiPercent
+                    : !settings.AllowRelistExit ? settings.MinimumSteamRoiPercent
+                    : Math.Min(settings.MinimumSteamRoiPercent, settings.MinimumRelistRoiPercent)) / 100.0;
                 if (evaluation.ShouldBuy || evaluation.BestRoi >= nearestThreshold - NotableRoiMargin)
                 {
                     recentNotable.AddFirst(evaluation);

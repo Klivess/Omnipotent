@@ -228,6 +228,35 @@ public class ExitManagerTests
         Assert.Equal(T0.AddDays(10), p.RelistExposureUpdatedUtc);
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("the login needs approving")]
+    public async Task WithTheSteamExitOffTheItemIsRelistedEvenWhenSteamPaysMore(string? steamProblem)
+    {
+        var host = new FakeExitHost(CSFloat(), Steam(bid: 600)) { ExitEnvironment = ExitEnvironment.Default with { SteamUnavailableReason = steamProblem } };
+        host.Settings.Evaluation.AllowSteamExit = false;
+        var p = Position();
+        Assert.Equal("relist", await new ExitManager(host, () => T0).RunSaleAsync(p, CancellationToken.None));
+        Assert.Equal("list", Assert.Single(host.Actions).Action);
+
+        // Nor does a review withdraw the relist to sell it on Steam.
+        Assert.NotEqual("steam", await new ExitManager(host, () => T0.AddDays(1)).ReviewListingAsync(p, CancellationToken.None));
+        Assert.DoesNotContain(host.Actions, a => a.Action is "steam" or "delist");
+    }
+
+    [Fact]
+    public async Task WithBothExitsOffTheItemIsHeldWithoutCountingAFailedSale()
+    {
+        var host = new FakeExitHost(CSFloat(), Steam());
+        host.Settings.Evaluation.AllowSteamExit = false;
+        host.Settings.Evaluation.AllowRelistExit = false;
+        var p = Position();
+        Assert.Equal("paused", await new ExitManager(host, () => T0).RunSaleAsync(p, CancellationToken.None));
+        Assert.Empty(host.Actions);
+        Assert.Equal(0, p.SaleAttempts);
+        Assert.Equal(T0 + ExitManager.DeferralDelay, p.SaleDeferredUntilUtc);
+    }
+
     [Fact]
     public async Task ALapsedSteamLoginParksTheSaleWithoutCountingItThenTakesTheRelist()
     {
