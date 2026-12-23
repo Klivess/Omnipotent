@@ -851,6 +851,44 @@ CREATE TABLE IF NOT EXISTS tripwire_summary_snapshots (
             finally { snapshotGate.Release(); }
         }
 
+        /// <summary>
+        /// Marks the saved summaries that a refresh would write again unchanged as up to date, all in one write, and
+        /// returns whose they were. That is so when neither the summary nor the events have a trip inside its longest
+        /// window (30 days and an hour; an empty window can only fill by a new trip) and its totals are the tripwire's.
+        /// A window that has just emptied still has its last trips in the saved summary, so it is not one of these.
+        /// Every writer of events changes a total or has the tripwire marked for a refresh: <see cref="RecordEventAsync"/>
+        /// and <see cref="ClearEventsAsync"/> both, <see cref="CleanupExpiredEventsAsync"/> both,
+        /// <see cref="UpdateGeoAsync"/> the mark. An edit of an old event by hand shows within six hours, when the
+        /// clean-up marks every tripwire.
+        /// </summary>
+        /// <param name="ids">Tripwires that are not marked for a refresh.</param>
+        public async Task<HashSet<string>> KeepQuietSummariesAsync(IReadOnlyCollection<string> ids, CancellationToken ct = default)
+        {
+            var kept = new HashSet<string>(StringComparer.Ordinal);
+            if (ids.Count == 0) return kept;
+            await WithWriteLockAsync(async conn =>
+            {
+                await using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"UPDATE tripwire_summary_snapshots SET generated_utc=$now
+                    WHERE tripwire_id IN (SELECT value FROM json_each($ids))
+                    AND NOT EXISTS (SELECT 1 FROM tripwire_events e
+                        WHERE e.tripwire_id=tripwire_summary_snapshots.tripwire_id AND e.tripped_utc >= $since)
+                    AND json_extract(summary_json,'$.tripsLast24Hours')=0 AND json_extract(summary_json,'$.tripsLast7Days')=0
+                    AND json_array_length(summary_json,'$.hourly')=0 AND json_array_length(summary_json,'$.daily')=0
+                    AND EXISTS (SELECT 1 FROM tripwires w WHERE w.id=tripwire_summary_snapshots.tripwire_id
+                        AND w.total_trips=json_extract(tripwire_summary_snapshots.summary_json,'$.totalTrips')
+                        AND w.retained_event_count=json_extract(tripwire_summary_snapshots.summary_json,'$.retainedTrips'))
+                    RETURNING tripwire_id";
+                var now = DateTimeOffset.UtcNow;
+                cmd.Parameters.AddWithValue("$ids", JsonConvert.SerializeObject(ids));
+                cmd.Parameters.AddWithValue("$now", Iso(now));
+                cmd.Parameters.AddWithValue("$since", Iso(now.AddDays(-30).AddHours(-1)));
+                await using var reader = await cmd.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct)) kept.Add(reader.GetString(0));
+            }, ct);
+            return kept;
+        }
+
         public async Task<List<string>> ListTripwireIdsAsync(CancellationToken ct = default)
         {
             var ids = new List<string>();

@@ -616,6 +616,25 @@ namespace Omnipotent.Services.Tripwires
             return model;
         }
 
+        /// <summary>
+        /// The minute's refresh: every tripwire but the quiet ones, whose summary would come out the same. A quiet one
+        /// that is tripped while the others are worked through is still taken in its turn.
+        /// </summary>
+        private async Task<IEnumerable<string>> StaleSummariesAsync(CancellationToken ct)
+        {
+            var all = await Store.ListTripwireIdsAsync(ct);
+            try
+            {
+                var quiet = await Store.KeepQuietSummariesAsync(all.Where(id => !dirtySummaries.ContainsKey(id)).ToList(), ct);
+                return all.Where(id => !quiet.Contains(id) || dirtySummaries.ContainsKey(id));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _ = ServiceLogError(ex, "Tripwire quiet summaries could not be kept; all are refreshed.", false);
+                return all;
+            }
+        }
+
         private async Task SummaryRefreshLoopAsync(CancellationToken ct)
         {
             using var timer = new PeriodicTimer(TimeSpan.FromSeconds(5));
@@ -629,7 +648,7 @@ namespace Omnipotent.Services.Tripwires
                         bool full = DateTimeOffset.UtcNow >= nextFullRefresh;
                         if (full) nextFullRefresh = DateTimeOffset.UtcNow.AddMinutes(1);
                         IEnumerable<string> ids = full
-                            ? await Store.ListTripwireIdsAsync(ct)
+                            ? await StaleSummariesAsync(ct)
                             : dirtySummaries.Keys.ToArray();
                         foreach (string id in ids)
                         {
