@@ -231,12 +231,23 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Jobs
         private async Task RunLoopAsync(LaneOptions lane, string owner, bool express = false)
         {
             var token = stopping.Token;
+            // True when the worker looks up because its wait ran out, not because a job was queued or one has just ended:
+            // it then asks on a read connection first, and leaves the store's one writer alone while there is nothing.
+            bool unprompted = false;
             while (!token.IsCancellationRequested)
             {
                 JobRecord? job;
                 try
                 {
                     await gate.WaitAsync(lane.Lane, token).ConfigureAwait(false);
+                    if (unprompted && !(express
+                            ? queue.AnyReady(lane.Lane, lane.ModuleLimit + lane.Express, lane.MaxPerBacklog, ShortKinds(lane))
+                            : queue.AnyReady(lane.Lane, lane.ModuleLimit, lane.MaxPerBacklog)))
+                    {
+                        unprompted = !await WaitForWorkAsync(lane, token).ConfigureAwait(false);
+                        continue;
+                    }
+                    unprompted = false;
                     // An express worker may hold one job of a module beside those its ordinary workers hold, so a module's
                     // minute-by-minute work is not kept waiting by that module's own long job.
                     job = express
@@ -253,7 +264,7 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Jobs
 
                 if (job == null)
                 {
-                    await WaitForWorkAsync(lane, token).ConfigureAwait(false);
+                    unprompted = !await WaitForWorkAsync(lane, token).ConfigureAwait(false);
                     continue;
                 }
 
@@ -314,10 +325,11 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Jobs
         /// </summary>
         internal static int MaxLeftBehind { get; set; } = 6;
 
-        private async Task WaitForWorkAsync(LaneOptions lane, CancellationToken token)
+        /// <summary>True when a job was queued in the lane, false when the wait ran out.</summary>
+        private async Task<bool> WaitForWorkAsync(LaneOptions lane, CancellationToken token)
         {
-            try { await wake[lane.Lane].WaitAsync(lane.IdlePoll, token).ConfigureAwait(false); }
-            catch (OperationCanceledException) { /* stopping: the loop condition exits */ return; }
+            try { return await wake[lane.Lane].WaitAsync(lane.IdlePoll, token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { /* stopping: the loop condition exits */ return false; }
         }
 
         private static async Task DelayQuietly(TimeSpan delay, CancellationToken token)

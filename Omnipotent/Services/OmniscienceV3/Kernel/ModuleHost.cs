@@ -315,12 +315,24 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel
             if (!enabled) await Jobs.CancelModuleAsync(moduleId, ct).ConfigureAwait(false);
         }
 
-        private Dictionary<string, (bool Enabled, long Watermark, StateDoc State)> ReadModuleStates()
+        private Dictionary<string, (bool Enabled, long Watermark)> ReadModuleStates()
         {
             using var c = stores.Intel.OpenRead();
-            return c.Query(null, "SELECT module_id, enabled, watermark_seq, state_json FROM module_state",
-                    r => (Id: r.GetString(0), Enabled: r.GetInt32(1) == 1, Watermark: r.GetInt64(2), State: ParseState(r.GetStringOrNull(3))))
-                .ToDictionary(x => x.Id, x => (x.Enabled, x.Watermark, x.State), StringComparer.Ordinal);
+            return c.Query(null, "SELECT module_id, enabled, watermark_seq FROM module_state",
+                    r => (Id: r.GetString(0), Enabled: r.GetInt32(1) == 1, Watermark: r.GetInt64(2)))
+                .ToDictionary(x => x.Id, x => (x.Enabled, x.Watermark), StringComparer.Ordinal);
+        }
+
+        /// <summary>What a planning pass needs of every module, in one read: its schedules, and whether it has dirty rows at
+        /// all (one seek per module; the rows themselves are read only where there are some).</summary>
+        private Dictionary<string, (bool Enabled, long Watermark, StateDoc State, bool HasDirty)> ReadPlanStates()
+        {
+            using var c = stores.Intel.OpenRead();
+            return c.Query(null, """
+                    SELECT module_id, enabled, watermark_seq, state_json, EXISTS(SELECT 1 FROM module_dirty d WHERE d.module_id=s.module_id)
+                    FROM module_state s
+                    """, r => (Id: r.GetString(0), Enabled: r.GetInt32(1) == 1, Watermark: r.GetInt64(2), State: ParseState(r.GetStringOrNull(3)), HasDirty: r.GetInt64(4) == 1))
+                .ToDictionary(x => x.Id, x => (x.Enabled, x.Watermark, x.State, x.HasDirty), StringComparer.Ordinal);
         }
 
         // ── change feed ──────────────────────────────────────────────────────────
@@ -401,7 +413,7 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel
 
         private async Task<int> PlanCoreAsync(CancellationToken ct)
         {
-            var states = ReadModuleStates();
+            var states = ReadPlanStates();
             var tz = Settings.KlivesZone;
             int planned = 0;
             foreach (var m in ordered)
@@ -428,9 +440,10 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel
                         : now + (long)s.Every!.Value.TotalMilliseconds;
                 }
 
-                List<(string Kind, string Id, long Seq)> dirtyRows;
-                using (var c = stores.Intel.OpenRead())
+                var dirtyRows = new List<(string Kind, string Id, long Seq)>();
+                if (st.HasDirty)
                 {
+                    using var c = stores.Intel.OpenRead();
                     dirtyRows = c.Query(null,
                         "SELECT subject_kind, subject_id, dirty_since_seq FROM module_dirty WHERE module_id=$m ORDER BY dirty_at_ms LIMIT $l",
                         r => (r.GetString(0), r.GetString(1), r.GetInt64(2)), ("$m", id), ("$l", options.PlanBatch));

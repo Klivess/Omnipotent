@@ -118,6 +118,11 @@ namespace Omnipotent.Services.OmniscienceV3.Storage.Sqlite
             [System.Runtime.CompilerServices.CallerMemberName] string caller = "", [System.Runtime.CompilerServices.CallerFilePath] string file = "") =>
             WriteAsync<bool>((c, tx) => { work(c, tx); return true; }, ct, caller, file);
 
+        /// <summary>True while a write that was asked for has not been committed or refused yet. When this is false, a read
+        /// opened afterwards sees every write asked for before: the count goes up before a write is queued and down only
+        /// after its batch has ended.</summary>
+        internal bool HasPendingWrites => (writer?.PendingOperations ?? 0) > 0;
+
         public StoreHealth GetHealth()
         {
             long fileBytes = File.Exists(Path) ? new FileInfo(Path).Length : 0;

@@ -169,53 +169,12 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Jobs
             {
                 long now = clock.NowMs;
                 string laneName = lane.ToString();
-                static Dictionary<string, List<string>> ByModule(IReadOnlyCollection<(string Module, string Kind)> kinds) =>
-                    kinds.GroupBy(e => e.Module, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Select(e => e.Kind).Distinct(StringComparer.Ordinal).ToList(), StringComparer.Ordinal);
                 var excluded = exclude is { Count: > 0 } ? ByModule(exclude) : null;
                 var allowed = only != null ? ByModule(only) : null;
-                // job_counts is kept by triggers: a few rows per module, read in place of a scan of the queue.
-                var modules = c.Query(tx, """
-                    SELECT module_id, SUM(CASE WHEN state='queued' THEN n ELSE 0 END), SUM(CASE WHEN state='leased' THEN n ELSE 0 END)
-                    FROM job_counts WHERE lane=$l AND state IN ('queued','leased') GROUP BY module_id ORDER BY module_id
-                    """, r => (Module: r.GetString(0), Queued: r.GetInt64(1), Leased: r.GetInt64(2)), ("$l", laneName))
-                    .Where(m => m.Queued > 0 && m.Leased < (m.Queued > BacklogJobs ? Math.Min(maxPerModule, maxPerBacklog) : maxPerModule))
-                    // A worker with a list of kinds looks only at the modules those belong to, and never at a backlog:
-                    // finding one kind among a backlog's rows would mean walking them.
-                    .Where(m => allowed == null || (allowed.ContainsKey(m.Module) && m.Queued <= BacklogJobs)).ToList();
+                var modules = OpenModules(c, tx, laneName, maxPerModule, maxPerBacklog, allowed);
                 if (modules.Count == 0) return null;
 
-                // A module's best ready job at each priority it has queued, highest first: one index seek per level.
-                // Kinds the worker does not take are left out (the kind is on the row, so a level made only of those is
-                // walked; a module is at most BacklogJobs deep here, and a backlog is passed over whole below).
-                IEnumerable<Candidate> Levels(string module, int levels)
-                {
-                    var args = new List<(string, object?)> { ("$l", laneName), ("$m", module), ("$now", now) };
-                    string notKinds = "";
-                    if (excluded != null && excluded.TryGetValue(module, out var kinds))
-                    {
-                        for (int i = 0; i < kinds.Count; i++) args.Add(("$x" + i.ToString(System.Globalization.CultureInfo.InvariantCulture), kinds[i]));
-                        notKinds = " AND kind NOT IN (" + string.Join(",", kinds.Select((_, i) => "$x" + i.ToString(System.Globalization.CultureInfo.InvariantCulture))) + ")";
-                    }
-                    if (allowed != null && allowed.TryGetValue(module, out var taken))
-                    {
-                        for (int i = 0; i < taken.Count; i++) args.Add(("$y" + i.ToString(System.Globalization.CultureInfo.InvariantCulture), taken[i]));
-                        notKinds += " AND kind IN (" + string.Join(",", taken.Select((_, i) => "$y" + i.ToString(System.Globalization.CultureInfo.InvariantCulture))) + ")";
-                    }
-                    int? below = null;
-                    for (int level = 0; level < levels; level++)
-                    {
-                        var p = below is { } b ? args.Append(("$below", (object?)b)).ToArray() : args.ToArray();
-                        var found = c.Query(tx, $"""
-                            SELECT job_id, priority, not_before_ms, created_at_ms FROM jobs INDEXED BY ix_jobs_fair
-                            WHERE lane=$l AND state='queued' AND module_id=$m AND not_before_ms <= $now{(below == null ? "" : " AND priority < $below")}{notKinds}
-                            ORDER BY priority DESC, not_before_ms, job_id
-                            LIMIT 1
-                            """, r => (Candidate?)new Candidate(module, r.GetInt64(0), r.GetInt32(1), r.GetInt64(2), r.GetInt64(3)), p).FirstOrDefault();
-                        if (found is not { } candidate) yield break; // nothing ready below this level
-                        yield return candidate;
-                        below = candidate.Priority;
-                    }
-                }
+                IEnumerable<Candidate> Levels(string module, int levels) => ReadyLevels(c, tx, laneName, now, excluded, allowed, module, levels);
 
                 // The ordinary modules' ready jobs, compared as one queue.
                 Candidate? ordinary = null;
@@ -264,6 +223,82 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Jobs
                     """, ("$o", owner), ("$exp", now + (long)leaseDuration.TotalMilliseconds), ("$now", now), ("$id", job.JobId));
                 return Read(c, tx, job.JobId);
             }, ct);
+        }
+
+        /// <summary>
+        /// Whether <see cref="LeaseNextAsync"/>, asked now with the same limits, would find a job: the same modules and the
+        /// same index seeks, on a read connection and without the store's one writer. For a worker that looks up from an
+        /// idle wait; it decides nothing about which job is taken.
+        /// <para>A lease waits its turn behind every write asked for before it, and sees them. So while any write is still
+        /// under way the answer is yes, and the lease finds out as it always did; when none is, this read sees them all.
+        /// A look that fails also says yes: the lease then meets the same trouble and reports it.</para>
+        /// </summary>
+        internal bool AnyReady(Lane lane, int maxPerModule = int.MaxValue, int maxPerBacklog = int.MaxValue, IReadOnlyCollection<(string Module, string Kind)>? only = null)
+        {
+            if (only is { Count: 0 }) return false;
+            if (intel.HasPendingWrites) return true;
+            try
+            {
+                long now = clock.NowMs;
+                string laneName = lane.ToString();
+                var allowed = only != null ? ByModule(only) : null;
+                using var c = intel.OpenRead();
+                return OpenModules(c, null, laneName, maxPerModule, maxPerBacklog, allowed)
+                    .Any(m => ReadyLevels(c, null, laneName, now, null, allowed, m.Module, 1).Any());
+            }
+            catch (SqliteException) { return true; }
+        }
+
+        private static Dictionary<string, List<string>> ByModule(IReadOnlyCollection<(string Module, string Kind)> kinds) =>
+            kinds.GroupBy(e => e.Module, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Select(e => e.Kind).Distinct(StringComparer.Ordinal).ToList(), StringComparer.Ordinal);
+
+        /// <summary>The modules with jobs queued in a lane that may hold one more of its workers.</summary>
+        private static List<(string Module, long Queued, long Leased)> OpenModules(SqliteConnection c, SqliteTransaction? tx, string laneName,
+            int maxPerModule, int maxPerBacklog, Dictionary<string, List<string>>? allowed)
+        {
+            // job_counts is kept by triggers: a few rows per module, read in place of a scan of the queue.
+            return c.Query(tx, """
+                SELECT module_id, SUM(CASE WHEN state='queued' THEN n ELSE 0 END), SUM(CASE WHEN state='leased' THEN n ELSE 0 END)
+                FROM job_counts WHERE lane=$l AND state IN ('queued','leased') GROUP BY module_id ORDER BY module_id
+                """, r => (Module: r.GetString(0), Queued: r.GetInt64(1), Leased: r.GetInt64(2)), ("$l", laneName))
+                .Where(m => m.Queued > 0 && m.Leased < (m.Queued > BacklogJobs ? Math.Min(maxPerModule, maxPerBacklog) : maxPerModule))
+                // A worker with a list of kinds looks only at the modules those belong to, and never at a backlog:
+                // finding one kind among a backlog's rows would mean walking them.
+                .Where(m => allowed == null || (allowed.ContainsKey(m.Module) && m.Queued <= BacklogJobs)).ToList();
+        }
+
+        /// <summary>A module's best ready job at each priority it has queued, highest first: one index seek per level.
+        /// Kinds the worker does not take are left out (the kind is on the row, so a level made only of those is
+        /// walked; a module is at most BacklogJobs deep here, and a backlog is passed over whole).</summary>
+        private static IEnumerable<Candidate> ReadyLevels(SqliteConnection c, SqliteTransaction? tx, string laneName, long now,
+            Dictionary<string, List<string>>? excluded, Dictionary<string, List<string>>? allowed, string module, int levels)
+        {
+            var args = new List<(string, object?)> { ("$l", laneName), ("$m", module), ("$now", now) };
+            string notKinds = "";
+            if (excluded != null && excluded.TryGetValue(module, out var kinds))
+            {
+                for (int i = 0; i < kinds.Count; i++) args.Add(("$x" + i.ToString(System.Globalization.CultureInfo.InvariantCulture), kinds[i]));
+                notKinds = " AND kind NOT IN (" + string.Join(",", kinds.Select((_, i) => "$x" + i.ToString(System.Globalization.CultureInfo.InvariantCulture))) + ")";
+            }
+            if (allowed != null && allowed.TryGetValue(module, out var taken))
+            {
+                for (int i = 0; i < taken.Count; i++) args.Add(("$y" + i.ToString(System.Globalization.CultureInfo.InvariantCulture), taken[i]));
+                notKinds += " AND kind IN (" + string.Join(",", taken.Select((_, i) => "$y" + i.ToString(System.Globalization.CultureInfo.InvariantCulture))) + ")";
+            }
+            int? below = null;
+            for (int level = 0; level < levels; level++)
+            {
+                var p = below is { } b ? args.Append(("$below", (object?)b)).ToArray() : args.ToArray();
+                var found = c.Query(tx, $"""
+                    SELECT job_id, priority, not_before_ms, created_at_ms FROM jobs INDEXED BY ix_jobs_fair
+                    WHERE lane=$l AND state='queued' AND module_id=$m AND not_before_ms <= $now{(below == null ? "" : " AND priority < $below")}{notKinds}
+                    ORDER BY priority DESC, not_before_ms, job_id
+                    LIMIT 1
+                    """, r => (Candidate?)new Candidate(module, r.GetInt64(0), r.GetInt32(1), r.GetInt64(2), r.GetInt64(3)), p).FirstOrDefault();
+                if (found is not { } candidate) yield break; // nothing ready below this level
+                yield return candidate;
+                below = candidate.Priority;
+            }
         }
 
         /// <summary>Extends the lease (and optionally records progress). False when the lease was lost.</summary>
@@ -341,8 +376,11 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Jobs
         /// job was "reclaimed" in the same second four times in one morning while the thread pool was backed up, and a
         /// projection run and a media sweep spent their last attempts that way.</para>
         /// </summary>
-        public Task<int> ReclaimExpiredAsync(IReadOnlyCollection<long>? running = null, CancellationToken ct = default) =>
-            intel.WriteAsync((c, tx) =>
+        public Task<int> ReclaimExpiredAsync(IReadOnlyCollection<long>? running = null, CancellationToken ct = default)
+        {
+            // Asked every few seconds and nearly always for nothing: the writer is only taken when a lease has run out.
+            if (!AnyExpired()) return Task.FromResult(0);
+            return intel.WriteAsync((c, tx) =>
             {
                 long now = clock.NowMs;
                 // A handful of ids at most (one per worker); written into the statement as numbers.
@@ -359,6 +397,20 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Jobs
                     """, ("$now", now));
                 return dead + requeued;
             }, ct);
+        }
+
+        /// <summary>Whether any lease has run out, by the rules of <see cref="AnyReady"/>: yes while a write is under way
+        /// or when the look fails.</summary>
+        private bool AnyExpired()
+        {
+            if (intel.HasPendingWrites) return true;
+            try
+            {
+                using var c = intel.OpenRead();
+                return c.Scalar<long?>(null, "SELECT 1 FROM jobs INDEXED BY ix_jobs_lease WHERE state='leased' AND lease_expires_ms < $now LIMIT 1", ("$now", clock.NowMs)) != null;
+            }
+            catch (SqliteException) { return true; }
+        }
 
         /// <summary>
         /// Startup recovery. The store's <see cref="Storage.InstanceLock"/> guarantees no other kernel works this queue,
