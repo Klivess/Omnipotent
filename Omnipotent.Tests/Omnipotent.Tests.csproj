@@ -19,6 +19,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\Omnipotent.Benchmarks\WordVectorEmbedder.cs" Link="KliveRAG\WordVectorEmbedder.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\Omnipotent\Omnipotent.csproj" />
   </ItemGroup>
 

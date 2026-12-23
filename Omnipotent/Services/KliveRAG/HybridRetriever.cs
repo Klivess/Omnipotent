@@ -169,41 +169,56 @@ namespace Omnipotent.Services.KliveRAG
             {
                 using var conn = db.Open();
                 using var deadline = KliveRAGDb.BindDeadline(conn, ct);
-                // The include filter needs each row's source; a correlated primary-key lookup keeps the
-                // embeddings table as the only scanned table, so rows still stream newest-first with no sort.
-                string sql = sourceFilter == null
-                    ? "SELECT chunk_id, embedding FROM rag_chunk_embeddings ORDER BY rowid DESC"
-                    : "SELECT e.chunk_id, e.embedding, (SELECT c.source FROM rag_chunks c WHERE c.chunk_id = e.chunk_id) "
-                      + "FROM rag_chunk_embeddings e ORDER BY e.rowid DESC";
+                bool rare = IsRare(conn, sourceFilter);
+                string sql = rare
+                    ? "SELECT e.chunk_id, e.embedding, (SELECT c.source FROM rag_chunks c WHERE c.chunk_id = e.chunk_id) FROM rag_chunk_embeddings e ORDER BY e.rowid DESC"
+                    : "SELECT chunk_id, embedding FROM rag_chunk_embeddings ORDER BY rowid DESC";
                 // Stepped on SQLite's own statement so each embedding is scored where SQLite holds it: the scan reads
                 // up to millions of rows, and the byte[] and float[] a data reader made for every one of them turned
                 // each search into gigabytes of garbage. Only a chunk that makes the pool has its id read out.
                 if (raw.sqlite3_prepare_v2(conn.Handle, sql, out sqlite3_stmt stmt) != raw.SQLITE_OK) return new List<Candidate>();
                 using (stmt)
                 {
+                    // The include filter needs a row's source, which is in another table: two index descents, far dearer
+                    // than the score. It is looked up only for a row whose score would put it in the pool, on the same
+                    // connection, so inside the scan's own snapshot. A rare source seldom fills the pool, so nearly every
+                    // row would be looked up: there the scan itself brings the source.
+                    sqlite3_stmt? sourceStmt = null;
+                    if (sourceFilter != null && !rare
+                        && raw.sqlite3_prepare_v2(conn.Handle, "SELECT source FROM rag_chunks WHERE chunk_id = ?1", out sourceStmt) != raw.SQLITE_OK)
+                        return new List<Candidate>();
+                    using var sourceOf = sourceStmt;
                     int scanned = 0;
                     int blobBytes = qv.Length * sizeof(float);
                     while (!ct.IsCancellationRequested && raw.sqlite3_step(stmt) == raw.SQLITE_ROW)
                     {
                         if (window > 0 && ++scanned > window) break;
-                        if (sourceFilter != null)
-                        {
-                            if (raw.sqlite3_column_type(stmt, 2) == raw.SQLITE_NULL) continue;
-                            if (!Allowed(raw.sqlite3_column_text(stmt, 2).utf8_to_string(), sourceFilter, excludeSources)) continue;
-                        }
+                        if (rare && (raw.sqlite3_column_type(stmt, 2) == raw.SQLITE_NULL
+                            || !Allowed(raw.sqlite3_column_text(stmt, 2).utf8_to_string(), sourceFilter, excludeSources))) continue;
                         ReadOnlySpan<byte> blob = raw.sqlite3_column_blob(stmt, 1);
                         if (blob.Length != blobBytes) continue;
                         float score = TensorPrimitives.Dot(qv, MemoryMarshal.Cast<byte, float>(blob));
+                        if (pool.Count >= poolLimit && !(score > worst)) continue;
+                        string chunkId = raw.sqlite3_column_text(stmt, 0).utf8_to_string();
+                        if (sourceOf != null)
+                        {
+                            raw.sqlite3_reset(sourceOf);
+                            raw.sqlite3_bind_text(sourceOf, 1, chunkId);
+                            int found = raw.sqlite3_step(sourceOf);
+                            if (found == raw.SQLITE_DONE) continue; // no such chunk
+                            if (found != raw.SQLITE_ROW) break;     // the deadline, or a failed read
+                            if (!Allowed(raw.sqlite3_column_text(sourceOf, 0).utf8_to_string(), sourceFilter, excludeSources)) continue;
+                        }
                         if (pool.Count < poolLimit)
                         {
-                            pool.Add((raw.sqlite3_column_text(stmt, 0).utf8_to_string(), score));
+                            pool.Add((chunkId, score));
                             if (pool.Count == poolLimit) worst = pool.Min(t => t.Score);
                         }
-                        else if (score > worst)
+                        else
                         {
                             int wi = 0; float w = float.MaxValue;
                             for (int i = 0; i < pool.Count; i++) if (pool[i].Score < w) { w = pool[i].Score; wi = i; }
-                            pool[wi] = (raw.sqlite3_column_text(stmt, 0).utf8_to_string(), score);
+                            pool[wi] = (chunkId, score);
                             worst = pool.Min(t => t.Score);
                         }
                     }
@@ -256,63 +271,92 @@ namespace Omnipotent.Services.KliveRAG
             catch { return new List<Candidate>(); }
         }
 
-        // FTS5 bm25() — lower is better, so results come back best-first already. The sort has to
-        // score every matching row before it yields one, so its cost is the match count: stopwords are
-        // dropped, the term count capped, and the window (when set) limits it to the newest rows.
+        // FTS5 bm25() — lower is better. Every matching row has to be scored before the best are known, so
+        // the cost is the match count: stopwords are dropped, the term count capped, and the window (when
+        // set) limits it to the newest rows. The score comes from the full-text index alone; the chunk's own
+        // row, a page read of its own, is fetched only for a match that would make the list. Matches arrive
+        // oldest first and an equal score keeps the earlier one. A scan cut off at the deadline returns
+        // nothing: it has seen the oldest matches only.
         private List<Candidate> FtsLeg(string query, int window, HashSet<string>? sourceFilter, HashSet<string>? excludeSources, CancellationToken ct)
         {
             string match = BuildFtsMatch(query);
             if (match.Length == 0) return new List<Candidate>();
-            var result = new List<Candidate>();
+            var best = new List<(double Score, Candidate Cand)>(LegLimit);
             try
             {
                 using var conn = db.Open();
                 using var deadline = KliveRAGDb.BindDeadline(conn, ct);
                 long floor = window > 0 ? RowidFloor(conn, window) : 0;
-                using var cmd = conn.CreateCommand();
-                // The source filters go into the statement so LIMIT counts only rows that pass them: filtered
-                // in memory after the limit, a search for one source came back empty whenever another source
-                // held the best-scoring hundred.
-                string sourceSql = SourceSql(cmd, "c.source", sourceFilter, excludeSources);
-                cmd.CommandText = @"
-SELECT c.chunk_id, c.doc_id, c.source, c.created_at
-FROM rag_chunks_fts f JOIN rag_chunks c ON c.rowid = f.rowid
-WHERE rag_chunks_fts MATCH $q" + (floor > 0 ? " AND f.rowid > $floor" : "") + sourceSql + @"
-ORDER BY bm25(rag_chunks_fts) LIMIT $n";
-                cmd.Parameters.AddWithValue("$q", match);
-                if (floor > 0) cmd.Parameters.AddWithValue("$floor", floor);
-                cmd.Parameters.AddWithValue("$n", LegLimit);
-                using var r = cmd.ExecuteReader();
-                while (r.Read() && result.Count < LegLimit)
+                // For a rare source a match is dropped before it is scored, which is the dearer half.
+                bool rare = IsRare(conn, sourceFilter);
+                string sql = "SELECT f.rowid, bm25(rag_chunks_fts) FROM rag_chunks_fts f"
+                    + (rare ? " CROSS JOIN rag_chunks c ON c.rowid = f.rowid" : "")
+                    + " WHERE rag_chunks_fts MATCH ?1"
+                    + (floor > 0 ? " AND f.rowid > ?2" : "")
+                    + (rare ? " AND c.source IN (SELECT value FROM json_each(?3))" : "");
+                if (raw.sqlite3_prepare_v2(conn.Handle, sql, out sqlite3_stmt matches) != raw.SQLITE_OK) return new List<Candidate>();
+                using (matches)
                 {
-                    string source = r.GetString(2);
-                    if (!Allowed(source, sourceFilter, excludeSources)) continue;
-                    result.Add(new Candidate(r.GetString(0), r.GetString(1), source, r.GetInt64(3)));
+                    if (raw.sqlite3_prepare_v2(conn.Handle, "SELECT chunk_id, doc_id, source, created_at FROM rag_chunks WHERE rowid = ?1",
+                            out sqlite3_stmt chunk) != raw.SQLITE_OK) return new List<Candidate>();
+                    using (chunk)
+                    {
+                        raw.sqlite3_bind_text(matches, 1, match);
+                        if (floor > 0) raw.sqlite3_bind_int64(matches, 2, floor);
+                        if (rare) raw.sqlite3_bind_text(matches, 3, System.Text.Json.JsonSerializer.Serialize(sourceFilter));
+                        int step;
+                        while ((step = raw.sqlite3_step(matches)) == raw.SQLITE_ROW)
+                        {
+                            if (ct.IsCancellationRequested) return new List<Candidate>();
+                            double score = raw.sqlite3_column_double(matches, 1);
+                            if (best.Count == LegLimit && score >= best[^1].Score) continue;
+
+                            raw.sqlite3_reset(chunk);
+                            raw.sqlite3_bind_int64(chunk, 1, raw.sqlite3_column_int64(matches, 0));
+                            int found = raw.sqlite3_step(chunk);
+                            if (found == raw.SQLITE_DONE) continue; // no such chunk
+                            if (found != raw.SQLITE_ROW) return new List<Candidate>();
+                            // Filtered before it takes a place, so another source's better matches cannot crowd out
+                            // the ones that were asked for.
+                            string source = raw.sqlite3_column_text(chunk, 2).utf8_to_string();
+                            if (!Allowed(source, sourceFilter, excludeSources)) continue;
+
+                            if (best.Count == LegLimit) best.RemoveAt(LegLimit - 1);
+                            int at = best.Count;
+                            while (at > 0 && best[at - 1].Score > score) at--;
+                            best.Insert(at, (score, new Candidate(raw.sqlite3_column_text(chunk, 0).utf8_to_string(),
+                                raw.sqlite3_column_text(chunk, 1).utf8_to_string(), source, raw.sqlite3_column_int64(chunk, 3))));
+                        }
+                        // Anything but the end: a malformed MATCH, or interrupted at the deadline.
+                        if (step != raw.SQLITE_DONE) return new List<Candidate>();
+                    }
                 }
             }
-            catch { /* malformed MATCH, or interrupted at the deadline — the lexical leg is best-effort */ }
-            return result;
+            catch { return new List<Candidate>(); /* the lexical leg is best-effort */ }
+            return best.Select(b => b.Cand).ToList();
         }
 
-        /// <summary>" AND column IN (...) AND column NOT IN (...)" for the source filters, parameters added to <paramref name="cmd"/>.</summary>
-        private static string SourceSql(SqliteCommand cmd, string column, HashSet<string>? include, HashSet<string>? exclude)
+        /// <summary>
+        /// Whether the sources asked for hold under a fiftieth of the documents. Decides only which statement reads
+        /// them, never what is returned: both give the same chunks, so an outdated counter costs time and nothing else.
+        /// </summary>
+        private static bool IsRare(SqliteConnection conn, HashSet<string>? sources)
         {
-            var sb = new StringBuilder();
-            void Add(HashSet<string>? set, string op, string prefix)
+            if (sources == null) return false;
+            try
             {
-                if (set == null || set.Count == 0) return;
-                var names = new List<string>(set.Count);
-                foreach (var s in set)
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT name, value FROM rag_counters WHERE name LIKE 'docs:%'";
+                long asked = 0, all = 0;
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
                 {
-                    string name = prefix + names.Count;
-                    names.Add(name);
-                    cmd.Parameters.AddWithValue(name, s);
+                    all += r.GetInt64(1);
+                    if (sources.Contains(r.GetString(0)["docs:".Length..])) asked += r.GetInt64(1);
                 }
-                sb.Append($" AND {column} {op} ({string.Join(",", names)})");
+                return asked * 50 < all;
             }
-            Add(include, "IN", "$si");
-            Add(exclude, "NOT IN", "$sx");
-            return sb.ToString();
+            catch (SqliteException) { return false; } // no counters to go by; the search itself does not need them
         }
 
         /// <summary>The lowest rowid inside the newest <paramref name="window"/> chunks (0 = no floor).</summary>
