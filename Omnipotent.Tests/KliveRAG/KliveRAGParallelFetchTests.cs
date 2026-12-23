@@ -107,7 +107,7 @@ namespace Omnipotent.Tests.KliveRAG
         private static void Set(object target, string field, object value) =>
             target.GetType().GetField(field, BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(target, value);
 
-        private static string DocId(string url) => "web:" + RagChunker.ShortHash($"http://{new Uri(url).Host}{new Uri(url).AbsolutePath}");
+        private static string DocId(string url) => "web:" + RagChunker.ShortHash($"http://{new Uri(url).Authority}{new Uri(url).AbsolutePath}");
 
         private static string Page(string name)
         {
