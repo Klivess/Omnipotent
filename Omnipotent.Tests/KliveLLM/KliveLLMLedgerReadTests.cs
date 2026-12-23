@@ -171,6 +171,44 @@ namespace Omnipotent.Tests.KliveLLM
             Assert.True(((JArray)JObject.Parse(page)["hours"]!).Count > 89 * 24);
         }
 
+        [Theory]
+        [InlineData("the settings service is down")]
+        [InlineData("the settings cannot be read")]
+        public async Task RoutersListAndRouterPage_StillAnswer_When(string what)
+        {
+            SeedOldBuild(NewDb(), 95, "alpha");
+            var llm = await NewServiceAsync();
+            await using var ledger = new LlmTelemetry(new LlmTelemetryDb(DbPath), new LlmTelemetryOptions { FlushInterval = TimeSpan.FromMilliseconds(40) });
+            ledger.Start();
+            llm.Ledger = ledger;
+            long now = NowMs;
+            await Until(() => ledger.Db.ReadRouterHours(now - 30 * Day, now) != null);
+            var queries = new LlmQueryEngine(ledger.Db, () => LlmPriceBook.InMemory(), llm.BillingOf, llm.RouterNameOf);
+            Task<string> Page() => RouteAsync("RouterDetail", llm, ledger, queries, llm.RouterById("alpha")!, new NameValueCollection { ["from"] = (now - Day).ToString(), ["to"] = now.ToString() });
+            // The cards' keys and models do need the settings; what the ledger holds does not.
+            async Task<List<string>> List() => JObject.Parse(await RouteAsync("RoutersView", llm))["routers"]!
+                .Select(r => $"{r["Id"]} {r["uptime"]} {r["latency24h"]} {r["traffic24h"]}").ToList();
+            var list = await List();
+            string page = await Page();
+
+            var active = typeof(OmniService).GetField("ServiceActive", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            if (what == "the settings service is down") active.SetValue(llm.GetActiveServices().Single(), false);
+            else
+            {
+                string damaged = Path.Combine(dir, "damaged");
+                Directory.CreateDirectory(damaged);
+                File.WriteAllText(Path.Combine(damaged, "settings.json"), "{\"Settings\":");
+                var protector = new OmniSettingsProtector(RandomNumberGenerator.GetBytes(32));
+                owned.Add(protector);
+                var settings = new OmniGlobalSettingsManager(damaged, protector) { serviceID = "settings" };
+                await Assert.ThrowsAsync<InvalidDataException>(settings.InitializeAsync);
+                active.SetValue(settings, true);
+                llm.GetActiveServices()[0] = settings;
+            }
+            Assert.Equal(list, await List());
+            Assert.Equal(page, await Page());
+        }
+
         [Fact]
         public void EveryWrite_ShowsInTheNextRead_AndAFailedOneInNeither()
         {

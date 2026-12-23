@@ -985,11 +985,11 @@ namespace Omnipotent.Services.KliveLLM
         }
 
         /// <summary>Whether router uptime may come from router_hours, the ledger's narrow copy of the hours' counts.
-        /// Off, or unreadable, reads the full hours.</summary>
+        /// Off, unreadable, or with the settings service down, reads the full hours.</summary>
         private static async Task<bool> UseRouterHoursAsync(KliveLLM llm)
         {
             try { return await llm.GetBoolOmniSetting("KliveLLM_RouterHoursTable", true); }
-            catch (InvalidDataException) { return false; }
+            catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException) { return false; }
         }
 
         /// <summary>One router's stored hours, each parsed once: the counts of all, and the latency of those since a time.</summary>
