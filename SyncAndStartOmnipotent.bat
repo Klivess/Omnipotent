@@ -29,6 +29,8 @@ if not exist "%STATE%" mkdir "%STATE%"
 set "STEP=start"
 set "DETAIL="
 set "HEADSHA="
+set "STAGE=0"
+set "LINEOPEN="
 call :write_status running
 
 REM This runs as Administrator: a hook or file monitor set in .git must not run with it.
@@ -45,10 +47,12 @@ if defined OMNIPOTENT_DEPLOY_SHA set "TARGET=%OMNIPOTENT_DEPLOY_SHA%"
 REM 1. Bring the tree to that commit while the server keeps running. Nothing is stopped unless the
 REM    tree is an unmodified copy of it: local edits, untracked sources or local commits refuse the deploy.
 set "STEP=git fetch"
+call :stage 1 "Fetching origin/master"
 git fetch origin +refs/heads/master:refs/remotes/origin/master
 if errorlevel 1 goto fail_untouched
 
 set "STEP=check that %TARGET% is on origin/master"
+call :stage 2 "Checking the commit and the working tree"
 git merge-base --is-ancestor "%TARGET%" origin/master
 if errorlevel 1 goto fail_untouched
 
@@ -66,6 +70,7 @@ if not defined AHEAD goto fail_untouched
 if not "%AHEAD%"=="0" goto refuse_commits
 
 set "STEP=git merge --ff-only %TARGET%"
+call :stage 3 "Updating the working tree"
 git merge --ff-only "%TARGET%"
 if errorlevel 1 goto fail_untouched
 for /f %%H in ('git rev-parse HEAD') do set "HEADSHA=%%H"
@@ -77,6 +82,7 @@ if /i not "%HEADSHA%"=="%TARGETSHA%" goto refuse_commits
 REM 2. Stop the server: ask it to stop its services (they save what is queued), then end it.
 set "STEP=stop the server"
 call :write_status running
+call :stage 4 "Stopping the server"
 taskkill /F /IM OmnipotentProcessMonitor.exe >nul 2>&1
 del /q "%STATE%\shutdown.done" >nul 2>&1
 call :is_running Omnipotent.exe
@@ -88,22 +94,27 @@ if exist "%STATE%\shutdown.done" goto end_process
 call :is_running Omnipotent.exe
 if errorlevel 1 goto stopped
 if %WAITED% GEQ 120 goto clean_stop_timeout
+call :wait_bar %WAITED% 120 "for its services to save"
 ping -n 2 127.0.0.1 >nul
 set /a WAITED+=1
 goto wait_for_clean_stop
 :clean_stop_timeout
+call :end_line
 echo Omnipotent did not confirm a clean stop within 120 seconds; ending it anyway.
 :end_process
+call :end_line
 taskkill /F /IM Omnipotent.exe >nul 2>&1
 set /a WAITED=0
 :wait_for_exit
 call :is_running Omnipotent.exe
 if errorlevel 1 goto stopped
 if %WAITED% GEQ 30 goto stopped
+call :wait_bar %WAITED% 30 "for the process to end"
 ping -n 2 127.0.0.1 >nul
 set /a WAITED+=1
 goto wait_for_exit
 :stopped
+call :end_line
 del /q "%STATE%\shutdown.request" >nul 2>&1
 del /q "%STATE%\shutdown.done" >nul 2>&1
 
@@ -113,22 +124,22 @@ set "KEPT=the previous build was started again"
 
 REM Publish Omnipotent project
 set "STEP=dotnet publish Omnipotent"
-echo Publishing Omnipotent...
-dotnet publish Omnipotent/Omnipotent.csproj --output serverBuild >> "%STATE%\last-build.log" 2>&1
+call :stage 5 "Publishing Omnipotent"
+call :publish Omnipotent "Omnipotent/Omnipotent.csproj --output serverBuild"
 if errorlevel 1 goto fail_build
 
 set "KEPT=Omnipotent itself was updated and started"
 
 REM Publish OmnipotentProcessMonitor project
 set "STEP=dotnet publish OmnipotentProcessMonitor"
-echo Publishing OmnipotentProcessMonitor...
-dotnet publish OmnipotentProcessMonitor/OmnipotentProcessMonitor.csproj --output serverBuild >> "%STATE%\last-build.log" 2>&1
+call :stage 6 "Publishing OmnipotentProcessMonitor"
+call :publish OmnipotentProcessMonitor "OmnipotentProcessMonitor/OmnipotentProcessMonitor.csproj --output serverBuild"
 if errorlevel 1 goto fail_build
 
 REM Publish KliveLink project
 set "STEP=dotnet publish KliveLink"
-echo Publishing KliveLink...
-dotnet publish KliveLink/KliveLink.csproj --output serverBuild -r win-x64 -c Release /p:PublishSingleFile=true /p:CopyOutputSymbolsToPublishDirectory=false --self-contained true >> "%STATE%\last-build.log" 2>&1
+call :stage 7 "Publishing KliveLink"
+call :publish KliveLink "KliveLink/KliveLink.csproj --output serverBuild -r win-x64 -c Release /p:PublishSingleFile=true /p:CopyOutputSymbolsToPublishDirectory=false --self-contained true"
 if errorlevel 1 goto fail_build
 
 set "STEP=done"
@@ -175,10 +186,12 @@ set "GIT_CONFIG_KEY_1="
 set "GIT_CONFIG_VALUE_1="
 cd /d "%REPO%serverBuild"
 cls
+call :stage 8 "Starting the server"
 start OmnipotentProcessMonitor.exe
 
 :report
 echo.
+if "%STEP%"=="done" (call :stage 9 "Finished") else echo The update did not finish.
 echo Deploy step: %STEP%
 echo %DETAIL%
 exit /b 0
@@ -200,3 +213,45 @@ if not errorlevel 1 exit /b 0
 ping -n 2 127.0.0.1 >nul
 move /y "%STATE%\last-deploy.tmp" "%STATE%\last-deploy.txt" >nul 2>&1
 exit /b 0
+
+REM Everything below only draws, except :publish. Nothing here may decide how a deploy goes.
+
+REM Prints the overall bar: %1 is the stage now starting, so %1 - 1 of the 8 are behind it. 9 is the end.
+:stage
+set "STAGE=%~1"
+setlocal EnableDelayedExpansion
+set /a DONE=STAGE-1, FILLED=DONE*3, LEFT=24-FILLED, PERCENT=DONE*100/8
+set "FULL=########################"
+set "NONE=------------------------"
+set "LABEL=Stage %STAGE% of 8: %~2"
+if %STAGE% GTR 8 set "LABEL=%~2"
+echo.
+echo [!FULL:~0,%FILLED%!!NONE:~0,%LEFT%!] !PERCENT!%%  !LABEL!
+exit /b 0
+
+REM Redraws one line: %1 seconds waited of the %2 allowed. It fills towards the limit, and usually ends early.
+:wait_bar
+set "LINEOPEN=1"
+setlocal EnableDelayedExpansion
+set "CR="
+for /f %%C in ('copy /z "%~f0" nul') do set "CR=%%C"
+set /a FILLED=%~1*24/%~2, LEFT=24-FILLED
+set "FULL=########################"
+set "NONE=------------------------"
+<nul set /p "=[!FULL:~0,%FILLED%!!NONE:~0,%LEFT%!] Waiting %~3, %~1 of at most %~2 seconds   !CR!"
+exit /b 0
+
+:end_line
+if defined LINEOPEN echo.
+set "LINEOPEN="
+exit /b 0
+
+REM Runs dotnet publish %2 into last-build.log and returns its exit code, with a bar while it runs.
+REM dotnet reports no percentage, so the bar is time so far against the last publish of %1 that worked,
+REM kept in publish-%1.seconds. Without one it shows the time only.
+:publish
+setlocal
+set "PUBLISH_NAME=%~1"
+set "PUBLISH_ARGS=%~2"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "$q = [string][char]34; $log = $env:STATE + '\last-build.log'; $saved = $env:STATE + '\publish-' + $env:PUBLISH_NAME + '.seconds'; $last = 0; try { $last = [int][IO.File]::ReadAllText($saved) } catch { }; $i = New-Object Diagnostics.ProcessStartInfo; $i.FileName = $env:SystemRoot + '\System32\cmd.exe'; $i.Arguments = '/d /s /c ' + $q + 'dotnet publish ' + $env:PUBLISH_ARGS + ' >> ' + $q + $log + $q + ' 2>&1' + $q; $i.WorkingDirectory = $env:REPO; $i.UseShellExecute = $false; foreach ($n in 'PUBLISH_NAME', 'PUBLISH_ARGS') { $i.EnvironmentVariables.Remove($n) }; $w = [Diagnostics.Stopwatch]::StartNew(); try { $p = [Diagnostics.Process]::Start($i) } catch { [Console]::WriteLine($_.Exception.Message); exit 1 }; function Show($f, $t) { try { $f = [Math]::Max(0, [Math]::Min(24, $f)); $x = '    [' + ('#' * $f) + ('-' * (24 - $f)) + '] ' + $t; [Console]::Write([char]13 + $x.PadRight(78)) } catch { } }; function Clock($s) { '{0}:{1:00}' -f [Math]::Floor($s / 60), ($s %% 60) }; $live = -not [Console]::IsOutputRedirected; while (-not $p.WaitForExit(500)) { if ($live) { $s = [int][Math]::Floor($w.Elapsed.TotalSeconds); if ($last -le 0) { Show 0 ((Clock $s) + ' so far, no earlier time to compare with') } elseif ($s -lt $last) { $c = [Math]::Min(99, [Math]::Floor($s * 100 / $last)); Show ([Math]::Floor($c * 24 / 100)) ('about ' + $c + '%%, ' + (Clock $s) + ' of about ' + (Clock $last)) } else { Show 23 ('about 99%%, ' + (Clock $s) + ', longer than last time (' + (Clock $last) + ')') } } }; $code = $p.ExitCode; $s = [int][Math]::Ceiling($w.Elapsed.TotalSeconds); if ($code -eq 0) { try { [IO.File]::WriteAllText($saved, [string]$s) } catch { }; Show 24 ('100%%, done in ' + (Clock $s)) } else { Show 0 ('failed after ' + (Clock $s)) }; try { [Console]::WriteLine() } catch { }; exit $code"
+exit /b %ERRORLEVEL%
