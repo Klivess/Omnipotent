@@ -97,7 +97,8 @@ public sealed class OmniscienceTests : OmniscienceFixture
         Assert.Equal(0UL, feed.CatchUpFrom("discord:was-empty", isDm: false));
 
         stop.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => following);
+        try { await following.WaitAsync(TimeSpan.FromSeconds(30)); } // a stop just after a check ends the loop without cancelling it
+        catch (OperationCanceledException) { }
     }
 
     // ── I0691: the loop that runs the catch-up ──

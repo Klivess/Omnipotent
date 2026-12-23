@@ -34,6 +34,8 @@ internal sealed class AgentBench : IDisposable
 
     public string File(string name) => Path.Combine(folder, name);
 
+    private HashSet<string> memoriesBefore = new();
+
     private AgentBench() => settings = new OmniGlobalSettingsManager(Path.Combine(folder, "settings"), protector) { serviceID = "settings" };
 
     public static async Task<AgentBench> StartAsync(string engine)
@@ -80,6 +82,7 @@ internal sealed class AgentBench : IDisposable
         Set(typeof(AgentService), agent, "initializationState", 1);
         Set(typeof(AgentService), agent, "durableStateReady", 1);
 
+        bench.memoriesBefore = (await memory.GetAllMemoriesAsync()).Select(m => m.Id).ToHashSet();
         await bench.SetAsync("KliveAgent_Engine", engine, OmniSettingType.String);
         await bench.SetAsync("KliveAgent_StreamTokens", "False", OmniSettingType.Bool);
         await bench.SetAsync("KliveAgent_ComputerUseEnabled", "False", OmniSettingType.Bool);
@@ -94,6 +97,17 @@ internal sealed class AgentBench : IDisposable
 
     public void Dispose()
     {
+        // Memories live beside the test build, not in the bench's folder: left there, those of enough earlier runs
+        // outrank the ones a later run looks for. Only this bench's own are in its list and not in the one it started with.
+        try
+        {
+            Task.Run(async () =>
+            {
+                foreach (var memory in await Agent.Memory.GetAllMemoriesAsync())
+                    if (!memoriesBefore.Contains(memory.Id)) await Agent.Memory.DeleteMemoryAsync(memory.Id);
+            }).Wait(TimeSpan.FromSeconds(10));
+        }
+        catch { }
         try { ((CancellationTokenSource)typeof(OmniService).GetField("cancellationToken", All)!.GetValue(Agent)!).Cancel(); } catch { }
         protector.Dispose();
         try { Directory.Delete(folder, true); } catch { }
