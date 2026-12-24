@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net;
+using Newtonsoft.Json;
 
 namespace Omnipotent.Services.KliveLLM.Telemetry
 {
@@ -101,7 +102,9 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
 
     /// <summary>One HTTP exchange inside a call. A call that succeeds on its third attempt still shows
     /// its router two failures, which is what router health is built from.</summary>
-    public sealed record LlmAttempt(string Router, string Outcome, int? Status, long QueueMs, long ProviderMs, long? RetryAfterMs = null);
+    /// <param name="ParkedMs">For AIRouter: the wait before this attempt by what kept it in our own queue. Left out when there was none.</param>
+    public sealed record LlmAttempt(string Router, string Outcome, int? Status, long QueueMs, long ProviderMs, long? RetryAfterMs = null,
+        [property: JsonProperty(NullValueHandling = NullValueHandling.Ignore)] Dictionary<string, long>? ParkedMs = null);
 
     /// <summary>One model call as the ledger keeps it. Numbers only: no prompt or reply text.</summary>
     public sealed class LlmCallRecord
@@ -270,6 +273,10 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
 
         public void AddQueue(long ms) { if (ms > 0) Interlocked.Add(ref queueMs, ms); }
 
+        /// <summary>What kept the attempt now starting in the AIRouter queue. Goes into its line of the attempt log.</summary>
+        public void NoteParked(Dictionary<string, long>? byReason) { lock (sync) parked = byReason; }
+        private Dictionary<string, long>? parked;
+
         public void NoteAttempt(string outcome, int? status, long attemptQueueMs, long attemptProviderMs, TimeSpan? retryAfter = null)
         {
             if (attemptProviderMs > 0) Interlocked.Add(ref providerMs, attemptProviderMs);
@@ -278,7 +285,8 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
                 // A wedged retry loop must not grow a list without bound.
                 if (attempts.Count < 64)
                     attempts.Add(new LlmAttempt(Router, outcome, status, Math.Max(0, attemptQueueMs), Math.Max(0, attemptProviderMs),
-                        retryAfter is { } ra ? (long)ra.TotalMilliseconds : null));
+                        retryAfter is { } ra ? (long)ra.TotalMilliseconds : null, parked));
+                parked = null;
             }
         }
 

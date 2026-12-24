@@ -491,6 +491,7 @@
             bool enforcing = mode == AIRouterSchedulerMode.Enforce && informed;
             bool observing = mode == AIRouterSchedulerMode.Observe && informed;
 
+            // Each pass books what keeps a waiter back, for the trace of its call.
             while (inFlight < maxParallel)
             {
                 Waiter? best = null;
@@ -498,11 +499,17 @@
                 foreach (Waiter waiter in waiters)
                 {
                     if (best != null && Compare(waiter, best, now, lifetime, enforcing) >= 0) continue;
-                    if (TimeUntilAdmissible(now, waiter.Reserved) > TimeSpan.Zero) continue;
+                    if (TimeUntilAdmissible(now, waiter.Reserved) > TimeSpan.Zero)
+                    {
+                        waiter.HeldBackBy(penaltyUntilUtc > now ? "cool-off" : "rate-window", now);
+                        continue;
+                    }
                     bool pastDeadline = now >= residency.Deadline(waiter.Info, waiter.EnqueuedAt, lifetime);
-                    if (!HasCapacityForLocked(waiter, now, pastDeadline)) continue;
-
-                    string reason = "";
+                    if (!HasCapacityForLocked(waiter, now, pastDeadline, out string reason))
+                    {
+                        waiter.HeldBackBy(reason, now);
+                        continue;
+                    }
                     bool wouldPark = (enforcing || observing) && !residency.MayDispatch(waiter.Info, now,
                         pastDeadline, coldInFlight, SlackInFlightLocked(waiter.Info.Class), warmService, out reason,
                         takesLastSlot: SecondSlackCallTakesLastSlotLocked(waiter.Info, now),
@@ -510,6 +517,7 @@
                     if (wouldPark && enforcing)
                     {
                         residency.NotePark(reason);
+                        waiter.HeldBackBy(reason, now);
                         continue;
                     }
                     best = waiter;
@@ -524,8 +532,14 @@
                 best.Grant(AdmitLocked(best, now, bestPastDeadline));
             }
 
+            if (inFlight >= maxParallel)
+            {
+                foreach (Waiter waiter in waiters) waiter.HeldBackBy("slots-full", now);
+                return;
+            }
+
             // Last, because a test's clock may run the timer to its end before this returns.
-            if (inFlight < maxParallel && waiters.Count > 0) ReofferWhenAHoldEndsLocked(now);
+            if (waiters.Count > 0) ReofferWhenAHoldEndsLocked(now);
         }
 
         /// <summary>
@@ -600,6 +614,7 @@
             var lease = new AIRouterFairUseLease(this, node, queueDurationMs, self.Info, gap, wasResident, now)
             {
                 HoldsColdPermit = cold,
+                ParkedMs = self.StopWaiting(now),
             };
             inFlightLeases.Add(lease);
             return lease;
@@ -659,20 +674,23 @@
                 ? Math.Min(band, AIRouterResidencyScheduler.Band(AIRouterWorkClass.Agent)) : band;
         }
 
-        private bool HasCapacityForLocked(Waiter self, DateTime now, bool pastDeadline)
+        private bool HasCapacityForLocked(Waiter self, DateTime now, bool pastDeadline, out string reason)
         {
+            reason = "";
             bool live = AIRouterResidencyScheduler.IsLive(self.Info.Class);
             // A human waiting, or a request that has already waited out its park ceiling, takes a
             // reserved slot rather than idling behind it.
             bool preempts = live || pastDeadline;
             int heldForOthers = preempts ? 0 : HeldForOthersLocked(self.Info.PrefixKey, now);
-            if (inFlight + heldForOthers >= maxParallel) return false;
+            if (inFlight + heldForOthers >= maxParallel) { reason = "held-for-returning"; return false; }
             if (live) return true;
 
             // A live conversation holds one slot back: background work counts only against the rest,
             // so it can fill them alongside a live request but never take the last free one.
             int reserved = ReservedSlotsLocked(now);
-            return reserved == 0 || inFlight - liveInFlight + heldForOthers < maxParallel - reserved;
+            if (reserved == 0 || inFlight - liveInFlight + heldForOthers < maxParallel - reserved) return true;
+            reason = "kept-for-klives";
+            return false;
         }
 
         /// <summary>Free slots being held for conversations other than this one.</summary>
@@ -892,6 +910,31 @@
             internal long Reserved { get; }
             internal DateTime EnqueuedAt { get; }
 
+            private string? heldBackBy;
+            private DateTime heldBackSince;
+            private Dictionary<string, long>? parkedMs;
+
+            /// <summary>What keeps this request in the queue from now on. The time until now is booked on what did before.</summary>
+            internal void HeldBackBy(string? reason, DateTime now)
+            {
+                if (reason == heldBackBy) return;
+                long ms = (long)(now - heldBackSince).TotalMilliseconds;
+                if (heldBackBy != null && ms > 0)
+                {
+                    parkedMs ??= new Dictionary<string, long>();
+                    parkedMs[heldBackBy] = parkedMs.GetValueOrDefault(heldBackBy) + ms;
+                }
+                heldBackBy = reason;
+                heldBackSince = now;
+            }
+
+            /// <summary>The wait is over: how long each reason kept this request, or null when none did.</summary>
+            internal Dictionary<string, long>? StopWaiting(DateTime now)
+            {
+                HeldBackBy(null, now);
+                return parkedMs;
+            }
+
             private readonly TaskCompletionSource granted = new(TaskCreationOptions.RunContinuationsAsynchronously);
             /// <summary>Set, under the limiter's lock, by whichever pass admitted this request.</summary>
             internal AIRouterFairUseLease? Lease { get; private set; }
@@ -932,6 +975,10 @@
 
         /// <summary>Time spent waiting locally before this request was allowed to reach AIRouter.</summary>
         public long QueueDurationMs { get; }
+
+        /// <summary>That wait by what kept the request in the queue (one of the scheduler's park reasons, or slots-full,
+        /// held-for-returning, kept-for-klives, rate-window, cool-off). Null when it did not wait.</summary>
+        internal Dictionary<string, long>? ParkedMs { get; init; }
 
         internal AIRouterWorkTicket Info { get; }
 

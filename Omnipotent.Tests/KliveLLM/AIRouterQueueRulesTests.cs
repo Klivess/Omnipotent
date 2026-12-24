@@ -1,4 +1,6 @@
+using Newtonsoft.Json;
 using Omnipotent.Services.KliveLLM;
+using Omnipotent.Services.KliveLLM.Telemetry;
 using LlmService = Omnipotent.Services.KliveLLM.KliveLLM;
 
 namespace Omnipotent.Tests.KliveLLM
@@ -324,6 +326,46 @@ namespace Omnipotent.Tests.KliveLLM
             clock.Advance(TimeSpan.FromSeconds(3));
             (await newcomer.WaitAsync(TimeSpan.FromSeconds(10))).Dispose();
             busy.ForEach(b => b.Dispose());
+        }
+
+        // ── why a call was parked, and for how long ──
+
+        [Fact]
+        public async Task TheLease_SaysWhatTheCallWaitedFor()
+        {
+            var limiter = Limiter();
+            var turns = await BusyAgents(limiter);
+            var audio = await AtOnce(limiter, new("audio", AIRouterWorkClass.Audio, AIRouterSlotIntent.Turn));
+            Assert.Null(audio.ParkedMs); // it never waited
+            var newcomer = clock.Enqueue(limiter, 1_000, Agent("newcomer"));
+            clock.Advance(TimeSpan.FromSeconds(10));
+            audio.Dispose();                         // a slot is free, but another cold prompt is being read
+            clock.Advance(TimeSpan.FromSeconds(20));
+            turns[1].PrefillIsOver();
+
+            Assert.Same(newcomer, Assert.Single(clock.Settle()));
+            var lease = await newcomer.Lease;
+            Assert.Equal(new[] { ("cold-stagger", 20_000L), ("slots-full", 10_000L) },
+                lease.ParkedMs!.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => (p.Key, p.Value)));
+            Assert.Equal(30_000, lease.QueueDurationMs);
+            lease.Dispose();
+            turns.ForEach(t => t.Dispose());
+        }
+
+        [Fact]
+        public void TheCallsTrace_KeepsItWithTheAttemptItBelongsTo()
+        {
+            var trace = new LlmCallTrace(1, LlmConsumerCatalog.Callers.DemiurgeUtility, "tool");
+            trace.NoteParked(new Dictionary<string, long> { ["cohort-full"] = 90_000 });
+            trace.NoteAttempt(LlmOutcome.Unavailable, 503, 90_000, 100);
+            trace.NoteParked(null);
+            trace.NoteAttempt(LlmOutcome.Ok, 200, 0, 900);
+
+            var attempts = trace.Finish(LlmOutcome.Ok, null).AttemptLog!;
+            Assert.Equal(90_000, attempts[0].ParkedMs!["cohort-full"]);
+            string stored = JsonConvert.SerializeObject(attempts);
+            Assert.Single(System.Text.RegularExpressions.Regex.Matches(stored, "ParkedMs")); // nothing where nothing was parked
+            Assert.Equal(90_000, JsonConvert.DeserializeObject<List<LlmAttempt>>(stored)![0].ParkedMs!["cohort-full"]);
         }
 
         // ── the cache lifetime, judged by gap band ──

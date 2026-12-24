@@ -3171,6 +3171,7 @@ namespace Omnipotent.Services.KliveLLM
             using var routerGate = await EnterRouterGateAsync(remoteProvider, trace, cancellationToken);
             long attemptQueueMs = fairUse?.QueueDurationMs ?? 0;
             trace?.AddQueue(attemptQueueMs);
+            trace?.NoteParked(fairUse?.ParkedMs);
             trace?.SetState(Telemetry.LlmCallState.AwaitingProvider);
             var providerStopwatch = System.Diagnostics.Stopwatch.StartNew();
             // Only an observing caller opts into the idle bound; everyone else keeps the historical
@@ -3488,6 +3489,7 @@ namespace Omnipotent.Services.KliveLLM
                     fairUse?.AnswerIsBuffered();
                     totalQueueDurationMs += attemptQueueMs;
                     trace?.AddQueue(attemptQueueMs);
+                    trace?.NoteParked(fairUse?.ParkedMs);
                     trace?.SetState(Telemetry.LlmCallState.AwaitingProvider);
                     using var request = new HttpRequestMessage(HttpMethod.Post, remoteProvider.ChatCompletionsEndpoint)
                     {
