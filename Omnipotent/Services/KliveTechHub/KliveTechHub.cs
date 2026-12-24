@@ -33,6 +33,9 @@ namespace Omnipotent.Services.KliveTechHub
         private readonly ConcurrentDictionary<int, PendingRequest> pendingRequests = new();
         private readonly ConcurrentDictionary<string, RememberedGadget> rememberedDevices =
             new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>The content each remembered file has or is being given, by address.</summary>
+        private readonly ConcurrentDictionary<string, string> savedDevices =
+            new(StringComparer.OrdinalIgnoreCase);
         /// <summary>Addresses whose remembered file exists but could not be read at start-up.</summary>
         private readonly ConcurrentDictionary<string, byte> unreadableRememberedDevices =
             new(StringComparer.OrdinalIgnoreCase);
@@ -265,6 +268,7 @@ namespace Omnipotent.Services.KliveTechHub
             StopRuntimeState();
             gadgetsByAddress.Clear();
             rememberedDevices.Clear();
+            savedDevices.Clear();
             unreadableRememberedDevices.Clear();
             connectionsInProgress.Clear();
             pendingRequests.Clear();
@@ -302,23 +306,18 @@ namespace Omnipotent.Services.KliveTechHub
             try { discoveryClient?.Close(); } catch { }
         }
 
+        /// <summary>
+        /// Remembers a gadget in memory before returning. The task covers its file, which is written only
+        /// when it would change: most calls are reconnects of a gadget that is already saved.
+        /// </summary>
         public Task RememberKliveTechDevice(KliveTechGadget gadget)
         {
             ArgumentNullException.ThrowIfNull(gadget);
-            string directory = Path.GetFullPath(
-                OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveTechHubGadgetsDirectory));
-            Directory.CreateDirectory(directory);
-
             string normalizedAddress = NormalizeAddress(gadget.IPAddress);
             if (string.IsNullOrWhiteSpace(normalizedAddress))
             {
                 throw new InvalidDataException("The gadget has no valid Bluetooth address.");
             }
-
-            string path = Path.GetFullPath(Path.Combine(
-                directory,
-                $"{normalizedAddress}.kliveTechGadget"));
-            EnsurePathIsWithinDirectory(path, directory);
 
             RememberedGadget persisted = new()
             {
@@ -339,6 +338,19 @@ namespace Omnipotent.Services.KliveTechHub
             }
 
             rememberedDevices[normalizedAddress] = persisted;
+            string json = JsonConvert.SerializeObject(persisted);
+            if (savedDevices.TryGetValue(normalizedAddress, out string? saved) && saved == json)
+            {
+                return Task.CompletedTask;
+            }
+
+            string directory = Path.GetFullPath(
+                OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveTechHubGadgetsDirectory));
+            Directory.CreateDirectory(directory);
+            string path = Path.GetFullPath(Path.Combine(
+                directory,
+                $"{normalizedAddress}.kliveTechGadget"));
+            EnsurePathIsWithinDirectory(path, directory);
             if (unreadableRememberedDevices.ContainsKey(normalizedAddress))
             {
                 // The old file may hold a gadget ID that links still use, so it is kept.
@@ -348,7 +360,22 @@ namespace Omnipotent.Services.KliveTechHub
                 }
                 unreadableRememberedDevices.TryRemove(normalizedAddress, out _);
             }
-            return GetDataHandler().WriteToFile(path, JsonConvert.SerializeObject(persisted));
+            return SaveDeviceAsync(normalizedAddress, path, json);
+        }
+
+        private async Task SaveDeviceAsync(string address, string path, string json)
+        {
+            savedDevices[address] = json;
+            try
+            {
+                await GetDataHandler().WriteToFile(path, json);
+            }
+            catch
+            {
+                // Not saved after all, so the next call must write it.
+                savedDevices.TryRemove(KeyValuePair.Create(address, json));
+                throw;
+            }
         }
 
         public Task ReconnectToRememberedDevices()
@@ -377,7 +404,11 @@ namespace Omnipotent.Services.KliveTechHub
                     {
                         throw new InvalidDataException("The file does not describe a gadget.");
                     }
-                    rememberedDevices.TryAdd(AddressKey(remembered.IPAddressLong), remembered);
+                    string address = AddressKey(remembered.IPAddressLong);
+                    if (rememberedDevices.TryAdd(address, remembered))
+                    {
+                        savedDevices[address] = JsonConvert.SerializeObject(remembered);
+                    }
                 }
                 catch (Exception ex)
                 {
