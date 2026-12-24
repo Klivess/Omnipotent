@@ -17,6 +17,9 @@ public partial class KliveLLM
     /// <summary>Learn from a prompt refused as too long: the limit and the prompt size the refusal states.</summary>
     internal const string LearnFromRefusalsSwitch = "KliveLLM_LearnFromSizeRefusals";
 
+    /// <summary>Ask Omniscience's detective and value questions once more, with more room, when their answer was cut off.</summary>
+    internal const string LongerSessionAnswersSwitch = "KliveLLM_LongerSessionAnswers";
+
     private readonly ConcurrentDictionary<string, bool> lastReadSwitches = new(StringComparer.Ordinal);
 
     /// <summary>Test seam: answers for the switches instead of the settings service.</summary>

@@ -27,6 +27,10 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
         /// Not for calls that shrink their input instead (extraction splits its slice).
         /// </summary>
         public bool LongerWhenCutOff { get; init; }
+        /// <summary>The call is a question over a session's opening, which can fill the window: the longer try is made only where
+        /// the opening and the longer answer fit together, and one that fails for a reason of its own leaves the cut-off
+        /// answer standing, so a job goes on as it did without it.</summary>
+        internal bool OverAnOpening { get; init; }
     }
 
     /// <summary>
@@ -170,14 +174,18 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
                 result = await SendAsync(call, request, ct).ConfigureAwait(false);
             }
 
-            if (!result.Success && call.LongerWhenCutOff && request.MaxOutputTokens is int sent && CutOff(result, sent))
+            if (!result.Success && call.LongerWhenCutOff && request.MaxOutputTokens is int sent && CutOff(result, sent)
+                && (!call.OverAnOpening || await client.SwitchedOnAsync(KliveLLM.KliveLLM.LongerSessionAnswersSwitch).ConfigureAwait(false)))
             {
                 var info = await client.GetContextAsync(null, ct).ConfigureAwait(false);
                 int longer = Math.Min(sent * 2, Math.Max(sent, info.MaxOutputTokens));
-                if (longer > sent)
+                long prompt = result.PromptTokens > 0 ? result.PromptTokens : Estimator.Estimate(PromptText(request));
+                if (longer > sent && (!call.OverAnOpening || prompt + longer <= info.ContextWindowTokens))
                 {
+                    var cutOff = result;
                     request = request with { MaxOutputTokens = longer };
                     result = await SendAsync(call, request, ct).ConfigureAwait(false);
+                    if (call.OverAnOpening && !result.Success && result.ErrorKind != LlmErrorKind.Cancelled) result = cutOff;
                 }
             }
 
@@ -424,9 +432,11 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
         /// <param name="purpose">What this question is, when it is not what the session is for (a value-grouping question asked
         /// over a reading's evidence is logged as "deduction.values"); null: the session's purpose.</param>
         /// <param name="promptVersion">The version of this question's prompt; null: the session's.</param>
+        /// <param name="longerWhenCutOff">See <see cref="LlmCall.LongerWhenCutOff"/>. Background sessions only: their long answers
+        /// are received as a stream, where one somebody waits for has to be whole within five minutes.</param>
         public Task<LlmResult> AskAsync(string question, LlmOutputSchema? schema, int? maxOutputTokens, ModelSamplingParameters? sampling, CancellationToken ct,
-            string? purpose = null, string? promptVersion = null) =>
-            SendAsync(question, schema, maxOutputTokens, sampling, followUp: false, ct, purpose, promptVersion);
+            string? purpose = null, string? promptVersion = null, bool longerWhenCutOff = false) =>
+            SendAsync(question, schema, maxOutputTokens, sampling, followUp: false, ct, purpose, promptVersion, longerWhenCutOff);
 
         /// <summary>
         /// A question about the answers so far (a step of a research loop, "now argue the opposite"): the model sees the
@@ -438,7 +448,7 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
             SendAsync(question, schema, maxOutputTokens, sampling, followUp: true, ct, purpose, promptVersion);
 
         private async Task<LlmResult> SendAsync(string question, LlmOutputSchema? schema, int? maxOutputTokens, ModelSamplingParameters? sampling, bool followUp, CancellationToken ct,
-            string? questionPurpose, string? questionPromptVersion)
+            string? questionPurpose, string? questionPromptVersion, bool longerWhenCutOff = false)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
             // Only a follow-up to an answered question travels alone. Everything else carries the prefix and takes the
@@ -465,6 +475,8 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
                 PromptVersion = questionPromptVersion ?? promptVersion,
                 JobId = jobId,
                 PriorPromptTokens = priorPromptTokens,
+                LongerWhenCutOff = longerWhenCutOff && workClass == AIRouterWorkClass.Background,
+                OverAnOpening = true,
                 Request = new LlmRequest
                 {
                     Purpose = questionPurpose ?? purpose,

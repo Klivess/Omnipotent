@@ -374,7 +374,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
                 ExtractionPrompt.Version, run.JobId, options.ReasoningEffort, ExtractionPrompt.Schemas(options.SecondReading));
             // Consolidation's value groupings, asked over this context while it is open: one more question each.
             ValueResolver.Asker values = (question, ct) => StructuredLlm.AskAsync<ValueGroupsAnswer>(s, question, ValueResolver.Schema, ValueResolver.MaxOutput, ValueResolver.Sampling,
-                ValueResolver.Validate, ct, purpose: ValueResolver.Purpose, promptVersion: ValueResolver.ContextVersion);
+                ValueResolver.Validate, ct, purpose: ValueResolver.Purpose, promptVersion: ValueResolver.ContextVersion, longerWhenCutOff: true);
             for (int i = 0; i < context.Parts.Count; i++)
             {
                 run.Ct.ThrowIfCancellationRequested();

@@ -99,7 +99,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
                 using (var s = kit.Context.Llm.OpenSession(KnowledgeSchema.DeductionModule, Purpose, "omniscience-bg-values-" + NaturalKeys.Sha256Hex(attribute)[..10],
                            Instruction + " Answer with JSON.", sb.ToString(), AIRouterWorkClass.Background, Version, jobId))
                 {
-                    answer = await StructuredLlm.AskAsync<ValueGroupsAnswer>(s, Request, Schema, MaxOutput, Sampling, Validate, ct).ConfigureAwait(false);
+                    answer = await StructuredLlm.AskAsync<ValueGroupsAnswer>(s, Request, Schema, MaxOutput, Sampling, Validate, ct, longerWhenCutOff: true).ConfigureAwait(false);
                 }
             if (answer.Value == null)
             {
