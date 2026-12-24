@@ -15,7 +15,8 @@ namespace Omnipotent.Tests.OmniBlox
     /// </summary>
     public class LabellerLaneTests
     {
-        private static readonly long[] Ids = Enumerable.Range(900001, 20).Select(i => (long)i).ToArray();
+        // None is FakeRoblox.AssetId: its search returns that one with 120 votes, which would put it last in the queue.
+        private static readonly long[] Ids = Enumerable.Range(910001, 20).Select(i => (long)i).ToArray();
 
         private sealed class LaneLlm : IOmniBloxLlm
         {
