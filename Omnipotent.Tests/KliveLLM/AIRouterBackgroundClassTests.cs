@@ -42,7 +42,7 @@ namespace Omnipotent.Tests.KliveLLM
 
             // Beside a one-shot it may run, but not in the last free slot.
             Assert.False(s.MayDispatch(bg, T0, false, 0, 0, TimeSpan.FromSeconds(30), out reason, takesLastSlot: true));
-            Assert.Equal("slack-leaves-a-slot", reason);
+            Assert.Equal("leaves-a-slot", reason);
             Assert.True(s.MayDispatch(bg, T0, false, 0, 0, TimeSpan.FromSeconds(30), out _));
 
             // A warm, idle resident whose next turn is imminent: background must not land and evict its prefix.

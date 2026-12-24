@@ -122,14 +122,21 @@
         /// <summary>Gaps up to this are the yardstick: what misses there does not miss because of its age.</summary>
         private const double YardstickSeconds = 30;
 
-        /// <summary>A yardstick worse than this is the provider dropping prefixes at once, not a background rate of misses.</summary>
-        private const double WorstYardstick = 0.90;
+        /// <summary>Fewer hits than this, at gaps under 30 s or over all continuations, is the provider dropping prefixes
+        /// and not a background rate of misses. Then only the shortest lifetime will do, whatever the gaps say: more
+        /// conversations at once would add to the memory pressure that causes it.</summary>
+        private const double WorstShareOfHits = 0.90;
 
         /// <summary>How far below the yardstick a band's survival must lie, beyond what so few samples can do by chance.</summary>
         private const double BandMargin = 0.05;
 
         /// <summary>Chance is reckoned with at least 3% of misses: a yardstick without one has seen too little to rule them out.</summary>
         private const double LuckiestYardstick = 0.97;
+
+        /// <summary>From this many samples on, chance excuses no more than <see cref="MaxChance"/>. Without that limit a
+        /// band could lose a quarter of its prefixes and still pass.</summary>
+        private const double SamplesThatLimitChance = 20;
+        private const double MaxChance = 0.05;
 
         private TimeSpan bandLifetime = DefaultLifetime;
         private TimeSpan bandVerified = MinLifetime;
@@ -185,6 +192,13 @@
         internal TimeSpan VerifiedLifetime()
         {
             lock (sync) { return bandVerified < bandLifetime ? bandVerified : bandLifetime; }
+        }
+
+        /// <summary>Whether an answer to a prompt with this prefix came back since it was sent at this time. When none did
+        /// (refused, dropped, timed out), the provider may never have read the prompt.</summary>
+        internal bool AnsweredSince(string prefixKey, DateTime sentAt)
+        {
+            lock (sync) { return priorDispatch.TryGetValue(prefixKey, out PriorDispatch prior) && prior.AtUtc >= sentAt; }
         }
 
         /// <summary>Biased upward from the mean so a variance spike shrinks the cohort rather than
@@ -367,7 +381,8 @@
             int band = 0;
             for (; BucketEdgesSeconds[band] <= YardstickSeconds; band++) { shortWeight += bucketWeight[band]; shortHits += bucketHits[band]; }
             double yardstick = shortWeight < MinBucketWeight ? 1d : shortHits / shortWeight;
-            if (yardstick < WorstYardstick)
+            if (yardstick < WorstShareOfHits
+                || recentReusable >= MinSamplesToSchedule && recentHits / recentReusable < WorstShareOfHits)
             {
                 bandVerified = bandLifetime = MinLifetime;
                 bandRaiseVotes = 0;
@@ -381,6 +396,7 @@
             {
                 if (bucketWeight[band] < MinBucketWeight) continue;
                 double chance = 3d * Math.Sqrt(luck * (1d - luck) / bucketWeight[band]);
+                if (bucketWeight[band] >= SamplesThatLimitChance) chance = Math.Min(chance, MaxChance);
                 if (bucketHits[band] / bucketWeight[band] < yardstick - BandMargin - chance) { failed = true; break; }
                 bandVerified = TimeSpan.FromSeconds(BucketEdgesSeconds[band]);
             }

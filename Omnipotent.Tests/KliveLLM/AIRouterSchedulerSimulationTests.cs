@@ -124,14 +124,59 @@ namespace Omnipotent.Tests.KliveLLM
                 Conversations = 11, BaseService = TimeSpan.FromSeconds(20), PrefillPenalty = TimeSpan.FromSeconds(30),
                 ProviderCacheLifetime = TimeSpan.FromSeconds(60), RandomMissShare = 0.03,
             };
-            var before = Simulation.Run(trace with { LifetimeByBand = false }, AIRouterSchedulerMode.Enforce);
-            var after = Simulation.Run(trace, AIRouterSchedulerMode.Enforce);
-            output.WriteLine($"fleet-wide share: {before}; {before.Curve}");
-            output.WriteLine($"by gap band     : {after}; {after.Curve}");
+            var before = Runs(trace with { LifetimeByBand = false }, 4);
+            var after = Runs(trace, 4);
 
-            Assert.True(after.FinalLifetime <= TimeSpan.FromSeconds(60), $"still schedules on {after.FinalLifetime.TotalSeconds:0}s");
-            Assert.True(after.CompletedTurns >= before.CompletedTurns * 0.85,
-                $"{after.CompletedTurns} turns against {before.CompletedTurns}");
+            Assert.All(after, run => Assert.True(run.FinalLifetime <= TimeSpan.FromSeconds(60), $"still schedules on {run.FinalLifetime.TotalSeconds:0}s"));
+            Assert.True(after.Sum(r => r.CompletedTurns) >= before.Sum(r => r.CompletedTurns) * 0.95);
+            Assert.True(after.Average(r => r.ReusableEfficiency) >= before.Average(r => r.ReusableEfficiency) - 0.015);
+        }
+
+        [Fact]
+        public void AProviderThatDropsPrefixesWhenManyConversationsAreLive_IsNotFedMore()
+        {
+            var trace = SimulationOptions.Default with
+            {
+                Conversations = 11, BaseService = TimeSpan.FromSeconds(20), PrefillPenalty = TimeSpan.FromSeconds(30),
+                ProviderCacheLifetime = TimeSpan.FromMinutes(5), RandomMissShare = 0.03, CrowdedAt = 4,
+            };
+            var before = Runs(trace with { LifetimeByBand = false }, 4);
+            var after = Runs(trace, 4);
+
+            Assert.True(after.Sum(r => r.CompletedTurns) >= before.Sum(r => r.CompletedTurns) * 0.95);
+            Assert.True(after.Average(r => r.ReusableEfficiency) >= before.Average(r => r.ReusableEfficiency) - 0.01);
+        }
+
+        [Theory]
+        [InlineData(60)]
+        [InlineData(300)]
+        public void SeparatePermits_ShortenTheWaitOfNewWork_AtNoCostToWarmTurns(int keptSeconds)
+        {
+            // Agents, a chain of four-minute background readings and a short question every five minutes.
+            var trace = SimulationOptions.Default with
+            {
+                Conversations = 6, Hours = 4, BaseService = TimeSpan.FromSeconds(10), PrefillPenalty = TimeSpan.FromSeconds(15),
+                ProviderCacheLifetime = TimeSpan.FromSeconds(keptSeconds), RandomMissShare = 0.03,
+                BackgroundAnswer = TimeSpan.FromMinutes(4), QuestionEvery = TimeSpan.FromMinutes(5),
+            };
+            var before = Runs(trace with { SeparatePermits = false }, 3);
+            var after = Runs(trace, 3);
+
+            Assert.True(after.Average(r => r.ReusableEfficiency) >= before.Average(r => r.ReusableEfficiency) - 0.01);
+            Assert.True(after.Average(r => r.WarmTurnWaitP95) <= before.Average(r => r.WarmTurnWaitP95) + 3);
+            Assert.True(after.Average(r => r.MeanFirstTurnWait) < before.Average(r => r.MeanFirstTurnWait) / 2);
+            Assert.True(after.Average(r => r.QuestionWaits.Average()) < before.Average(r => r.QuestionWaits.Average()) / 2);
+        }
+
+        /// <summary>The same trace with other random numbers each time: one run alone is luck.</summary>
+        private List<Result> Runs(SimulationOptions options, int runs)
+        {
+            var results = Enumerable.Range(0, runs)
+                .Select(i => Simulation.Run(options with { Seed = options.Seed + i * 101 }, AIRouterSchedulerMode.Enforce)).ToList();
+            foreach (Result run in results)
+                output.WriteLine($"by band {options.LifetimeByBand}, permits {options.SeparatePermits}: {run}, warm turns p95 {run.WarmTurnWaitP95:0.0}s, " +
+                    $"questions {(run.QuestionWaits.Count > 0 ? run.QuestionWaits.Average() : 0):0}s; {run.Curve}");
+            return results;
         }
 
         // ── The model ──────────────────────────────────────────────────────────────────────────
@@ -148,7 +193,12 @@ namespace Omnipotent.Tests.KliveLLM
             TimeSpan PrefillPenalty,
             TimeSpan ProviderCacheLifetime,
             double RandomMissShare = 0d,
-            bool LifetimeByBand = true)
+            bool LifetimeByBand = true,
+            bool SeparatePermits = true,
+            int Seed = 20260914,
+            int CrowdedAt = 0,                    // with this many wakes under way the provider keeps a prefix a fifth as long
+            TimeSpan BackgroundAnswer = default,  // zero: no background readings
+            TimeSpan QuestionEvery = default)     // zero: no short questions
         {
             /// <summary>
             /// Shaped after the real thing: streaming Commander/worker turns that hold a slot for their
@@ -185,6 +235,10 @@ namespace Omnipotent.Tests.KliveLLM
             internal int FirstTurns;
             internal double FirstTurnWaitSeconds;
             internal TimeSpan FinalLifetime;
+            internal readonly List<double> WarmTurnWaits = new();
+            internal readonly List<double> QuestionWaits = new();
+
+            internal double WarmTurnWaitP95 => WarmTurnWaits.Order().ElementAtOrDefault((int)(WarmTurnWaits.Count * 0.95));
 
             internal double MeanFirstTurnWait => FirstTurns > 0 ? FirstTurnWaitSeconds / FirstTurns : 0d;
 
@@ -199,6 +253,7 @@ namespace Omnipotent.Tests.KliveLLM
         private sealed class Conversation
         {
             internal string Id = "";
+            internal AIRouterWorkClass Class = AIRouterWorkClass.Agent;
             internal int Epoch;
             internal DateTime? LastDispatchAt;   // within the current epoch only
             internal DateTime ReadyAt;
@@ -224,6 +279,7 @@ namespace Omnipotent.Tests.KliveLLM
             internal AIRouterFairUseLease Lease = null!;
             internal bool Hit;
             internal DateTime FreeAt = DateTime.MinValue;
+            internal DateTime? FirstOutputAt; // of a streamed call, until the limiter has been told
         }
 
         private static class Simulation
@@ -237,8 +293,8 @@ namespace Omnipotent.Tests.KliveLLM
             /// </summary>
             internal static Result Run(SimulationOptions options, AIRouterSchedulerMode mode)
             {
-                var rng = new Random(20260914);
-                var misses = new Random(20260914);
+                var rng = new Random(options.Seed);
+                var misses = new Random(options.Seed);
                 var result = new Result();
                 var clock = new LimiterClock(Start);
                 var meter = new PrefixSurvivalMeter();
@@ -252,6 +308,7 @@ namespace Omnipotent.Tests.KliveLLM
                     AIRouterFairUseLimiter.PolicyMaxTokensPerMinute, clock.Now, clock.DelayAsync, meter);
                 limiter.SetMode(mode);
                 limiter.SetLifetimeByBand(options.LifetimeByBand);
+                limiter.SetSeparatePermits(options.SeparatePermits);
 
                 // The provider's radix cache: when each prefix was last written, and therefore whether
                 // it is still there. Nothing tells us this in production, which is the whole reason the
@@ -267,6 +324,10 @@ namespace Omnipotent.Tests.KliveLLM
                         TurnsLeft = options.TurnsPerWake,
                         LastCompletedAt = Start,
                     });
+                if (options.BackgroundAnswer > TimeSpan.Zero)
+                    conversations.Add(new Conversation { Id = "omniscience-bg-read", Class = AIRouterWorkClass.Background, ReadyAt = Start.AddSeconds(5), TurnsLeft = 6, LastCompletedAt = Start });
+                if (options.QuestionEvery > TimeSpan.Zero)
+                    conversations.Add(new Conversation { Id = "demiurge-triage", Class = AIRouterWorkClass.OneShot, ReadyAt = Start.AddSeconds(20), TurnsLeft = 1, LastCompletedAt = Start });
 
                 var slots = new Slot[options.Slots];
                 for (int i = 0; i < slots.Length; i++) slots[i] = new Slot();
@@ -285,7 +346,8 @@ namespace Omnipotent.Tests.KliveLLM
                         queue.Remove(pending);
                         Slot free = Array.Find(slots, s => s.Occupant == null)
                             ?? throw new Xunit.Sdk.XunitException("the limiter admitted more requests than it has slots");
-                        Dispatch(pending, free, providerCache, options, misses, clock.UtcNow, result);
+                        int wakes = conversations.Count(c => c.Class == AIRouterWorkClass.Agent && c.TurnsLeft < options.TurnsPerWake);
+                        Dispatch(pending, free, providerCache, options, misses, clock.UtcNow, result, wakes);
                     }
                 }
 
@@ -301,17 +363,39 @@ namespace Omnipotent.Tests.KliveLLM
                         Conversation done = slot.Occupant;
                         done.InFlight = false;
                         done.LastCompletedAt = now;
-                        result.CompletedTurns++;
                         done.Served++;
                         done.TurnsLeft--;
-                        done.ReadyAt = done.TurnsLeft > 0
-                            ? now + options.ThinkTime
-                            : now + RandomGap(rng, options);
-                        if (done.TurnsLeft <= 0) done.TurnsLeft = options.TurnsPerWake;
+                        if (done.Class == AIRouterWorkClass.Agent)
+                        {
+                            result.CompletedTurns++;
+                            done.ReadyAt = done.TurnsLeft > 0
+                                ? now + options.ThinkTime
+                                : now + RandomGap(rng, options);
+                            if (done.TurnsLeft <= 0) done.TurnsLeft = options.TurnsPerWake;
+                        }
+                        else if (done.TurnsLeft > 0) done.ReadyAt = now.AddSeconds(5);
+                        else
+                        {
+                            // The next reading, or the next question: another prompt, with nothing to reuse.
+                            bool reading = done.Class == AIRouterWorkClass.Background;
+                            done.ReadyAt = now + (reading ? TimeSpan.FromMinutes(1) : options.QuestionEvery);
+                            done.TurnsLeft = reading ? 6 : 1;
+                            done.Epoch++;
+                            done.LastDispatchAt = null;
+                        }
 
                         slot.Occupant = null;
                         slot.Lease.ReportCacheOutcome(PromptTokens, slot.Hit ? PromptTokens - 1_000 : 0);
                         slot.Lease.Dispose();
+                        Settle();
+                        settled = true;
+                    }
+
+                    foreach (Slot slot in slots)
+                    {
+                        if (slot.Occupant == null || slot.FirstOutputAt is not { } at || at > now) continue;
+                        slot.FirstOutputAt = null;
+                        slot.Lease.PrefillIsOver();
                         Settle();
                         settled = true;
                     }
@@ -329,7 +413,8 @@ namespace Omnipotent.Tests.KliveLLM
                             conversation.LastDispatchAt = null; // a fresh prefix: nothing to reuse
                         }
                         conversation.Queued = true;
-                        var ticket = new AIRouterWorkTicket(conversation.Key, AIRouterWorkClass.Agent, AIRouterSlotIntent.Turn);
+                        var ticket = new AIRouterWorkTicket(conversation.Key, conversation.Class, AIRouterSlotIntent.Turn)
+                            { PromptTokens = conversation.Class == AIRouterWorkClass.OneShot ? 350 : null };
                         LimiterClock.Waiter request = clock.Enqueue(limiter, PromptTokens, ticket);
                         queue.Add(new Pending
                         {
@@ -372,23 +457,26 @@ namespace Omnipotent.Tests.KliveLLM
             }
 
             private static void Dispatch(Pending pending, Slot slot, Dictionary<string, DateTime> providerCache,
-                SimulationOptions options, Random misses, DateTime now, Result result)
+                SimulationOptions options, Random misses, DateTime now, Result result, int wakesUnderWay)
             {
                 Conversation conversation = pending.Conversation;
                 string key = conversation.Key;
 
+                bool crowded = options.CrowdedAt > 0 && wakesUnderWay >= options.CrowdedAt;
                 bool providerHasIt = providerCache.TryGetValue(key, out DateTime writtenAt)
-                    && now - writtenAt <= options.ProviderCacheLifetime;
+                    && now - writtenAt <= (crowded ? options.ProviderCacheLifetime / 5 : options.ProviderCacheLifetime);
                 bool hit = pending.Reusable && providerHasIt && misses.NextDouble() >= options.RandomMissShare;
 
                 if (pending.Reusable)
                 {
+                    if (conversation.Class == AIRouterWorkClass.Agent) result.WarmTurnWaits.Add((now - pending.EnqueuedAt).TotalSeconds);
                     result.ReusableSamples++;
                     if (hit) result.ReusableHits++;
                     else if (now - conversation.LastDispatchAt < Omnipotent.Services.KliveLLM.KliveLLM.BriefSessionIdleLimit)
                         result.DeadZoneDispatches++;
                 }
-                else
+                else if (conversation.Class == AIRouterWorkClass.OneShot) result.QuestionWaits.Add((now - pending.EnqueuedAt).TotalSeconds);
+                else if (conversation.Class == AIRouterWorkClass.Agent)
                 {
                     result.FirstTurns++;
                     result.FirstTurnWaitSeconds += (now - pending.EnqueuedAt).TotalSeconds;
@@ -403,7 +491,18 @@ namespace Omnipotent.Tests.KliveLLM
                 slot.Occupant = conversation;
                 slot.Lease = pending.Request.Lease.GetAwaiter().GetResult();
                 slot.Hit = hit;
-                slot.FreeAt = now + (hit ? options.BaseService : options.BaseService + options.PrefillPenalty);
+                TimeSpan prefill = hit || conversation.Class == AIRouterWorkClass.OneShot ? TimeSpan.Zero : options.PrefillPenalty;
+                slot.FreeAt = now + prefill + conversation.Class switch
+                {
+                    AIRouterWorkClass.Background => options.BackgroundAnswer,
+                    AIRouterWorkClass.OneShot => TimeSpan.FromSeconds(4),
+                    _ => options.BaseService,
+                };
+                // Only where other work runs beside the agents: they stream, the rest answers in one piece.
+                slot.FirstOutputAt = null;
+                if (options.BackgroundAnswer == TimeSpan.Zero) return;
+                if (conversation.Class == AIRouterWorkClass.Agent) slot.FirstOutputAt = now + prefill + TimeSpan.FromSeconds(0.5);
+                else slot.Lease.AnswerIsBuffered();
             }
 
             private static DateTime NextInstant(LimiterClock clock, DateTime end, Slot[] slots, List<Conversation> conversations)
@@ -411,7 +510,10 @@ namespace Omnipotent.Tests.KliveLLM
                 DateTime now = clock.UtcNow;
                 DateTime next = end;
                 foreach (Slot slot in slots)
+                {
                     if (slot.Occupant != null && slot.FreeAt < next) next = slot.FreeAt;
+                    if (slot.Occupant != null && slot.FirstOutputAt is { } at && at < next) next = at;
+                }
                 // The moment a conversation next wants a turn. Without this the clock skips straight
                 // over every think-time and idle gap, which silently turns the whole model into noise.
                 foreach (Conversation conversation in conversations)

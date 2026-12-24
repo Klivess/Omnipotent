@@ -12,19 +12,20 @@ public partial class KliveLLM
         ("AIRouterReofferHeldSlots", FairUse.SetReofferHeldSlots),
     };
 
-    /// <summary>The prompt estimate the queue tells a short question by. Null for the two kinds of one-shot that keep
-    /// waiting as they did: a digest rebuild, which nobody waits for, and a prompt with pictures, whose estimate says
-    /// little about what it costs.</summary>
+    /// <summary>The prompt estimate the queue tells a short question by. Null for the one-shots that keep waiting as they
+    /// did: a digest rebuild, which nobody waits for, a prompt with pictures, whose estimate says little about what it
+    /// costs, and a question allowed a long answer or one without a limit.</summary>
     internal static long? ShortQuestionEstimate(HFWrapper.HFLLMInferenceRequest payload, string? cachePrefixHint, long promptTokens)
         => cachePrefixHint?.StartsWith("demiurge-digest-rebuild-", StringComparison.Ordinal) == true
+            || payload.max_tokens is not (> 0 and <= AIRouterResidencyScheduler.ShortAnswerTokens)
             || payload.messages?.Any(m => m != null && MessageHasImage(m)) == true ? null : promptTokens;
 
-    private async Task ReadAIRouterQueueSwitchesAsync()
+    internal async Task ReadAIRouterQueueSwitchesAsync()
     {
         foreach (var (setting, apply) in AIRouterQueueSwitches()) apply(await GetBoolOmniSetting(setting, true));
     }
 
-    private void ApplyAIRouterQueueSwitch(string setting, string? value)
+    internal void ApplyAIRouterQueueSwitch(string setting, string? value)
     {
         foreach (var (name, apply) in AIRouterQueueSwitches())
         {

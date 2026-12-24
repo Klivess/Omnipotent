@@ -118,6 +118,8 @@ namespace Omnipotent.Tests.KliveLLM
         public async Task TheSecondSlackCall_NeverTakesTheLastFreeSlot()
         {
             var limiter = Limiter();
+            (await AtOnce(limiter, Agent("other-agent"))).Dispose();
+            clock.Advance(TimeSpan.FromMinutes(1));
             var reading = await AtOnce(limiter, Background("reading"));
             reading.PrefillIsOver();
             var turn = await AtOnce(limiter, Agent("agent"));
@@ -156,9 +158,10 @@ namespace Omnipotent.Tests.KliveLLM
         }
 
         [Theory]
-        [InlineData(10, true)]   // the provider still has the prefix: nothing to prefill
-        [InlineData(130, false)] // it does not: a cold prefill like any other
-        public async Task AContinuationWithoutASeat_TakesTheColdPermitOnlyWhenItsPrefixIsOld(int gapSeconds, bool runsBeside)
+        [InlineData(10, true, true)]    // the provider still has the prefix: nothing to prefill
+        [InlineData(130, true, false)]  // it does not: a cold prefill like any other
+        [InlineData(10, false, false)]  // the first try was refused, so its prompt was never read
+        public async Task AContinuationWithoutASeat_TakesTheColdPermit_UnlessItsPrefixWasReadJustNow(int gapSeconds, bool answered, bool runsBeside)
         {
             var limiter = Limiter();
             for (int i = 0; i < 4; i++)
@@ -168,7 +171,9 @@ namespace Omnipotent.Tests.KliveLLM
                 clock.Advance(TimeSpan.FromSeconds(3));
             }
             clock.Advance(TimeSpan.FromSeconds(60)); // every seat is taken, and nobody is about to come back
-            (await AtOnce(limiter, Background("reading"))).Dispose();
+            var first = await AtOnce(limiter, Background("reading"));
+            if (answered) first.ReportCacheOutcome(50_000, 0);
+            first.Dispose();
             Assert.Equal(4, limiter.Describe().Residents);
 
             clock.Advance(TimeSpan.FromSeconds(gapSeconds));
@@ -177,6 +182,91 @@ namespace Omnipotent.Tests.KliveLLM
             if (runsBeside) { Assert.Same(caption, Assert.Single(clock.Settle())); (await caption.Lease).Dispose(); }
             else Assert.Empty(clock.Settle());
             next.Dispose();
+        }
+
+        [Fact]
+        public async Task ARetriedOneShot_TakesTheColdPermitAgain()
+        {
+            var limiter = Limiter();
+            (await AtOnce(limiter, OneShot("caption"))).Dispose(); // refused: no usage came back
+            clock.Advance(TimeSpan.FromSeconds(5));
+            var retry = await AtOnce(limiter, new("caption", AIRouterWorkClass.OneShot, AIRouterSlotIntent.Retry));
+            Assert.True(retry.HoldsColdPermit);
+            retry.Dispose();
+        }
+
+        [Fact]
+        public async Task ShortQuestionsBefore_DoNotShortenTheTimeALargeBufferedPromptIsGiven()
+        {
+            var limiter = Limiter();
+            for (int i = 0; i < 10; i++)
+            {
+                var question = await AtOnce(limiter, OneShot($"question-{i}"));
+                clock.Advance(TimeSpan.FromSeconds(4));
+                question.ReportCacheOutcome(350, 0);
+                question.Dispose();
+            }
+            var reading = await AtOnce(limiter, Background("reading"));
+            reading.AnswerIsBuffered();
+            var caption = clock.Enqueue(limiter, 1_000, OneShot("caption"));
+            clock.Advance(TimeSpan.FromSeconds(58));
+            Assert.Empty(clock.Settle());
+            clock.Advance(TimeSpan.FromSeconds(2));
+            Assert.Same(caption, Assert.Single(clock.Settle()));
+            (await caption.Lease).Dispose();
+            reading.Dispose();
+        }
+
+        [Fact]
+        public async Task ANewConversation_BesideACallThatOnlyFinishedReading_LeavesASlotForWarmTurns()
+        {
+            var limiter = Limiter();
+            var agent = await AtOnce(limiter, Agent("agent"));
+            agent.Dispose();
+            agent = await AtOnce(limiter, Agent("agent")); // a warm turn
+            var reading = await AtOnce(limiter, new("reading", AIRouterWorkClass.Burst, AIRouterSlotIntent.Turn));
+            reading.PrefillIsOver();
+            var newcomer = clock.Enqueue(limiter, 1_000, Agent("newcomer"));
+            clock.Advance(TimeSpan.FromMinutes(1));
+            Assert.Empty(clock.Settle()); // the third slot is the last one, as it was when the permit was kept to the end
+            reading.Dispose();
+            clock.Advance(TimeSpan.FromSeconds(3));
+            Assert.Same(newcomer, Assert.Single(clock.Settle())); // beside the warm turn alone it may have the last one
+            (await newcomer.Lease).Dispose();
+            agent.Dispose();
+        }
+
+        [Fact]
+        public async Task TurningTheSwitchOffAndOnInMidFlight_LosesNoPermit()
+        {
+            var limiter = Limiter();
+            var reading = await AtOnce(limiter, Background("reading"));
+            reading.AnswerIsBuffered();
+            limiter.SetSeparatePermits(false);
+            clock.Advance(TimeSpan.FromSeconds(61)); // the timer ends while the switch is off: the permit stays
+            Assert.True(reading.HoldsColdPermit);
+            limiter.SetSeparatePermits(true);
+            var caption = clock.Enqueue(limiter, 1_000, OneShot("caption"));
+            Assert.Empty(clock.Settle());
+            reading.PrefillIsOver();
+            Assert.Same(caption, Assert.Single(clock.Settle()));
+            limiter.SetSeparatePermits(false);
+            (await caption.Lease).Dispose();
+            reading.Dispose();
+            limiter.SetSeparatePermits(true);
+            Assert.Equal(0, limiter.Describe().InFlight);
+
+            // Every permit is back: each kind of cold call starts at once, and still only one at a time.
+            clock.Advance(TimeSpan.FromMinutes(3));
+            (await AtOnce(limiter, OneShot("later-caption"))).Dispose();
+            (await AtOnce(limiter, Background("later-reading"))).Dispose();
+            var agent = await AtOnce(limiter, Agent("later-agent"));
+            var second = clock.Enqueue(limiter, 1_000, Agent("second-agent"));
+            Assert.Empty(clock.Settle());
+            agent.PrefillIsOver();
+            Assert.Same(second, Assert.Single(clock.Settle()));
+            (await second.Lease).Dispose();
+            agent.Dispose();
         }
 
         // ── short questions ──
@@ -257,11 +347,40 @@ namespace Omnipotent.Tests.KliveLLM
             (await agent.Lease).Dispose();
         }
 
-        [Fact]
-        public void PicturesAndDigestRebuilds_AreNeverShortQuestions()
+        [Theory]
+        [InlineData(62, false)] // its prefix has 55 s left, longer than one more call takes
+        [InlineData(110, true)] // 7 s left: waiting for the question would cost it 50,000 tokens
+        public async Task AnOverdueShortQuestion_LetsAWarmTurnPassWhosePrefixIsAboutToBeLost(int secondsIdle, bool turnFirst)
         {
-            static HFWrapper.HFLLMInferenceRequest Asks(object content)
-                => new() { messages = new[] { new HFWrapper.HFMessage { role = "user", content = content } } };
+            var limiter = Limiter();
+            string[] agents = { "agent-1", "agent-2", "agent-3", "agent-4" };
+            foreach (string agent in agents) (await AtOnce(limiter, Agent(agent))).Dispose();
+            var busy = new List<AIRouterFairUseLease>();
+            foreach (string agent in agents.Take(3)) busy.Add(await AtOnce(limiter, Agent(agent)));
+            var question = clock.Enqueue(limiter, 1_000, Question("triage"));
+            clock.Advance(TimeSpan.FromSeconds(secondsIdle));
+            var turn = clock.Enqueue(limiter, 1_000, Agent("agent-4"));
+            Assert.Empty(clock.Settle());
+
+            busy[0].Dispose();
+            clock.Advance(TimeSpan.FromSeconds(3));
+            var first = Assert.Single(clock.Settle());
+            Assert.Same(turnFirst ? turn : question, first);
+            (await first.Lease).Dispose();
+            clock.Advance(TimeSpan.FromSeconds(3));
+            var next = Assert.Single(clock.Settle());
+            (await next.Lease).Dispose();
+            busy.Skip(1).ToList().ForEach(b => b.Dispose());
+        }
+
+        [Fact]
+        public void PicturesDigestRebuildsAndLongAnswers_AreNeverShortQuestions()
+        {
+            static HFWrapper.HFLLMInferenceRequest Asks(object content, int? answer = 1_800)
+                => new() { max_tokens = answer, messages = new[] { new HFWrapper.HFMessage { role = "user", content = content } } };
+
+            Assert.Null(LlmService.ShortQuestionEstimate(Asks("Write the store page", 8_000), "omniblox-store-1#e", 20));
+            Assert.Null(LlmService.ShortQuestionEstimate(Asks("Say what you like", null), "omniblox-store-1#e", 20));
 
             Assert.Equal((long?)20, LlmService.ShortQuestionEstimate(Asks("Is this relevant?"), "demiurge-stimulus-triage-1#e", 20));
             Assert.Null(LlmService.ShortQuestionEstimate(Asks("Sum this up"), "demiurge-digest-rebuild-1#e", 20));
@@ -271,6 +390,14 @@ namespace Omnipotent.Tests.KliveLLM
 
         // ── a held slot is offered again when its hold ends ──
 
+        private static async Task<List<AIRouterFairUseLease>> ThreeWarmTurns(AIRouterFairUseLimiter limiter)
+        {
+            for (int i = 1; i <= 3; i++) (await AtOnce(limiter, Agent($"agent-{i}"))).Dispose();
+            var turns = new List<AIRouterFairUseLease>();
+            for (int i = 1; i <= 3; i++) turns.Add(await AtOnce(limiter, Agent($"agent-{i}")));
+            return turns;
+        }
+
         /// <summary>Every slot is taken, a newcomer has begun its 5 s sleep, and then one conversation finishes a turn: its
         /// slot is held for it for 2.5 s. Nothing below makes the newcomer look by itself.</summary>
         private async Task<(AIRouterFairUseLimiter Limiter, Task<AIRouterFairUseLease> Newcomer, List<AIRouterFairUseLease> Busy)>
@@ -278,12 +405,7 @@ namespace Omnipotent.Tests.KliveLLM
         {
             var limiter = Limiter();
             limiter.SetReofferHeldSlots(reoffer);
-            var turns = new List<AIRouterFairUseLease>();
-            for (int i = 1; i <= 3; i++)
-            {
-                turns.Add(await AtOnce(limiter, Agent($"agent-{i}")));
-                turns[^1].PrefillIsOver();
-            }
+            var turns = await ThreeWarmTurns(limiter);
             var newcomer = limiter.AcquireAsync(1_000, Agent("newcomer"));
             clock.Advance(TimeSpan.FromSeconds(1));
             turns[0].Dispose();
@@ -328,6 +450,27 @@ namespace Omnipotent.Tests.KliveLLM
             busy.ForEach(b => b.Dispose());
         }
 
+        [Fact]
+        public async Task TwoHoldsThatEndApart_EachLetOneSleeperIn()
+        {
+            var limiter = Limiter();
+            var turns = await ThreeWarmTurns(limiter);
+            // Calls without a prefix wait for nothing but a slot.
+            var sleepers = new[] { "one", "two" }.Select(k => limiter.AcquireAsync(1_000, Agent(k) with { NoPrefix = true })).ToList();
+            clock.Advance(TimeSpan.FromSeconds(1));
+            turns[0].Dispose(); // held until 3.5 s
+            clock.Advance(TimeSpan.FromSeconds(1));
+            turns[1].Dispose(); // held until 4.5 s
+            clock.Advance(TimeSpan.FromSeconds(1.4));
+            Assert.Equal(2, limiter.Describe().Waiting);
+            clock.Advance(TimeSpan.FromSeconds(0.2));
+            Assert.Equal(1, limiter.Describe().Waiting);
+            clock.Advance(TimeSpan.FromSeconds(1)); // 4.6 s, before either would look by itself
+            Assert.Equal(0, limiter.Describe().Waiting);
+            foreach (var sleeper in sleepers) (await sleeper.WaitAsync(TimeSpan.FromSeconds(10))).Dispose();
+            turns[2].Dispose();
+        }
+
         // ── why a call was parked, and for how long ──
 
         [Fact]
@@ -341,13 +484,16 @@ namespace Omnipotent.Tests.KliveLLM
             clock.Advance(TimeSpan.FromSeconds(10));
             audio.Dispose();                         // a slot is free, but another cold prompt is being read
             clock.Advance(TimeSpan.FromSeconds(20));
-            turns[1].PrefillIsOver();
+            turns[1].PrefillIsOver();                // now it is, but the free slot is the last one
+            clock.Advance(TimeSpan.FromSeconds(5));
+            turns[0].Dispose();
+            clock.Advance(TimeSpan.FromSeconds(3));
 
             Assert.Same(newcomer, Assert.Single(clock.Settle()));
             var lease = await newcomer.Lease;
-            Assert.Equal(new[] { ("cold-stagger", 20_000L), ("slots-full", 10_000L) },
+            Assert.Equal(new[] { ("cold-stagger", 20_000L), ("leaves-a-slot", 8_000L), ("slots-full", 10_000L) },
                 lease.ParkedMs!.OrderBy(p => p.Key, StringComparer.Ordinal).Select(p => (p.Key, p.Value)));
-            Assert.Equal(30_000, lease.QueueDurationMs);
+            Assert.Equal(38_000, lease.QueueDurationMs);
             lease.Dispose();
             turns.ForEach(t => t.Dispose());
         }
@@ -370,21 +516,21 @@ namespace Omnipotent.Tests.KliveLLM
 
         // ── the cache lifetime, judged by gap band ──
 
-        /// <summary>600 continuations of one conversation, 20, 50 and 100 s apart in turn, on a provider that keeps a
-        /// prefix this long; one in 32 misses whatever its age.</summary>
-        private static PrefixSurvivalMeter Watched(int keptSeconds)
+        /// <summary>The meter after that many continuations of one conversation, the i-th this long after the one before
+        /// it and served from cache or not.</summary>
+        private static PrefixSurvivalMeter Watched(int calls, Func<int, int> gapSeconds, Func<int, int, bool> served, int secondsApart = 5)
         {
             var meter = new PrefixSurvivalMeter();
-            int[] gaps = { 20, 50, 100 };
-            for (int i = 0; i < 600; i++)
-            {
-                int gap = gaps[i % 3];
-                bool hit = gap <= keptSeconds && i % 32 != 31;
-                meter.RecordOutcome("commander", TimeSpan.FromSeconds(gap), 50_000, hit ? 49_900 : 0, wasResident: true,
-                    outsideCohort: false, TimeSpan.FromSeconds(5), T0.AddSeconds(i * 5));
-            }
+            for (int i = 0; i < calls; i++)
+                meter.RecordOutcome("commander", TimeSpan.FromSeconds(gapSeconds(i)), 50_000, served(i, gapSeconds(i)) ? 49_900 : 0,
+                    wasResident: true, outsideCohort: false, TimeSpan.FromSeconds(5), T0.AddSeconds(i * secondsApart));
             return meter;
         }
+
+        /// <summary>600 of them, 20, 50 and 100 s apart in turn, on a provider that keeps a prefix this long; one in so many
+        /// misses whatever its age.</summary>
+        private static PrefixSurvivalMeter Watched(int keptSeconds, int oneMissIn = 32)
+            => Watched(600, i => (i % 3) switch { 0 => 20, 1 => 50, _ => 100 }, (i, gap) => gap <= keptSeconds && i % oneMissIn != oneMissIn - 1);
 
         [Fact]
         public void MissesOfEveryAge_DoNotShortenTheLifetimeTheQueueSchedulesOn()
@@ -396,14 +542,36 @@ namespace Omnipotent.Tests.KliveLLM
             Assert.Equal(PrefixSurvivalMeter.MinLifetime, meter.EffectiveLifetime());
         }
 
-        [Theory]
-        [InlineData(60, 60)] // 100 s apart: gone
-        [InlineData(10, 45)] // gone at once: the shortest there is
-        public void ABandThatReallyMisses_ShortensIt(int keptSeconds, int lifetimeSeconds)
+        [Fact]
+        public void ABandThatReallyMisses_ShortensIt()
         {
-            var meter = Watched(keptSeconds);
-            Assert.Equal(TimeSpan.FromSeconds(lifetimeSeconds), meter.BandLifetime());
-            Assert.Equal(TimeSpan.FromSeconds(lifetimeSeconds), meter.VerifiedLifetime());
+            // One continuation in 24 comes 100 s after the last, when the prefix is gone.
+            var meter = Watched(600, i => i % 24 == 23 ? 100 : i % 2 == 0 ? 20 : 50, (i, gap) => gap <= 60 && i % 31 != 30);
+            Assert.Equal(TimeSpan.FromSeconds(60), meter.BandLifetime());
+            Assert.Equal(TimeSpan.FromSeconds(60), meter.VerifiedLifetime());
+        }
+
+        [Theory]
+        [InlineData(10, 32)] // gone at once
+        [InlineData(60, 32)] // every third one is sent to a prefix that is gone
+        [InlineData(300, 9)]  // and whatever their age: more than a background rate
+        [InlineData(300, 7)]
+        [InlineData(300, 4)]
+        public void AProviderThatDropsMoreThanATenthOfThePrefixes_GetsTheShortestLifetime(int keptSeconds, int oneMissIn)
+        {
+            var meter = Watched(keptSeconds, oneMissIn);
+            Assert.Equal(PrefixSurvivalMeter.MinLifetime, meter.BandLifetime());
+            Assert.Equal(PrefixSurvivalMeter.MinLifetime, meter.VerifiedLifetime());
+        }
+
+        [Fact]
+        public void FewSamples_DoNotExcuseABandThatLosesAQuarter()
+        {
+            // Nine in ten come 20 s apart and one in 16 of those misses. Of the 22 that come 50 s apart, and of the 22 that
+            // come 100 s apart, one in four does. Over all of them that is still under a tenth.
+            var meter = Watched(440, i => (i % 20) switch { 18 => 50, 19 => 100, _ => 20 },
+                (i, gap) => gap > 20 ? i / 20 % 4 != 3 : i % 16 != 5, secondsApart: 1);
+            Assert.Equal(PrefixSurvivalMeter.MinLifetime, meter.BandLifetime());
         }
 
         [Fact]

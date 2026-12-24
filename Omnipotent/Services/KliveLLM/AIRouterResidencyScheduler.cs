@@ -66,8 +66,9 @@
         /// with the agent turns instead of behind them.</summary>
         internal TimeSpan? ParkCeiling { get; init; }
 
-        /// <summary>The estimated prompt, without the answer it may write, or null when nobody estimated it. Null also for
-        /// a prompt with pictures and for a digest rebuild, which are never treated as a short question.</summary>
+        /// <summary>The estimated prompt, without the answer it may write, or null when nobody estimated it. Null also for a
+        /// prompt with pictures, for a digest rebuild and for a question that may be answered at length, which are never
+        /// treated as a short question.</summary>
         internal long? PromptTokens { get; init; }
 
         /// <summary>A single discarded query small enough that reading it costs the others next to nothing.</summary>
@@ -179,6 +180,9 @@
 
         /// <summary>A one-shot whose prompt is estimated below this counts as a short question.</summary>
         internal const long ShortQuestionTokens = 4_000;
+
+        /// <summary>And one that may answer at most this much: a long answer would hold its slot for minutes.</summary>
+        internal const int ShortAnswerTokens = 2_048;
 
         /// <summary>How long a short question waits its turn as a one-shot before it is ranked with the agent turns.</summary>
         internal static readonly TimeSpan ShortQuestionPatience = TimeSpan.FromSeconds(60);
@@ -367,8 +371,8 @@
         /// confirmed a free slot and that the rate/token windows allow it.
         /// </summary>
         /// <param name="oneShotInFlight">Calls holding the slack permit this request would need.</param>
-        /// <param name="takesLastSlot">The other slack class already has a call in flight, and this one would
-        /// leave no slot free for a warm turn.</param>
+        /// <param name="takesLastSlot">This one may only run beside what is in flight if it leaves a slot free for a
+        /// warm turn, and it would not.</param>
         /// <param name="overdueShortQuestion">A short question that has waited out its patience: it runs beside a
         /// cold prefill and beside warm conversations, and keeps every other rule.</param>
         internal bool MayDispatch(in AIRouterWorkTicket info, DateTime now, bool pastDeadline,
@@ -411,10 +415,11 @@
                 return false;
             }
 
+            if (takesLastSlot) { reason = "leaves-a-slot"; return false; }
+
             if (IsSlackOnly(info.Class))
             {
                 if (oneShotInFlight >= 1) { reason = "oneshot-serialised"; return false; }
-                if (takesLastSlot) { reason = "slack-leaves-a-slot"; return false; }
                 if (overdueShortQuestion) return true;
                 // Only genuine slack. A one-shot that lands just before a resident's prefix expires
                 // costs that resident its cache, and the one-shot could never have used one.

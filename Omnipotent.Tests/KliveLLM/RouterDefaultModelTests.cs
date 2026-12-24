@@ -168,6 +168,40 @@ public sealed class RouterDefaultModelTests : IDisposable
         Assert.False(await third.GetBoolOmniSetting("KliveLLM_RouterProbes", true));
     }
 
+    public static TheoryData<string, string> QueueSwitches => new()
+    {
+        { "AIRouterSeparatePermits", "separatePermits" },
+        { "AIRouterLifetimeByGapBand", "lifetimeByBand" },
+        { "AIRouterShortQuestionsCatchUp", "shortQuestionsCatchUp" },
+        { "AIRouterReofferHeldSlots", "reofferHeldSlots" },
+    };
+
+    [Theory]
+    [MemberData(nameof(QueueSwitches))]
+    public async Task AnAIRouterQueueSwitch_AppliesAtOnce_AndAfterALaterStart(string setting, string rule)
+    {
+        static Dictionary<string, bool> Rules(LlmService llm) => typeof(AIRouterFairUseLimiter)
+            .GetFields(BindingFlags.Instance | BindingFlags.NonPublic).Where(f => f.FieldType == typeof(bool))
+            .ToDictionary(f => f.Name, f => (bool)f.GetValue(llm.FairUse)!);
+        static void OnlyThisIsOff(LlmService llm, string rule) => Assert.Equal(rule, Assert.Single(Rules(llm), r => !r.Value).Key);
+
+        var (first, _) = await StartAsync("11111111");
+        first.FairUse = new AIRouterFairUseLimiter(); // never the one the whole process shares
+        await first.ReadAIRouterQueueSwitchesAsync();
+        Assert.All(QueueSwitches, s => Assert.True(Rules(first)[(string)s[1]]));
+        first.ApplyAIRouterQueueSwitch(setting, "not a yes or no");
+        first.ApplyAIRouterQueueSwitch("SomethingElse", "false");
+        Assert.DoesNotContain(Rules(first), r => !r.Value);
+        first.ApplyAIRouterQueueSwitch(setting, "false");
+        OnlyThisIsOff(first, rule);
+
+        await first.SaveOwnSettingAsync(setting, "false", OmniSettingType.Bool, "Klives");
+        var (second, _) = await StartAsync("22222222");
+        second.FairUse = new AIRouterFairUseLimiter();
+        await second.ReadAIRouterQueueSwitchesAsync();
+        OnlyThisIsOff(second, rule);
+    }
+
     [Fact]
     public async Task CopiesThatAlreadyDisagree_AreRepairedByTheNextSave()
     {

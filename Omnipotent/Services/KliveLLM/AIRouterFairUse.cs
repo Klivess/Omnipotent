@@ -99,9 +99,10 @@
         private int oneShotInFlight;
         private int backgroundInFlight;
 
-        /// <summary>A buffered answer shows nothing until it is whole, so its cold prefill counts as over after the
-        /// measured cold service time, and at the latest after this.</summary>
-        private static readonly TimeSpan MaxBufferedPrefill = TimeSpan.FromSeconds(60);
+        /// <summary>A buffered answer shows nothing until it is whole, so its cold prefill counts as over after this.
+        /// Not after the measured cold service time: a few short questions pull that average down to seconds, and
+        /// then a second cold prompt would start while a large one is still being read.</summary>
+        private static readonly TimeSpan BufferedPrefill = TimeSpan.FromSeconds(60);
 
         /// <summary>On: one-shots and background work have a permit each, and the cold-prefill permit goes back when the
         /// prefill is over. Off: they share one, and both are held until the answer is complete.</summary>
@@ -512,7 +513,7 @@
                     }
                     bool wouldPark = (enforcing || observing) && !residency.MayDispatch(waiter.Info, now,
                         pastDeadline, coldInFlight, SlackInFlightLocked(waiter.Info.Class), warmService, out reason,
-                        takesLastSlot: SecondSlackCallTakesLastSlotLocked(waiter.Info, now),
+                        takesLastSlot: TakesTheLastSlotLocked(waiter, now),
                         overdueShortQuestion: IsOverdueShortQuestion(waiter, now));
                     if (wouldPark && enforcing)
                     {
@@ -574,13 +575,21 @@
             => !separatePermits ? oneShotInFlight + backgroundInFlight
                 : cls == AIRouterWorkClass.Background ? backgroundInFlight : oneShotInFlight;
 
-        /// <summary>With a permit each, a one-shot and a background call can run side by side. The second of them must
-        /// leave one slot free, not counting the slots kept for Klives or for returning conversations, so that a warm
-        /// turn never waits for it.</summary>
-        private bool SecondSlackCallTakesLastSlotLocked(in AIRouterWorkTicket info, DateTime now)
+        /// <summary>
+        /// What the separate permits let in on top of the old rules must leave one slot free, not counting the slots kept
+        /// for Klives or for returning conversations, so that a warm turn does not wait for it. That is a one-shot
+        /// beside a background call or the reverse, and any cold prompt beside a call that gave the cold permit back
+        /// before its answer was complete. An overdue short question does not wait for cold prompts, so only the
+        /// first of the two holds for it.
+        /// </summary>
+        private bool TakesTheLastSlotLocked(Waiter waiter, DateTime now)
         {
-            if (!separatePermits || !AIRouterResidencyScheduler.IsSlackOnly(info.Class)) return false;
-            if ((info.Class == AIRouterWorkClass.Background ? oneShotInFlight : backgroundInFlight) == 0) return false;
+            if (!separatePermits) return false;
+            AIRouterWorkTicket info = waiter.Info;
+            bool besideTheOther = AIRouterResidencyScheduler.IsSlackOnly(info.Class)
+                && (info.Class == AIRouterWorkClass.Background ? oneShotInFlight : backgroundInFlight) > 0;
+            if (!besideTheOther && (IsOverdueShortQuestion(waiter, now)
+                || !inFlightLeases.Any(l => !l.WasResident && !l.HoldsColdPermit && !l.Info.IsPrefixless))) return false;
             int free = Math.Min(maxParallel - inFlight, BackgroundParallelLocked(now) - (inFlight - liveInFlight));
             return free - HeldForOthersLocked(info.PrefixKey, now) < 2;
         }
@@ -596,10 +605,12 @@
             TimeSpan? gap = residency.GapSinceLastDispatch(self.Info.PrefixKey, now);
             residency.OnDispatch(self.Info, now, pastDeadline);
             // A speech call has no prefill, so it must not hold the one cold-prefill permit. Nor does a
-            // continuation whose prefix the provider still has, though it lost its seat in the cohort.
+            // continuation whose prefix the provider still has, though it lost its seat in the cohort. A retry of
+            // a prompt that was never answered is as cold as the first try.
             TimeSpan stillCached = lifetimeByBand ? survival.VerifiedLifetime() : survival.EffectiveLifetime();
             bool cold = !wasResident && !self.Info.IsPrefixless
-                && !(separatePermits && gap is { } idle && idle <= stillCached);
+                && !(separatePermits && gap is { } idle && idle <= stillCached
+                    && survival.AnsweredSince(self.Info.PrefixKey, now - idle));
             if (cold) coldInFlight++;
             CountSlackLocked(self.Info, +1);
             if (AIRouterResidencyScheduler.IsLive(self.Info.Class)) liveInFlight++;
@@ -660,10 +671,15 @@
         private bool IsOverdueShortQuestion(Waiter waiter, DateTime now) => shortQuestionsCatchUp
             && waiter.Info.IsShortQuestion && now >= waiter.EnqueuedAt + AIRouterResidencyScheduler.ShortQuestionPatience;
 
-        /// <summary>Within a band the earliest deadline goes first. An overdue short question's is the end of its patience.</summary>
-        private DateTime OrderingDeadline(Waiter waiter, DateTime now, TimeSpan lifetime) => IsOverdueShortQuestion(waiter, now)
-            ? waiter.EnqueuedAt + AIRouterResidencyScheduler.ShortQuestionPatience
-            : residency.Deadline(waiter.Info, waiter.EnqueuedAt, lifetime);
+        /// <summary>Within a band the earliest deadline goes first. An overdue short question goes ahead of everything but
+        /// the turns whose prefix would be lost if they waited for one more call: that costs far more than its wait.
+        /// Never more than half the lifetime is protected, or slow calls would put every warm turn ahead of it.</summary>
+        private DateTime OrderingDeadline(Waiter waiter, DateTime now, TimeSpan lifetime)
+        {
+            if (!IsOverdueShortQuestion(waiter, now)) return residency.Deadline(waiter.Info, waiter.EnqueuedAt, lifetime);
+            TimeSpan oneMoreCall = survival.WarmServiceTime();
+            return now + (oneMoreCall < lifetime / 2 ? oneMoreCall : lifetime / 2);
+        }
 
         /// <summary>The waiter's priority band. Work that carries its own wait limit joins the agent turns
         /// once it is overdue, so a saturated fleet can slow it down but never starve it.</summary>
@@ -860,8 +876,7 @@
 
         internal async Task ReleaseColdPermitAfterPrefillAsync(AIRouterFairUseLease lease)
         {
-            TimeSpan prefill = survival.ColdServiceTime();
-            await delay(prefill < MaxBufferedPrefill ? prefill : MaxBufferedPrefill, CancellationToken.None).ConfigureAwait(false);
+            await delay(BufferedPrefill, CancellationToken.None).ConfigureAwait(false);
             ReleaseColdPermit(lease);
         }
 
