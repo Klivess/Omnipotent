@@ -118,13 +118,27 @@ public sealed class StewardFileSearchTests : IDisposable
     public async Task ATimeoutThatDoesNotComeBack_IsForgiven()
     {
         var files = Tree();
-        int thrown = 0;
-        bool Matches(string line) => Interlocked.Exchange(ref thrown, 1) == 0
-            ? throw new RegexMatchTimeoutException() : line.Contains("needle", StringComparison.OrdinalIgnoreCase);
-        // The first call alone gets the helpers it needs for a second look; without any it fails as it always did.
+        static bool Needle(string line) => line.Contains("needle", StringComparison.OrdinalIgnoreCase);
+        var threads = new System.Collections.Concurrent.ConcurrentDictionary<int, bool>();
+        using var second = new ManualResetEventSlim();
+        int waited = 0, thrown = 0;
+        bool Matches(string line)
+        {
+            threads[Environment.CurrentManagedThreadId] = true;
+            // Only a search with a helper looks twice, so the first reader waits for one, and the timeout comes after.
+            if (threads.Count > 1) second.Set();
+            else if (Interlocked.Exchange(ref waited, 1) == 0) second.Wait(TimeSpan.FromSeconds(20));
+            if (threads.Count > 1 && Interlocked.Exchange(ref thrown, 1) == 0) throw new RegexMatchTimeoutException();
+            return Needle(line);
+        }
+
         var found = await StewardFileSearch.RunAsync(files, Matches, root, 100_000, CancellationToken.None);
-        if (!found.RegexTimedOut)
-            Assert.Equal(OneByOne(files, x => x.Contains("needle", StringComparison.OrdinalIgnoreCase), root, 100_000).Matches, found.Matches);
+
+        Assert.Equal(1, thrown);
+        Assert.False(found.RegexTimedOut);
+        var expected = OneByOne(files, Needle, root, 100_000);
+        Assert.Equal(expected.Matches, found.Matches);
+        Assert.Equal((expected.Scanned, expected.Skipped), (found.FilesScanned, found.FilesSkipped));
     }
 
     [Fact]
