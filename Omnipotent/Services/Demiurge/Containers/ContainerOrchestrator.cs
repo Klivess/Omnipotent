@@ -134,6 +134,10 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// <summary>The same for opening the browser, which took 37 to 50 seconds on the loaded server.
         /// <see cref="BrowserLaunchScript"/> ends by itself a quarter of a minute before it.</summary>
         internal static readonly TimeSpan BrowserLaunchTimeout = TimeSpan.FromSeconds(120);
+        /// <summary>What docker exec may still take of <paramref name="limit"/> once the control program has spent
+        /// some of it without an answer: the rest, and never less than any other command gets.</summary>
+        internal static TimeSpan FallbackLimit(TimeSpan limit, TimeSpan spent) =>
+            limit - spent > DesktopControlTimeout ? limit - spent : DesktopControlTimeout;
 
         private async Task<DockerClient> GetClientAsync(CancellationToken ct = default)
         {
@@ -344,6 +348,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             bool idempotentControl = command is ContainerDesktopControlCommand.LaunchBrowser
                 or ContainerDesktopControlCommand.FocusBrowser or ContainerDesktopControlCommand.FocusTerminal
                 or ContainerDesktopControlCommand.FocusWindow;
+            var tried = System.Diagnostics.Stopwatch.StartNew();
             var served = await TryDaemonExecAsync(containerID, null, cmd.ToArray(), "/home/agent",
                 (int)limit.TotalSeconds, idempotentControl, ct);
             if (served != null)
@@ -377,7 +382,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                     throw new InvalidOperationException($"Desktop control command failed (exit {inspected.ExitCode}): {(stderr + stdout).Trim()}");
                 NoteLaunch(stdout);
                 return true;
-            }, limit, $"desktop control '{command}'", ct);
+            }, FallbackLimit(limit, tried.Elapsed), $"desktop control '{command}'", ct);
             }
             catch (Exception ex) when (browserGate != null && !ct.IsCancellationRequested)
             {

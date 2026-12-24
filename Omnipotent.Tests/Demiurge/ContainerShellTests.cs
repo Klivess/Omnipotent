@@ -105,6 +105,41 @@ namespace Omnipotent.Tests.Demiurge
             finally { actionGate.Release(); }
         }
 
+        [Fact]
+        public async Task Adapter_SaysTheDesktopIsBusyWhileABrowserIsSlowToOpen()
+        {
+            using var transport = new VncTransport("127.0.0.1", 1, _ => { });
+            using var actionGate = new SemaphoreSlim(1, 1);
+            string desktop = "slow-browser-" + Guid.NewGuid().ToString("N");
+            var opening = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var first = new ContainerToolAdapter(transport, desktop, "first", actionGate,
+                dockerControlAsync: (_, _, _) => { opening.TrySetResult(); return opened.Task; });
+            var second = new ContainerToolAdapter(transport, desktop, "second", actionGate,
+                visualGateWait: TimeSpan.FromMilliseconds(150));
+
+            var launch = first.ExecuteAsync("computer_open_browser", "{}");
+            await opening.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var result = await second.ExecuteAsync("computer_screenshot", "{}").WaitAsync(TimeSpan.FromSeconds(5));
+            opened.SetResult();
+            await launch.WaitAsync(TimeSpan.FromSeconds(20));
+
+            Assert.Equal(ContainerToolAdapter.ContainerToolFailureKind.Contention, result.FailureKind);
+            Assert.Contains("busy, not wedged", result.Text, StringComparison.Ordinal);
+
+            await actionGate.WaitAsync();   // the declaration ends with the launch
+            result = await second.ExecuteAsync("computer_screenshot", "{}").WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Contains("wedged rather than busy", result.Text, StringComparison.Ordinal);
+        }
+
+        [Theory]
+        [InlineData(120, 0, 120)]
+        [InlineData(120, 20, 100)]
+        [InlineData(120, 145, 60)] // the control program never answered: not another two minutes
+        [InlineData(60, 30, 60)]
+        public void AFallbackToDockerGetsTheRestOfTheLimit(int limit, int spent, int left) =>
+            Assert.Equal(TimeSpan.FromSeconds(left), ContainerOrchestrator.FallbackLimit(TimeSpan.FromSeconds(limit), TimeSpan.FromSeconds(spent)));
+
         /// <summary>
         /// The 2026-09-16 stall: a Docker call that ignores its cancellation token. Passing a token
         /// into Docker.DotNet is not a bound — exec attach is a hijacked stream with the library's
