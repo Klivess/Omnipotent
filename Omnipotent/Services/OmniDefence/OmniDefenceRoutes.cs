@@ -367,20 +367,25 @@ namespace Omnipotent.Services.OmniDefence
                 await req.ReturnResponse("{\"ok\":true}", "application/json");
             }, HttpMethod.Post, OmniDefencePerms.HoneypotsManage);
 
-            // Profiles overview
+            // Profiles overview - served through the read-snapshot cache (like /requests and /ip)
+            // so a 500k-row GROUP BY can never pin an HTTP worker or starve the bounded read pool.
+            // Warm hits reply 200 from the snapshot; a cold miss replies 202 pending and a
+            // background worker materializes it once.
             await parent.CreateAPIRoute("/omnidefence/profiles", async req =>
             {
-                var rows = await parent.Store.QueryAsync(
-                    @"SELECT profile_id, profile_name,
+                const string ProfilesOverviewSql = @"SELECT profile_id, profile_name,
                              COUNT(*) AS total_requests,
                              MAX(utc_ts) AS last_seen,
                              COUNT(DISTINCT ip) AS distinct_ips
                       FROM requests
                       WHERE profile_id IS NOT NULL
                       GROUP BY profile_id, profile_name
-                      ORDER BY total_requests DESC",
-                    new());
-                await req.ReturnResponse(JsonConvert.SerializeObject(rows), "application/json");
+                      ORDER BY total_requests DESC";
+                string key = RequestsKey(ProfilesOverviewSql, new Dictionary<string, object?>());
+                ReadSnapshotReply reply = parent.ReadSnapshots.GetOrQueue(key, false,
+                    async ct => JsonConvert.SerializeObject(await parent.Store.QueryBoundedAsync(
+                        ProfilesOverviewSql, new Dictionary<string, object?>(), ct)));
+                await SendReadSnapshot(req, reply);
             }, HttpMethod.Get, OmniDefencePerms.AuthRead);
 
             // Profile detail
