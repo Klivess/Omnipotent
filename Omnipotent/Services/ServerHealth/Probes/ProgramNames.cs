@@ -1,0 +1,217 @@
+using System.Collections.Concurrent;
+
+namespace Omnipotent.Services.ServerHealth.Probes
+{
+    /// <param name="Key">Lower-case image name without ".exe".</param>
+    /// <param name="IsSystem">Part of Windows.</param>
+    internal sealed record ProgramName(string Key, string Name, string? About, bool IsSystem);
+
+    /// <summary>What a person would call a program, from the name of its file.</summary>
+    internal static class ProgramNames
+    {
+        public const string ServiceHostKey = "svchost", SmallKey = "other-programs";
+
+        public static readonly ProgramName Small = new(SmallKey, "Small programs",
+            "Every program that uses next to no processor time and less than 30 MB of memory, added together.", false);
+
+        private static readonly ConcurrentDictionary<string, ProgramName> known = new(Table().ToDictionary(p => p.Key));
+
+        public static ProgramName For(string imageName)
+        {
+            string shown = imageName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? imageName[..^4] : imageName;
+            if (shown.Length == 0) shown = "Unnamed program";
+            string key = shown.ToLowerInvariant();
+            if (known.TryGetValue(key, out var name)) return name;
+            // Installers run from files with a random name each time: without a limit they would add up for months.
+            if (known.Count > 5000) return new ProgramName(key, shown, null, false);
+            return known.GetOrAdd(key, new ProgramName(key, shown, null, false));
+        }
+
+        private static IEnumerable<ProgramName> Table()
+        {
+            static ProgramName Windows(string key, string name, string? about = null) => new(key, name, about, true);
+            static ProgramName App(string key, string name, string? about = null) => new(key, name, about, false);
+            return
+            [
+                // Windows
+                Windows("system", "Windows kernel and drivers", "The core of Windows: disk, network and device work done for every program."),
+                Windows("registry", "Windows registry", "Keeps Windows' settings in memory."),
+                Windows("memory compression", "Compressed memory", "Windows squeezes rarely used memory of other programs in here instead of writing it to disk. It grows when memory is short."),
+                Windows("secure system", "Windows secure area", "The part of Windows that guards passwords and keys, kept apart from everything else."),
+                Windows("lsaiso", "Windows password guard", "Holds sign-in secrets in the secure area."),
+                Windows("vmmemcm", "Windows virtual machine", "A virtual machine Windows runs for one of its own features."),
+                Windows("vmwp", "Virtual machine worker", "Looks after one running virtual machine."),
+                Windows("vmcompute", "Virtual machine manager", "Starts and stops the virtual machines used by WSL and Docker."),
+                Windows("vmms", "Hyper-V manager"),
+                Windows("wsl", "WSL command"),
+                Windows("wslservice", "WSL service", "Starts and looks after the Linux machine Docker runs in."),
+                Windows("wslhost", "WSL helper"),
+                Windows("wslrelay", "WSL network relay", "Passes network traffic between Windows and the Linux machine."),
+                Windows(ServiceHostKey, "Windows services", "Windows' background services: updates, networking, scheduled tasks and the like."),
+                Windows("services", "Windows service starter"),
+                Windows("msmpeng", "Windows Defender", "The virus scanner. It reads files as programs open them, so busy folders keep it busy."),
+                Windows("mpdefendercoreservice", "Windows Defender core"),
+                Windows("mpcmdrun", "Windows Defender scan or update"),
+                Windows("nissrv", "Windows Defender network check"),
+                Windows("securityhealthservice", "Windows Security"),
+                Windows("smartscreen", "Windows SmartScreen", "Checks a program the first time it is started."),
+                Windows("tiworker", "Windows Update installer", "Installs Windows updates and tidies up after them. It can be busy for an hour and then stops."),
+                Windows("trustedinstaller", "Windows Update installer service"),
+                Windows("mousocoreworker", "Windows Update search", "Looks for and downloads Windows updates."),
+                Windows("usoclient", "Windows Update scheduler"),
+                Windows("musnotification", "Windows Update notice"),
+                Windows("compattelrunner", "Windows usage reporting", "Collects information about this machine for Microsoft."),
+                Windows("dismhost", "Windows image servicing"),
+                Windows("searchindexer", "Windows search indexer", "Reads files so that Windows can search in them. It is busy when many files change."),
+                Windows("searchprotocolhost", "Windows search file reader"),
+                Windows("searchfilterhost", "Windows search text reader"),
+                Windows("searchhost", "Windows search box"),
+                Windows("wmiprvse", "Windows management service (WMI)", "Answers questions from other programs about this machine. When it is busy, some program is asking too often."),
+                Windows("wmiapsrv", "Windows performance reporting"),
+                Windows("dwm", "Windows desktop", "Draws the windows on the screen, also over remote desktop."),
+                Windows("explorer", "File Explorer", "The Windows desktop, taskbar and folder windows."),
+                Windows("csrss", "Windows console and session support"),
+                Windows("lsass", "Windows sign-in service", "Checks passwords and encrypts connections."),
+                Windows("winlogon", "Windows sign-in screen"),
+                Windows("wininit", "Windows start-up"),
+                Windows("smss", "Windows session manager"),
+                Windows("fontdrvhost", "Windows fonts"),
+                Windows("spoolsv", "Printing"),
+                Windows("audiodg", "Windows sound"),
+                Windows("conhost", "Console window", "Shows the text window of a command-line program."),
+                Windows("openconsole", "Console window"),
+                Windows("cmd", "Command prompt"),
+                Windows("dllhost", "Windows helper programs"),
+                Windows("rundll32", "Windows helper commands"),
+                Windows("runtimebroker", "Windows app permissions"),
+                Windows("applicationframehost", "Windows app frames"),
+                Windows("sihost", "Windows shell"),
+                Windows("taskhostw", "Windows scheduled tasks"),
+                Windows("backgroundtaskhost", "Windows background tasks"),
+                Windows("shellexperiencehost", "Windows taskbar panels"),
+                Windows("startmenuexperiencehost", "Start menu"),
+                Windows("textinputhost", "Windows keyboard input"),
+                Windows("ctfmon", "Windows typing support"),
+                Windows("taskmgr", "Task Manager"),
+                Windows("perfmon", "Performance Monitor"),
+                Windows("mmc", "Windows management console"),
+                Windows("rdpclip", "Remote desktop clipboard"),
+                Windows("werfault", "Windows crash reporter", "Runs while a program that crashed is being recorded."),
+                Windows("wermgr", "Windows crash report sender"),
+                Windows("wudfhost", "Device drivers"),
+                Windows("ngciso", "Windows Hello"),
+                Windows("vssvc", "Windows shadow copies", "Takes snapshots of drives for backups and restore points."),
+                Windows("defrag", "Drive optimiser"),
+                Windows("cleanmgr", "Disk clean-up"),
+                Windows("msiexec", "Windows installer"),
+                Windows("widgets", "Windows widgets"),
+                Windows("phoneexperiencehost", "Phone Link"),
+                Windows("systemsettings", "Windows Settings"),
+                Windows("powershell", "PowerShell"),
+                Windows("curl", "curl", "Downloads one file or page from a command line."),
+
+                // Programs
+                // Windows runs it, but what is inside was put there: it is not Windows' own use.
+                App("vmmem", "WSL virtual machine", "Runs Docker, which holds the Stewards' computers."),
+                App("vmmemwsl", "WSL virtual machine", "Runs Docker, which holds the Stewards' computers."),
+                App("pwsh", "PowerShell 7"),
+                App("windowsterminal", "Windows Terminal"),
+                App("chrome", "Chrome", "A web browser. Omnipotent also runs it unseen, to read web pages and act on them."),
+                App("chromedriver", "Chrome controller", "Lets Omnipotent steer Chrome."),
+                App("chrome-headless-shell", "Chrome without a window", "Opened by programs that read or test web pages."),
+                App("brave", "Brave"),
+                App("msedge", "Edge"),
+                App("msedgewebview2", "Edge inside other apps", "Shows web pages inside other programs."),
+                App("msedgedriver", "Edge controller"),
+                App("microsoftedgeupdate", "Edge updater"),
+                App("firefox", "Firefox"),
+                App("geckodriver", "Firefox controller"),
+                App("java", "Java", "Runs Java programs such as a Minecraft server."),
+                App("javaw", "Java", "Runs Java programs such as a Minecraft server."),
+                App("bedrock_server", "Minecraft Bedrock server"),
+                App("minecraft.windows", "Minecraft"),
+                App("rustdedicated", "Rust game server"),
+                App("rustclient", "Rust game"),
+                App("valheim_server", "Valheim game server"),
+                App("palserver-win64-shipping-cmd", "Palworld game server"),
+                App("srcds", "Source game server"),
+                App("cs2", "Counter-Strike 2"),
+                App("steam", "Steam"),
+                App("steamcmd", "Steam downloader", "Installs and updates game servers."),
+                App("steamservice", "Steam service"),
+                App("steamwebhelper", "Steam web pages"),
+                App("robloxstudiobeta", "Roblox Studio"),
+                App("robloxplayerbeta", "Roblox"),
+                App("lune", "Lune", "Runs Roblox scripts outside Roblox, for testing games."),
+                App("node", "Node.js", "Runs JavaScript programs, such as a website's server."),
+                App("bun", "Bun", "Runs JavaScript programs."),
+                App("python", "Python"),
+                App("pythonw", "Python"),
+                App("ffmpeg", "ffmpeg", "Converts video and sound."),
+                App("ffprobe", "ffprobe", "Reads what is in a video or sound file."),
+                App("yt-dlp", "yt-dlp", "Downloads videos."),
+                App("gallery-dl", "gallery-dl", "Downloads pictures."),
+                App("llama-server", "Local language model"),
+                App("ollama", "Ollama", "Runs language models on this machine."),
+                App("sqlservr", "SQL Server"),
+                App("sqlwriter", "SQL Server backup helper"),
+                App("mysqld", "MySQL"),
+                App("postgres", "PostgreSQL"),
+                App("redis-server", "Redis"),
+                App("mongod", "MongoDB"),
+                App("nginx", "nginx", "A web server."),
+                App("httpd", "Apache web server"),
+                App("w3wp", "IIS web server"),
+                App("caddy", "Caddy web server"),
+                App("cloudflared", "Cloudflare tunnel", "Brings visitors from Cloudflare to this server."),
+                App("tailscaled", "Tailscale", "A private network between Klives's own machines."),
+                App("tailscale-ipn", "Tailscale window"),
+                App("protonvpn", "Proton VPN"),
+                App("protonvpnservice", "Proton VPN"),
+                App("protonvpn.client", "Proton VPN"),
+                App("docker desktop", "Docker Desktop"),
+                App("com.docker.backend", "Docker Desktop service"),
+                App("com.docker.build", "Docker builder"),
+                App("com.docker.service", "Docker helper service"),
+                App("docker", "Docker command"),
+                App("docker-compose", "Docker Compose"),
+                App("dockerd", "Docker"),
+                App("dotnet", ".NET", "Runs or builds .NET programs."),
+                App("vbcscompiler", "C# compiler", "Stays running between builds to make them faster."),
+                App("msbuild", ".NET build"),
+                App("testhost", ".NET test run"),
+                App("devenv", "Visual Studio"),
+                App("servicehub.roslyncodeanalysisservice", "Visual Studio code checking"),
+                App("code", "Visual Studio Code"),
+                App("git", "Git"),
+                App("git-remote-https", "Git download or upload"),
+                App("gh", "GitHub command"),
+                App("runner.listener", "GitHub Actions runner", "Waits for deployments from GitHub."),
+                App("runner.worker", "GitHub Actions job", "Runs one deployment from GitHub."),
+                App("sshd", "SSH server"),
+                App("ssh", "SSH"),
+                App("bash", "Bash"),
+                App("sh", "Shell script"),
+                App("discord", "Discord"),
+                App("spotify", "Spotify"),
+                App("telegram", "Telegram"),
+                App("obs64", "OBS Studio"),
+                App("teamviewer_service", "TeamViewer"),
+                App("anydesk", "AnyDesk"),
+                App("parsecd", "Parsec", "Remote desktop for games."),
+                App("rustdesk", "RustDesk", "Remote desktop."),
+                App("onedrive", "OneDrive"),
+                App("googledrivefs", "Google Drive"),
+                App("dropbox", "Dropbox"),
+                App("nvcontainer", "Nvidia driver services"),
+                App("nvdisplay.container", "Nvidia display driver"),
+                App("nvidia-smi", "Nvidia status command"),
+                App("atieclxx", "AMD display driver"),
+                App("igfxem", "Intel display driver"),
+                App("speedtest", "Internet speed test"),
+                App("7z", "7-Zip"),
+                App("robocopy", "Robocopy", "Copies folders."),
+            ];
+        }
+    }
+}

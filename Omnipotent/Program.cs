@@ -69,6 +69,8 @@ namespace Omnipotent
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omnipotent.Services.SeleniumManager.SeleniumManager());
                 var kliveApi = new KliveAPI();
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(kliveApi);
+                // Before the rest, so that what they do from their first moment on is seen.
+                omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omnipotent.Services.ServerHealth.ServerHealth(kliveApi));
                 // Start the KliveLink planes explicitly with the typed API instance so routes register instantly.
                 // KliveAPI also starts them after its listener is ready; the service manager de-duplicates by name.
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omnipotent.Services.KliveLink.KliveLinkService(kliveApi));

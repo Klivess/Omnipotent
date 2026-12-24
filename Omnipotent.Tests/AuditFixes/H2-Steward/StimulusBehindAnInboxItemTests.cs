@@ -173,6 +173,26 @@ namespace Omnipotent.Tests.AuditFixes.H2_Steward
             Assert.Equal(receipt, Wakes()[0].WakeID);
         }
 
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AWake_IsChargedToDemiurgeUnderTheStewardsName_WhoeverSentWhatWokeIt(bool worker)
+        {
+            WireModel();
+            answers.SetResult();
+            steward.Name = "Gardener " + steward.StewardID;
+            svc.Store.SaveSteward(steward);
+            var env = Envelope("webhook", "the mail");
+            env.DestinationAgentID = Destination(worker);
+
+            await WorkMeter.RunAsync(WorkMeter.TagFor("KliveMail", "Reading new mail"), () => Deliver(env));
+
+            Assert.True(SpinWait.SpinUntil(() => { lock (asked) return asked.Count > 0; }, TimeSpan.FromSeconds(60)));
+            var wake = Assert.Single(WorkMeter.Read(out _, out _), r => r.Tag.Activity == "Steward " + steward.Name);
+            Assert.Equal(svc.GetName(), wake.Tag.Service);
+            Assert.True(wake.Cycles > 0);
+        }
+
         /// <summary>One permit for the whole fleet, and another Steward has it.</summary>
         private void FillTheFleet()
         {

@@ -639,10 +639,12 @@ namespace Omnipotent.Services.Demiurge
 
         private void QueueSharedFileScaffoldRefresh()
         {
+            var work = WorkMeter.Current;
             using (ExecutionContext.SuppressFlow())
             {
                 _ = Task.Run(() =>
                 {
+                    WorkMeter.Enter(work);
                     try { Settings.GetSystemDefaults(); }
                     catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: the system default settings could not be read at start"); }
                     foreach (var existing in Store.ListStewards()) LoadStewardStateFiles(existing.StewardID);

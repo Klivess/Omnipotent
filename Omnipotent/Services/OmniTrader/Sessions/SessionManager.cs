@@ -1,3 +1,4 @@
+using Omnipotent.Service_Manager;
 using Omnipotent.Services.KliveAPI.Caching;
 using Omnipotent.Services.OmniTrader.Contracts;
 using Omnipotent.Services.OmniTrader.Execution;
@@ -5,6 +6,7 @@ using Omnipotent.Services.OmniTrader.MarketData;
 using Omnipotent.Services.OmniTrader.Persistence;
 using Omnipotent.Services.OmniTrader.Strategy;
 using System.Collections.Concurrent;
+using System.Reflection;
 
 namespace Omnipotent.Services.OmniTrader.Sessions
 {
@@ -125,6 +127,18 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             SessionKind.Universe => "universe",
             _ => "single",
         };
+
+        /// <summary>
+        /// Counts what follows as this strategy's work. A session's loop calls it first: it runs for weeks, and would
+        /// otherwise stay the work of the request that started it.
+        /// </summary>
+        internal static void NameWork(DeploymentConfig config, TradingStrategy strategy)
+        {
+            string name = config.Origin?.StrategyName
+                ?? strategy.GetType().GetCustomAttribute<TradingStrategyAttribute>()?.Name
+                ?? $"for {config.Symbol}";
+            WorkMeter.Enter(WorkMeter.TagFor(nameof(OmniTrader), $"Strategy {name}"));
+        }
 
         private static DeploymentConfig WithSymbol(DeploymentConfig c, string symbol) => new()
         {

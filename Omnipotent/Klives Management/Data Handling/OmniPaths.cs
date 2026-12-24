@@ -210,6 +210,10 @@ namespace Omnipotent.Data_Handling
             public static string KAPIReachabilityMonitorDirectory = $"{SavedDataDirectory}/KAPIReachabilityMonitor";
             public static string KAPIReachabilityMonitorStateFile = $"{KAPIReachabilityMonitorDirectory}/state.json";
 
+            //Server Health (what uses the machine, its hardware, past incidents)
+            public static string ServerHealthDirectory = $"{SavedDataDirectory}/ServerHealth";
+            public static string ServerHealthDbFile = $"{ServerHealthDirectory}/health.db";
+
             //KliveMail
             public static string KliveMailDirectory = $"{SavedDataDirectory}/KliveMail";
             public static string KliveMailDbFile = $"{KliveMailDirectory}/klivemail.db";

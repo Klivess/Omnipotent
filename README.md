@@ -121,6 +121,7 @@ Every request is recorded and every visitor classified, from verified crawler to
 |---|---|---|
 | [KliveAPI](Docs/api-and-security.md) | HTTP and WebSocket surface, permissions, caching, telemetry | Active |
 | [OmniDefence](Docs/api-and-security.md#omnidefence) | Visitor classification, blocking, tarpit, honeypots | Active |
+| [Server Health](Docs/server-health.md) | Who uses the server's processor, memory and disks, two years of history, problems named with their cause | Built; not deployed yet |
 | [KliveLLM](Docs/klivellm.md) | Model routing, call ledger, budgets, local models | Active |
 | [KliveRAG](Docs/agent-and-rag.md#kliverag--shared-retrieval) | Search across agent history, knowledge, docs and the web | Active |
 | [KliveAgent](Docs/agent-and-rag.md#kliveagent--the-platform-operator) | Operates the platform by chat, voice and Discord | Active |

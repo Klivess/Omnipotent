@@ -247,7 +247,11 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel
         }
 
         public JobHandler? Resolve(string moduleId, string kind) =>
-            modules.TryGetValue(moduleId, out var m) ? ctx => m.ExecuteAsync(ctx) : null;
+            modules.TryGetValue(moduleId, out var m) ? ctx =>
+            {
+                Omnipotent.Service_Manager.WorkMeter.EnterActivity(m.Manifest.Title);
+                return m.ExecuteAsync(ctx);
+            } : null;
 
         private async Task RunLoopAsync()
         {

@@ -122,10 +122,12 @@ public sealed class StewardAnalyticsService
 
         // Do not flow KliveAPI's ambient response-cache dependency scope into work which outlives
         // the response that queued it. That would mutate a sealed request scope from another thread.
+        var work = Omnipotent.Service_Manager.WorkMeter.Current;
         using (ExecutionContext.SuppressFlow())
         {
             _ = Task.Run(async () =>
             {
+                Omnipotent.Service_Manager.WorkMeter.Enter(work);
                 await backgroundBuildSlots.WaitAsync();
                 try { GetSteward(steward, range, now, useWallClockCompletion: true); }
                 catch (Exception ex)
@@ -363,10 +365,12 @@ public sealed class StaleWhileRebuilding<T> where T : class
         => builds.GetOrAdd(question, q => new Lazy<Task<T>>(() =>
         {
             // Nothing ambient (request trace, response-cache scope) may follow the build past the response.
+            var work = Omnipotent.Service_Manager.WorkMeter.Current;
             using (ExecutionContext.SuppressFlow())
             {
                 return Task.Run(async () =>
                 {
+                    Omnipotent.Service_Manager.WorkMeter.Enter(work);
                     bool holdsSlot = false;
                     try
                     {

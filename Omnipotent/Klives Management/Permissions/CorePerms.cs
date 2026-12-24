@@ -84,6 +84,10 @@ namespace Omnipotent.Profiles.Permissions
         public static readonly PermissionDef ResourcesRead = G.Define("resources.read", "Resources", PermissionTier.Read,
             "View host resources", "Hardware, running services, processes and browser instances.", ProfileRank.Guest);
 
+        // Not part of resources.read, which guests hold: this names every program, route and job, and lists crashes.
+        public static readonly PermissionDef HealthView = G.Define("health.view", "Resources", PermissionTier.Read,
+            "View server health", "What is using the processor, memory and disks, by service and program, with hardware warnings and past incidents.", ProfileRank.Admin);
+
         public static readonly PermissionDef LogsRead = G.Define("logs.read", "Logs", PermissionTier.Read,
             "Read service logs", "The live service log and its summaries.", ProfileRank.Admin);
 

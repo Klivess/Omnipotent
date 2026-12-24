@@ -403,12 +403,14 @@ namespace Omnipotent.Service_Manager
         /// <summary>Invokes every TaskDue handler with the task, then retires it and its file.</summary>
         private async Task DeliverAsync(ScheduledTask task)
         {
-            EventHandler<ScheduledTask>[] handlers;
-            lock (scheduleLock) handlers = subscriptions.Select(k => k.Handler).ToArray();
-            foreach (var handler in handlers)
+            (EventHandler<ScheduledTask> Handler, string? Owner)[] handlers;
+            lock (scheduleLock) handlers = subscriptions.Select(k => (k.Handler, k.Owner)).ToArray();
+            foreach (var (handler, owner) in handlers)
             {
                 _ = Task.Run(() =>
                 {
+                    // The work is the subscriber's, not the clock's.
+                    if (owner != null) WorkMeter.Enter(WorkMeter.TagFor(owner));
                     try { handler(this, task); }
                     catch (Exception ex) { _ = ServiceLogError(ex, $"A TaskDue handler failed for '{task.taskName}'."); }
                 });

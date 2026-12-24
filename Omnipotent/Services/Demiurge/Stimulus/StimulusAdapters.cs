@@ -4,6 +4,7 @@ using System.Text.RegularExpressions;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Data_Handling;
+using Omnipotent.Service_Manager;
 using Omnipotent.Services.Demiurge.Containers;
 
 namespace Omnipotent.Services.Demiurge.Stimulus
@@ -62,6 +63,9 @@ namespace Omnipotent.Services.Demiurge.Stimulus
     /// </summary>
     public class StimulusAdapterManager : IDisposable
     {
+        /// <summary>What a hook's own loop counts as. Otherwise it stays the work of the web request that switched it on.</summary>
+        internal static readonly WorkTag WatchWork = WorkMeter.TagFor(nameof(Demiurge), "Watching for changes");
+
         private readonly StimulusBus bus;
         private readonly StimulusHookStore hooks;
         private readonly Action<string> log;
@@ -421,6 +425,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             private static async Task RunAsync(StimulusHookRecord hook, DateTime anchorUtc, TimeSpan period,
                 Func<string, Task> emit, TimerFireLedger ledger, Action<string> log, CancellationToken ct)
             {
+                WorkMeter.Enter(WatchWork);
                 try
                 {
                     async Task EmitSafely(DateTime occurrence, string payload)
@@ -509,6 +514,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             int polling = 0;
             var timer = new System.Threading.Timer(async _ =>
             {
+                WorkMeter.Enter(WatchWork);
                 // Triage can outlast the poll interval; an overlapping tick would see the old
                 // wasRunning and report the same exit again.
                 if (Interlocked.Exchange(ref polling, 1) == 1) return;
