@@ -2,6 +2,7 @@ using Newtonsoft.Json.Linq;
 using Omnipotent.Services.OmniBlox.Assets;
 using Omnipotent.Services.OmniBlox.Core;
 using Omnipotent.Services.OmniBlox.Pipeline;
+using Omnipotent.Services.OmniBlox.Pipeline.Tools;
 
 namespace Omnipotent.Tests.OmniBlox
 {
@@ -145,6 +146,12 @@ namespace Omnipotent.Tests.OmniBlox
             Assert.True(game.Publish.IsPublic);
             Assert.All(game.Products, p => Assert.NotNull(p.RobloxId));
             Assert.Equal("icon.png", game.Store.IconFile);
+            // An icon made again has a new version at once, without the game's page being opened.
+            string? firstIcon = h.Ctx.Store.IconVersion(game.GameId);
+            Assert.Equal(h.Ctx.Store.MediaVersion(game.GameId, "icon.png"), firstIcon);
+            await LaunchTools.Create(h.Ctx, game.GameId).ExecuteAsync("make_icon", "{\"headline\":\"Lava Run\",\"view\":\"iso\"}", CancellationToken.None);
+            Assert.NotEqual(firstIcon, h.Ctx.Store.IconVersion(game.GameId));
+            Assert.Equal(h.Ctx.Store.MediaVersion(game.GameId, "icon.png"), h.Ctx.Store.IconVersion(game.GameId));
             Assert.True(File.Exists(Path.Combine(h.Ctx.Store.MediaDirectory(game.GameId), "thumb1.png")));
             Assert.Contains(h.Roblox.Requests, r => r.Url.Contains("versionType=Published"));
             Assert.Contains(h.Roblox.Requests, r => r.Method == "PATCH" && r.Url.Contains("/cloud/v2/universes/1001?") && r.Body.Contains("PUBLIC"));

@@ -79,6 +79,48 @@ namespace Omnipotent.Tests.OmniBlox
         }
 
         [Fact]
+        public void APictureKeepsItsVersionWhileTheGameIsWorkedOn_AndGetsANewOneWhenItsFileIsWrittenAgain()
+        {
+            using var h = new StudioHarness();
+            string id = h.Orchestrator.StartGame("pirates");
+            JToken Card() => Json(OmniBloxViews.Overview(h.Ctx, Status()))["Games"]!.Single();
+            Assert.Null((string?)Card()["IconVersion"]); // no icon yet
+
+            string media = h.Ctx.Store.MediaDirectory(id);
+            string icon = Path.Combine(media, "icon.png");
+            OmniBloxStore.WriteAtomic(icon, new byte[] { 1, 2, 3 });
+            OmniBloxStore.WriteAtomic(Path.Combine(media, "trailer.mp4"), new byte[] { 9 });
+            h.Ctx.Store.ReadIconVersion(id); // as make_icon does
+            h.Ctx.Update(id, g => g.Store.IconFile = "icon.png");
+            var before = Card();
+            Assert.NotEmpty((string)before["IconVersion"]!);
+            var detail = Json(OmniBloxViews.GameDetail(h.Ctx, id)!);
+            Assert.Equal(new[] { "icon.png", "trailer.mp4" }, ((JObject)detail["MediaVersions"]!).Properties().Select(p => p.Name));
+            Assert.Equal((string)before["IconVersion"]!, (string)detail["MediaVersions"]!["icon.png"]!);
+            Assert.Equal((string)before["IconVersion"]!, (string)detail["Summary"]!["IconVersion"]!);
+
+            // A step of the game moves UpdatedUtc, not the picture's version.
+            h.Now = h.Now.AddMinutes(5);
+            h.Ctx.Update(id, g => g.StageCycles[GameStage.Research] = 3);
+            var worked = Card();
+            Assert.NotEqual((string)before["UpdatedUtc"]!, (string)worked["UpdatedUtc"]!);
+            Assert.Equal((string)before["IconVersion"]!, (string)worked["IconVersion"]!);
+
+            // Written again by hand, same name and size: the game's page finds it, and the overview follows.
+            File.WriteAllBytes(icon, new byte[] { 4, 5, 6 });
+            File.SetLastWriteTimeUtc(icon, DateTime.UtcNow.AddMinutes(1));
+            var again = Json(OmniBloxViews.GameDetail(h.Ctx, id)!);
+            Assert.NotEqual((string)before["IconVersion"]!, (string)again["Summary"]!["IconVersion"]!);
+            Assert.Equal((string)again["MediaVersions"]!["icon.png"]!, (string)Card()["IconVersion"]!);
+            Assert.Equal((string)detail["MediaVersions"]!["trailer.mp4"]!, (string)again["MediaVersions"]!["trailer.mp4"]!);
+
+            // Gone: no version, so the site falls back to UpdatedUtc.
+            File.Delete(icon);
+            Assert.False(((JObject)Json(OmniBloxViews.GameDetail(h.Ctx, id)!)["MediaVersions"]!).ContainsKey("icon.png"));
+            Assert.Null((string?)Card()["IconVersion"]);
+        }
+
+        [Fact]
         public void TelemetryView_NamesErrorsAndKeysFunnelByStep()
         {
             using var h = new StudioHarness();

@@ -74,6 +74,8 @@ namespace Omnipotent.Services.OmniBlox
                 g.Usage,
                 Reach = g.Publish.Reach is not { } reach ? null : new { reach.Playable, reach.Status, reach.Maturity, reach.MaturityLabel, Why = PlayerReach.Why(reach), reach.CheckedUtc, reach.SinceUtc, reach.Error },
                 HasIcon = g.Store.IconFile != null,
+                // Changes only when the icon is made again, unlike UpdatedUtc, which moves with every step of the game.
+                IconVersion = g.Store.IconFile != null ? ctx.Store.IconVersion(g.GameId) : null,
                 Revenue14d = g.Stats.Daily.TakeLast(14).Sum(d => d.RevenueRobux ?? 0),
                 Dau7d = g.Stats.Daily.TakeLast(7).Select(d => d.DailyActiveUsers ?? 0).DefaultIfEmpty().Average(),
                 DauSpark = g.Stats.Daily.TakeLast(14).Select(d => d.DailyActiveUsers ?? 0).ToList(),
@@ -243,6 +245,7 @@ namespace Omnipotent.Services.OmniBlox
             game.Playtest.Secret = "";
             var tasks = ctx.Store.Read(s => s.Studio.OwnerTasks.Where(t => t.GameId == game.GameId).OrderByDescending(t => t.CreatedUtc).Select(OmniBloxStore.Clone).ToList());
             var workspace = ctx.Workspace(game.GameId);
+            ctx.Store.ReadIconVersion(game.GameId); // before Summary, which shows it
             return new
             {
                 Game = game,
@@ -252,6 +255,7 @@ namespace Omnipotent.Services.OmniBlox
                 OwnerTasks = tasks,
                 Revisions = workspace.Exists ? workspace.Revisions() : (IReadOnlyList<int>)Array.Empty<int>(),
                 Media = MediaFiles(ctx, game.GameId),
+                MediaVersions = MediaVersions(ctx, game.GameId),
                 Playtest = Playtest(ctx, game),
                 // What the agent is doing right now (or did last), step by step, with the pictures it looked at.
                 Live = ctx.Live.Get(game.GameId),
@@ -369,6 +373,15 @@ namespace Omnipotent.Services.OmniBlox
         {
             string dir = ctx.Store.MediaDirectory(gameId);
             return MediaNames.Where(n => File.Exists(Path.Combine(dir, n))).ToList();
+        }
+
+        /// <summary>Each marketing file's version (see <see cref="OmniBloxStore.MediaVersion"/>), by its name.</summary>
+        public static Dictionary<string, string> MediaVersions(StudioContext ctx, string gameId)
+        {
+            var versions = new Dictionary<string, string>();
+            foreach (string name in MediaNames)
+                if (ctx.Store.MediaVersion(gameId, name) is { } version) versions[name] = version;
+            return versions;
         }
 
         public static object Files(StudioContext ctx, string gameId)
