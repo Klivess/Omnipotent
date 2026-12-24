@@ -1994,7 +1994,7 @@ namespace Omnipotent.Services.KliveAgent
             }
 
             // Probe via a DEDICATED throwaway script session so it can't pollute the agent's main session.
-            var probeGlobals = new ScriptGlobals(agentService, ct) { Authority = run.Authority, SkipsUnasked = run.SkipsUnasked, ReadOutside = run.HasReadOutside, OthersRequest = run.OthersRequest, EarlierOutside = run.EarlierOutside };
+            var probeGlobals = new ScriptGlobals(agentService, ct) { Authority = run.Authority, SkipsUnasked = run.SkipsUnasked, ReadOutside = run.HasReadOutside, OthersRequest = run.OthersRequest, EarlierOutside = run.EarlierOutside, ScriptsLeftBehind = run.ScriptsLeftBehind };
             KliveAgentJsSession? probe = string.IsNullOrWhiteSpace(check) ? null : jsEngine.CreateSession(probeGlobals);
             using var http = string.IsNullOrWhiteSpace(url) ? null : new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(25) };
 
@@ -2008,9 +2008,13 @@ namespace Omnipotent.Services.KliveAgent
                 }
                 var r = await probe!.ExecuteAsync(check!, TimeSpan.FromSeconds(25));
                 if (probeGlobals.HasReadOutside) run.ReadOutside = true;   // the run is given what the check saw
-                if (probe.Abandoned) (probe, probeGlobals) = probe.Next;
                 return r.Success ? (r.Output ?? string.Empty) : ("PROBE_ERROR: " + r.ErrorMessage);
             }
+
+            // Another look would leave one more blocked script behind, and it says nothing about what is waited for.
+            (bool ok, string text) CheckIsBlocked() => ct.IsCancellationRequested ? (false, "Wait cancelled (run stopped).")
+                : (false, "wait_for stopped: its check is blocked inside a .NET call that cannot be interrupted, so whether the condition holds is unknown. "
+                    + "That call may still be running and may still change something, so check before repeating it. Use a check that returns quickly or awaits.");
 
             static bool Truthy(string s)
             {
@@ -2021,7 +2025,9 @@ namespace Omnipotent.Services.KliveAgent
             {
                 "contains" => target != null && cur.Contains(target, StringComparison.OrdinalIgnoreCase),
                 "true" => Truthy(cur),
-                _ => !string.Equals(cur.Trim(), baseline.Trim(), StringComparison.Ordinal),
+                // Two failures of the check, however they are worded, are not a change in what it looks at.
+                _ => !(baseline.StartsWith("PROBE_ERROR", StringComparison.Ordinal) && cur.StartsWith("PROBE_ERROR", StringComparison.Ordinal))
+                     && !string.Equals(cur.Trim(), baseline.Trim(), StringComparison.Ordinal),
             };
 
             static string Trunc(string s) => string.IsNullOrEmpty(s) ? "(empty)" : (s.Length <= 600 ? s : s.Substring(0, 600) + "…");
@@ -2029,6 +2035,10 @@ namespace Omnipotent.Services.KliveAgent
             string baseline;
             try { baseline = await Observe(); }
             catch (OperationCanceledException) { return (false, "Wait cancelled (run stopped)."); }
+            if (probe?.Abandoned == true) return CheckIsBlocked();
+            // Refused, not failed: its first real look would then pass for a change.
+            if (baseline.StartsWith("PROBE_ERROR: Not run:", StringComparison.Ordinal))
+                return (false, $"wait_for could not look: {Trunc(baseline)}");
 
             // contains/true may already hold on the first look.
             if (until != "change" && Met(baseline, baseline))
@@ -2048,6 +2058,7 @@ namespace Omnipotent.Services.KliveAgent
                 string cur;
                 try { cur = await Observe(); }
                 catch (OperationCanceledException) { return (false, "Wait cancelled (run stopped)."); }
+                if (probe?.Abandoned == true) return CheckIsBlocked();
                 lastValue = cur;
 
                 // A transient fetch error is not "the thing happened" — unless we were waiting for the

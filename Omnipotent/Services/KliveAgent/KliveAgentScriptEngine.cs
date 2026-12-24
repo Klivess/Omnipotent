@@ -41,7 +41,7 @@ namespace Omnipotent.Services.KliveAgent
         /// </summary>
         internal ScriptGlobals ForNextScripts() => new(agentService, CancellationToken)
         {
-            ConversationId = ConversationId, RunLedger = RunLedger, ToolJobs = ToolJobs, Authority = Authority, SkipsUnasked = SkipsUnasked,
+            ConversationId = ConversationId, RunLedger = RunLedger, ToolJobs = ToolJobs, ScriptsLeftBehind = ScriptsLeftBehind, Authority = Authority, SkipsUnasked = SkipsUnasked,
             RunControl = RunControl, OthersRequest = OthersRequest, EarlierOutside = EarlierOutside, MarksOutsideReads = MarksOutsideReads,
             ReadOutside = true,
         };
@@ -56,6 +56,9 @@ namespace Omnipotent.Services.KliveAgent
         /// <summary>This conversation's background tool calls (start_background_tool, and calls the brain
         /// stopped waiting for), which the tool_jobs tool reads. Lives as long as the kept script session.</summary>
         internal KliveAgentToolJobs ToolJobs { get; private init; } = new();
+
+        /// <summary>The scripts given up on in this run or conversation that still run, which limits how many more it starts.</summary>
+        internal KliveAgentScriptEngine.LeftBehind ScriptsLeftBehind { get; init; } = new();
 
         /// <summary>The owning agent. Internal so the brain's static tool dispatch can reach per-agent
         /// state (the Service Surface bridge) without threading it through every call.</summary>

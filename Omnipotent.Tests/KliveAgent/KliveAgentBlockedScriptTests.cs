@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using Omnipotent.Services.KliveAgent;
 using Omnipotent.Services.KliveAgent.Models;
+using Omnipotent.Services.KliveAgent.V2;
+using Omnipotent.Tests.AuditFixes.R02KliveAgent;
 
 namespace Omnipotent.Tests.KliveAgent;
 
@@ -35,9 +37,9 @@ public sealed class KliveAgentBlockedScriptTests : IDisposable
         SpinWait.SpinUntil(() => KliveAgentScriptEngine.AbandonedScriptsRunning == 0, Long);
     }
 
-    private (KliveAgentJsSession Session, ScriptGlobals Globals) NewSession(CancellationToken token = default)
+    private (KliveAgentJsSession Session, ScriptGlobals Globals) NewSession(CancellationToken token = default, bool klivesWaits = false)
     {
-        var globals = new ScriptGlobals(null!, token);
+        var globals = new ScriptGlobals(null!, token) { Authority = new V2RunAuthority(null, "look", "Klives", !klivesWaits, _ => true, _ => { }) };
         var session = new KliveAgentJsSession(globals);
         session.SetGlobal("blocker", blocker);
         return (session, globals);
@@ -153,20 +155,81 @@ public sealed class KliveAgentBlockedScriptTests : IDisposable
     }
 
     [Fact]
-    public async Task WithTooManyLeftBehind_NoMoreStart_UntilTheyEnd()
+    public async Task WithTooManyLeftBehind_NoMoreStart_UntilTheyEnd_AndTheLastPlaceIsForKlives()
     {
-        for (int i = 0; i < KliveAgentScriptEngine.MaxAbandonedScripts; i++) await NewSession().Session.ExecuteAsync("blocker.Wait()", Budget);
-        Assert.Equal(KliveAgentScriptEngine.MaxAbandonedScripts, KliveAgentScriptEngine.AbandonedScriptsRunning);
+        for (int i = 0; i < KliveAgentScriptEngine.MaxAbandonedScripts - 1; i++) await NewSession().Session.ExecuteAsync("blocker.Wait()", Budget);
+        Assert.Equal(KliveAgentScriptEngine.MaxAbandonedScripts - 1, KliveAgentScriptEngine.AbandonedScriptsRunning);
 
         var (session, _) = NewSession();
         var refused = await session.ExecuteAsync("Log('x')");
         Assert.False(refused.Success);
         Assert.Equal("runtime", refused.FailureKind);
-        Assert.StartsWith("Not run: 4 earlier scripts", refused.ErrorMessage);
+        Assert.StartsWith("Not run: 3 earlier scripts", refused.ErrorMessage);
         Assert.False(session.Abandoned);
+        // v2's C# scripts go by the same count.
+        var cs = await new KliveAgentScriptEngine(null!).CreateSession(new ScriptGlobals(null!)).ExecuteAsync("Log(\"x\");");
+        Assert.StartsWith("Not run: 3 earlier scripts", cs.ErrorMessage);
+
+        var (his, _) = NewSession(klivesWaits: true);
+        Assert.Equal("x", (await his.ExecuteAsync("Log('x')")).Output);
+        await his.ExecuteAsync("blocker.Wait()", Budget);
+        Assert.StartsWith("Not run: 4 earlier scripts", (await NewSession(klivesWaits: true).Session.ExecuteAsync("Log('x')")).ErrorMessage);
 
         blocker.Open.Set();
         Assert.True(SpinWait.SpinUntil(() => KliveAgentScriptEngine.AbandonedScriptsRunning == 0, Long));
         Assert.Equal("x", (await session.ExecuteAsync("Log('x')")).Output);
+    }
+
+    [Fact]
+    public async Task OneConversation_LeavesTwoBehindAtMost_AndOthersGoOn()
+    {
+        var (session, _) = NewSession(klivesWaits: true);
+        for (int i = 0; i < KliveAgentScriptEngine.MaxAbandonedPerConversation; i++)
+        {
+            await session.ExecuteAsync("blocker.Wait()", Budget);
+            Assert.True(session.Abandoned);
+            session = session.Next.Session;
+            session.SetGlobal("blocker", blocker);
+        }
+        Assert.StartsWith("Not run: 2 earlier scripts of this conversation", (await session.ExecuteAsync("Log('x')")).ErrorMessage);
+        Assert.Equal("x", (await NewSession().Session.ExecuteAsync("Log('x')")).Output);
+
+        blocker.Open.Set();
+        Assert.True(SpinWait.SpinUntil(() => KliveAgentScriptEngine.AbandonedScriptsRunning == 0, Long));
+        Assert.Equal("x", (await session.ExecuteAsync("Log('x')")).Output);
+    }
+
+    // ── wait_for ──
+
+    private static async Task<string> WaitForAsync(string check)
+    {
+        using var bench = await AgentBench.StartAsync("v1");
+        bench.Model.Say("", ("wait_for", new { check, until = "change", intervalSeconds = 2, maxMinutes = 1 })).Say("Finished the rest.");
+        await bench.Agent.RunDurableAsync("look at the launch", "blocked-" + Guid.NewGuid().ToString("N"), "KliveMail", background: true).WaitAsync(TimeSpan.FromSeconds(120));
+        return Assert.Single(bench.Model.Results).Result;
+    }
+
+    [Fact]
+    public async Task AWaitForCheckThatBlocks_EndsTheWait_AndIsNoChange()
+    {
+        string told = await WaitForAsync("importNamespace('System.Threading').Thread.Sleep(40000)");   // past the 25 s one look gets
+        Assert.True(told.Contains("its check is blocked inside a .NET call"), told);
+        Assert.DoesNotContain("Condition met", told);
+        Assert.True(KliveAgentScriptEngine.AbandonedScriptsRunning <= 1);
+    }
+
+    [Fact]
+    public async Task AWaitForCheckThatFailsInAnotherWay_IsNoChange()
+    {
+        string told = await WaitForAsync("globalThis.looks = (globalThis.looks || 0) + 1; if (globalThis.looks < 3) throw new Error('failed look ' + globalThis.looks); Log('it is ready')");
+        Assert.True(told.Contains("Condition met") && told.Contains("it is ready"), told);
+    }
+
+    [Fact]
+    public async Task AWaitForCheckThatIsRefused_EndsTheWait_InsteadOfTakingItsFirstLookForAChange()
+    {
+        for (int i = 0; i < KliveAgentScriptEngine.MaxAbandonedScripts - 1; i++) await NewSession().Session.ExecuteAsync("blocker.Wait()", Budget);
+        string told = await WaitForAsync("Log('x')");
+        Assert.True(told.Contains("wait_for could not look") && told.Contains("Not run: 3 earlier scripts"), told);
     }
 }

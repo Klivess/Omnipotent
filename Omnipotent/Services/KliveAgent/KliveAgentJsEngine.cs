@@ -277,9 +277,9 @@ public sealed class KliveAgentJsSession
             var prepared = KliveAgentJsScript.Prepare(code);
             result.CompileMs = parse.ElapsedMilliseconds;
             if (prepared.Error != null) return Finish("compile", prepared.Error);
-            if (KliveAgentScriptEngine.AbandonedScriptsRunning is var stuck and >= KliveAgentScriptEngine.MaxAbandonedScripts)
+            if (KliveAgentScriptEngine.RefusesStart(globals) is { } stuck)
                 return Finish("runtime",
-                    $"Not run: {stuck} earlier scripts timed out inside .NET calls that are still running (each holds a server thread until it ends), "
+                    $"Not run: {stuck} timed out inside .NET calls that are still running (each holds a server thread until it ends), "
                     + "so no more scripts start until they finish. Use a native tool instead, or wait.");
             UsedKeptOutsideText = outsideNames.Any(n => prepared.Uses.Contains(n) && !prepared.Replaced.Contains(n));
             if (UsedKeptOutsideText) globals.ReadOutside = true;
@@ -315,9 +315,9 @@ public sealed class KliveAgentJsSession
             UsedKeptOutsideText = true;
             // Already due (budget or Stop); asked again on a pool thread in case its timer is late.
             try { _ = limit.CancelAsync(); } catch (ObjectDisposedException) { /* it ended just now */ }
-            int running = KliveAgentScriptEngine.CountAbandoned(work);
+            int running = KliveAgentScriptEngine.CountAbandoned(work, globals);
             string conversation = globals.ConversationId is { } id ? $"conversation {id}: " : "";
-            _ = globals.AgentService?.ServiceLog($"[KliveAgent] {conversation}a script blocked inside a .NET call was left behind after {KliveAgentBrain.FormatElapsed(run.Elapsed)}; {running} such script(s) still running (new ones are refused at {KliveAgentScriptEngine.MaxAbandonedScripts}).");
+            _ = globals.AgentService?.ServiceLog($"[KliveAgent] {conversation}a script blocked inside a .NET call was left behind after {KliveAgentBrain.FormatElapsed(run.Elapsed)}; {running} such script(s) still running (limit {KliveAgentScriptEngine.MaxAbandonedScripts}).");
             _ = work.ContinueWith(_ => globals.AgentService?.ServiceLog($"[KliveAgent] {conversation}the script left behind ended after {KliveAgentBrain.FormatElapsed(run.Elapsed)}."), TaskScheduler.Default);
 
             const string left = "it was inside a .NET call that cannot be interrupted. That call may still be running and may still change something, so check before repeating it. "

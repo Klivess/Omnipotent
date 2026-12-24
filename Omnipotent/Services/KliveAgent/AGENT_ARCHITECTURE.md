@@ -212,8 +212,9 @@ those exists in JavaScript.
   the session is still usable. The Roslyn host could only abandon a timed-out script.
   A .NET method that blocks cannot be ended. One second after its budget (or Stop) such a script is left
   behind with its session and globals, the timeout says that the call may still be running, and the run's
-  next script gets a fresh session without the old variables. Both hosts count these together, log them,
-  and refuse new scripts while four are running.
+  next script gets a fresh session without the old variables. Both hosts count these together and log them.
+  A conversation that left two running starts no more. New scripts are refused while three are running, those of
+  a run Klives is waiting on while four are and one of them is his. A `wait_for` whose check blocks ends at that look.
 - **Errors that say what to write.**
   - A `SyntaxError` names its line and column.
   - A wrong member name lists the nearest real ones.
