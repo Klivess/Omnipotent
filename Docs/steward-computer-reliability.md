@@ -1,3 +1,27 @@
+# Agent computers: a dead browser starts again, and agents restart their own — 24 December 2026
+
+## What was failing
+
+- **A browser that died could never start again.** The computer's start-up script ended by becoming x11vnc, so x11vnc was
+  process 1. Process 1 has to collect every program whose parent has gone, and x11vnc does not. A dead Chromium stayed in
+  the process table (state Z), `pgrep` and the control program counted it as running, and every start ended with "Chromium
+  still owns the profile after TERM/KILL". Only restarting the whole computer cleared it.
+- **A computer whose ports had changed kept its old ones in the record.** The check each minute skipped a computer that was
+  running and recorded as awake, without comparing ports. Until the next full pass its agent had no screen.
+- **An agent could not restart its own browser or computer.** Only Klives could, so a Commander asked him and waited. The
+  request stayed open after the computer had come back.
+
+## What it does now
+
+- **The start-up script stays process 1** and collects what ends. A computer gets it the next time it wakes or restarts.
+- **"Is it running" leaves out programs that have ended** (`ContainerOrchestrator.AliveShellFunction`, and `running_command`
+  in `browser-service.py`). The browser start uses it too, so it works on computers that still have the old script.
+- **The check each minute compares ports** and reads them again when they differ, without restarting the computer.
+- **`desktop op=restart`** (`what=browser` or `what=computer`) restarts the agent's own. It is refused while another agent is
+  using a shared computer. Restarting the browser also closes Firefox.
+- **A request to Klives that only asks for such a restart** is answered with that tool, unless a restart was tried within the
+  last hour. One that is already open is taken back once the computer works.
+
 # Agent computers: a picture the moment you look — 24 December 2026
 
 ## What was failing

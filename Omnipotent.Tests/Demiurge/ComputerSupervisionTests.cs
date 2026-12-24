@@ -78,6 +78,26 @@ namespace Omnipotent.Tests.Demiurge
             Assert.DoesNotContain(docker.Requests, r => r.StartsWith("POST") || r.StartsWith("DELETE"));
         }
 
+        // Docker had given a running computer other ports. It was awake in the records and running in Docker, so
+        // nothing looked further, and its agent had no screen for up to an hour.
+        [Fact]
+        public async Task ARunningComputerOnOtherPortsIsReachedAgainWithoutBeingRestarted()
+        {
+            var record = Computer('a', "running", daemonPort: 45124);
+            (record.VncHostPort, docker.ListedPorts) = (45000, (45123, 45124));
+            var used = record.LastUsedAt;
+
+            var (_, change) = Assert.Single(await orchestrator.MatchRecordsAsync(_ => false));
+
+            Assert.Equal(("restored", 45123, 45124), (change, record.VncHostPort, record.BrowserServiceHostPort));
+            Assert.Equal(used, record.LastUsedAt); // it was not used, only found
+            Assert.DoesNotContain(docker.Requests, r => r.StartsWith("POST") || r.StartsWith("DELETE"));
+            Assert.Empty(await orchestrator.MatchRecordsAsync(_ => false));
+            record.BrowserServiceHostPort = 1; // the control program's port alone
+            Assert.Single(await orchestrator.MatchRecordsAsync(_ => false));
+            Assert.Equal(45124, record.BrowserServiceHostPort);
+        }
+
         [Fact]
         public async Task ARecordSomeoneIsWorkingOnIsLeftAlone()
         {
@@ -319,13 +339,13 @@ namespace Omnipotent.Tests.Demiurge
             }
         }
 
-        private sealed class FakeCredentials(HttpMessageHandler handler) : Credentials
+        internal sealed class FakeCredentials(HttpMessageHandler handler) : Credentials
         {
             public override bool IsTlsCredentials() => false;
             public override HttpMessageHandler GetHandler(HttpMessageHandler original) { original.Dispose(); return handler; }
         }
 
-        private sealed class FakeDocker : HttpMessageHandler
+        internal sealed class FakeDocker : HttpMessageHandler
         {
             public readonly Dictionary<string, string> States = new();
             public readonly Dictionary<string, string> StateWhenInspected = new();
@@ -337,6 +357,8 @@ namespace Omnipotent.Tests.Demiurge
             public volatile bool Down;
             public bool RefuseArchives, BuildFails;
             public int DaemonPort = 45124;
+            /// <summary>The published ports in the list of containers; none by default.</summary>
+            public (int Screen, int Service)? ListedPorts;
             public TaskCompletionSource? HoldBuild;
 
             private static HttpResponseMessage Reply(object content, HttpStatusCode code = HttpStatusCode.OK) =>
@@ -367,7 +389,11 @@ namespace Omnipotent.Tests.Demiurge
                     return Reply("{\"stream\":\"done\"}\n");
                 }
                 if (route == "/containers/json")
-                    lock (States) return Reply(States.Select(c => new { Id = c.Key, State = c.Value, Labels = Labels() }));
+                    lock (States) return Reply(States.Select(c => new
+                    {
+                        Id = c.Key, State = c.Value, Labels = Labels(),
+                        Ports = ListedPorts is { } p ? new[] { new { PrivatePort = 5901, PublicPort = p.Screen, Type = "tcp" }, new { PrivatePort = 5902, PublicPort = p.Service, Type = "tcp" } } : null,
+                    }));
                 if (!route.StartsWith("/containers/")) return Reply("[]");
 
                 string id = route.Split('/')[2];

@@ -116,6 +116,76 @@ namespace Omnipotent.Tests.Demiurge
         }
 
         /// <summary>
+        /// Kills a real computer's browser and gives the computer other ports, and checks that both come back: with
+        /// the entrypoint of the given image and with this build's. Opt-in: set DEMIURGE_RESTART_COMPUTER to a tag
+        /// of the desktop image that is not the built-in one, so that nothing is built.
+        /// </summary>
+        [Fact]
+        public async Task ABrowserThatDiedStartsAgainAndAMovedScreenIsFound()
+        {
+            if (Environment.GetEnvironmentVariable("DEMIURGE_RESTART_COMPUTER") is not { Length: > 0 } image) return;
+            string dir = Path.Combine(Path.GetTempPath(), "restart-computer", Guid.NewGuid().ToString("N"));
+            var registry = new ContainerRegistry(output.WriteLine, Path.Combine(dir, "registry.json"));
+            var orchestrator = new ContainerOrchestrator(registry, output.WriteLine, _ => image, StewardContainerConfig.ResolveDockerUri());
+            var manager = new ContainerDesktopManager(registry, orchestrator, picturesDirectory: Path.Combine(dir, "screens"));
+            var steward = new Steward { StewardID = "restart-" + Guid.NewGuid().ToString("N")[..8], Name = "Restart" };
+            using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(5));
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            DesktopContainerRecord Record() => registry.ForSteward(steward.StewardID).Single();
+            async Task<string> Run(string script)
+            {
+                var result = await orchestrator.ExecuteDesktopShellAsync(Record().ContainerID, script, "/home/agent", 30, limit.Token);
+                return (result.Stdout + result.Stderr).Trim();
+            }
+            const string cdp = "curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:9222/json/version";
+            const string dead = "ps -eo stat,comm | grep '^Z' | grep -c chromium";
+            async Task KillBrowserAndRestartIt(string which)
+            {
+                await orchestrator.ExecuteDesktopControlAsync(Record().ContainerID, ContainerDesktopControlCommand.LaunchBrowser, null, limit.Token);
+                Assert.Equal("200", await Run(cdp));
+                await Run("pkill -KILL -x chromium; (nohup firefox-esr about:blank >/dev/null 2>&1 &); sleep 4");
+                output.WriteLine($"{clock.Elapsed.TotalSeconds:0.0}s {which}: Chromium killed, {await Run(dead)} dead entries left; Firefox opened: {await Run("pgrep -c -x firefox-esr")}");
+                string outcome = await manager.RepairComputerAsync(Record().ContainerID, "restart-browser", limit.Token, by: "a0");
+                output.WriteLine($"{clock.Elapsed.TotalSeconds:0.0}s {which}: {outcome}");
+                Assert.Equal("200", await Run(cdp));
+                Assert.Equal("gone", await Run(ContainerOrchestrator.AliveShellFunction + "alive firefox-esr || echo gone"));
+            }
+            try
+            {
+                var ready = await manager.EnsureDesktopReadyAsync(steward, "a0", image, limit.Token);
+                Assert.True(ready.Ok, ready.Summary);
+                await KillBrowserAndRestartIt("the image's entrypoint");
+
+                orchestrator.ScriptsDirectory = ContainerDesktopManager.ResolveBuildContextDirectory();
+                output.WriteLine($"{clock.Elapsed.TotalSeconds:0.0}s {await manager.RepairComputerAsync(Record().ContainerID, "restart-computer", limit.Token, by: "a0")}");
+                await KillBrowserAndRestartIt("this build's entrypoint");
+                Assert.Equal("0", await Run(dead));
+                await Run("pkill -KILL -x chromium; sleep 1.5");
+                Assert.False((await manager.DaemonFor(Record().ContainerID).HealthAsync(limit.Token, fresh: true))!.Browser!.Process);
+
+                int port = Record().VncHostPort;
+                await ContainerDependencyBootstrapper.RunProcessAsync("docker.exe", new[] { "restart", Record().ContainerID }, TimeSpan.FromSeconds(60), limit.Token);
+                Assert.Equal(port, Record().VncHostPort);
+                string Started() => ContainerDependencyBootstrapper.RunProcessAsync("docker.exe", new[] { "inspect", "-f", "{{.State.StartedAt}}", Record().ContainerID }, TimeSpan.FromSeconds(20), limit.Token).Result.Output.Trim();
+                string started = Started();
+                await manager.MatchRecordsAsync(limit.Token);
+                output.WriteLine($"{clock.Elapsed.TotalSeconds:0.0}s the screen moved from port {port} to {Record().VncHostPort}");
+                Assert.NotEqual(port, Record().VncHostPort);
+                ready = await manager.EnsureDesktopReadyAsync(steward, "a0", image, limit.Token);
+                Assert.True(ready.Ok, ready.Summary);
+                Assert.Equal(started, Started()); // found again, not restarted
+                output.WriteLine($"{clock.Elapsed.TotalSeconds:0.0}s {ready.Summary}");
+            }
+            finally
+            {
+                foreach (var record in registry.ForSteward(steward.StewardID).ToList())
+                    try { await orchestrator.StopContainerAsync(record.ContainerID, CancellationToken.None); }
+                    catch (Exception ex) { output.WriteLine($"Could not remove {record.ContainerID}: {ex.Message}"); }
+                Directory.Delete(dir, true);
+            }
+        }
+
+        /// <summary>
         /// Breaks this machine's own Docker twice and watches the real recovery put it right: an engine that
         /// hangs for a minute must be left alone, and one whose programs were ended must come back with its
         /// computers. Opt-in: set DEMIURGE_BREAK_DOCKER=1, and only where nothing else uses Docker or WSL.

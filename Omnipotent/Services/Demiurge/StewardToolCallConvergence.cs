@@ -66,7 +66,7 @@ internal static class StewardToolCallConvergence
     private static readonly HashSet<string> WorldChangingTools = new(StringComparer.Ordinal)
     {
         "computer_browser_action", "computer_cdp", "http_request", "execute_csharp", "run_script",
-        "computer_clipboard_set", "computer_confirm_action", "ensure_desktop_ready",
+        "computer_clipboard_set", "computer_confirm_action", "ensure_desktop_ready", "computer_restart",
     };
 
     private static readonly string[] WorldChangingFragments =

@@ -414,11 +414,18 @@ namespace Omnipotent.Services.Demiurge.Containers
             }
         }
 
+        /// <summary>
+        /// Shell function <c>alive NAME</c>: whether a program of that name runs. pgrep also finds programs
+        /// that have ended and were never collected; one such entry made a dead Chromium look alive for good,
+        /// so it could not be started again before the whole computer was restarted.
+        /// </summary>
+        internal const string AliveShellFunction = "alive() { ps -C \"$1\" -o stat= 2>/dev/null | grep -qv '^Z'; }\n";
+
         // One idempotent browser supervisor. It waits for an in-progress start instead of spawning
         // a competitor, kills a genuinely wedged local Chromium before clearing stale singleton
         // markers, and does not return success until CDP is listening. When a browser is already
         // healthy, URL navigation uses CDP to create a visible tab without starting another process.
-        internal const string BrowserLaunchScript = """
+        internal const string BrowserLaunchScript = AliveShellFunction + """
             set -u
             export DISPLAY=:1 XDG_RUNTIME_DIR=/tmp/runtime-agent
             mkdir -p "$XDG_RUNTIME_DIR" "$OMNIPOTENT_BROWSER_PROFILE"
@@ -442,19 +449,19 @@ namespace Omnipotent.Services.Demiurge.Containers
             focus_browser() { wmctrl -a Chromium >/dev/null 2>&1 || true; wmctrl -r Chromium -b add,maximized_vert,maximized_horz >/dev/null 2>&1 || true; }
             browser_visible() { wmctrl -lx 2>/dev/null | grep -qi 'chromium'; }
             if cdp_up; then open_url; focus_browser; exit 0; fi
-            if pgrep -x chromium >/dev/null 2>&1; then
+            if alive chromium; then
               if wait_cdp; then open_url; focus_browser; exit 0; fi
             fi
             # A browser left by an older launcher may not have CDP enabled but can still own this
             # profile. There is exactly one browser per desktop container, so stop every local
             # Chromium before repairing singleton markers and performing the supervised start.
             pkill -x chromium >/dev/null 2>&1 || true
-            for i in $(seq 1 20); do pgrep -x chromium >/dev/null 2>&1 || break; sleep 0.25; done
-            if pgrep -x chromium >/dev/null 2>&1; then
+            for i in $(seq 1 20); do alive chromium || break; sleep 0.25; done
+            if alive chromium; then
               pkill -KILL -x chromium >/dev/null 2>&1 || true
-              for i in $(seq 1 20); do pgrep -x chromium >/dev/null 2>&1 || break; sleep 0.25; done
+              for i in $(seq 1 20); do alive chromium || break; sleep 0.25; done
             fi
-            if pgrep -x chromium >/dev/null 2>&1; then
+            if alive chromium; then
               echo 'Chromium still owns the profile after TERM/KILL; singleton markers were not removed.' >&2
               exit 1
             fi
@@ -1552,8 +1559,9 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// <summary>
         /// Corrects records that no longer say what Docker does, from one listing. A start given up on may
         /// still have finished, which left a computer running that nothing counted or ever put to sleep; one
-        /// that stopped by itself stayed "awake" and failed every action; and one missing during an outage
-        /// stayed missing after it came back. <paramref name="busy"/> records are being started or stopped
+        /// that stopped by itself stayed "awake" and failed every action; one missing during an outage
+        /// stayed missing after it came back; and one Docker had given other ports was called on its old ones,
+        /// so its agent had no screen until the next full pass. <paramref name="busy"/> records are being started or stopped
         /// right now and are left alone. Returns what changed.
         /// </summary>
         internal async Task<List<(DesktopContainerRecord Record, string Change)>> MatchRecordsAsync(
@@ -1570,9 +1578,10 @@ namespace Omnipotent.Services.Demiurge.Containers
                 {
                     string? listed = live.TryGetValue(record.ContainerID, out var container) ? container.State : null;
                     bool stopped = IsStopped(listed), wasLost = record.Lost;
+                    bool moved = listed == "running" && !record.Suspended && !wasLost && HasOtherPorts(record, container!);
                     if (listed == null ? wasLost || record.CreatedAt > asked.AddMinutes(-1)
                         : stopped ? record.Suspended && !wasLost
-                        : listed != "running" || !record.Suspended && !wasLost) continue;
+                        : listed != "running" || !record.Suspended && !wasLost && !moved) continue;
                     // Found again, unless its owner was given another one meanwhile.
                     if (listed != null && wasLost && HasOtherComputer(record)) continue;
                     // The listing is older than a start or stop that finished since; only what still holds counts.
@@ -1598,9 +1607,11 @@ namespace Omnipotent.Services.Demiurge.Containers
                             await ReadPortsAsync(await GetClientAsync(token), record, token);
                             return true;
                         }, LookupBudget, "reading a computer's ports", ct);
-                        record.LastUsedAt = DateTime.UtcNow; // from here it goes to sleep again like any other
-                        changes.Add((record, wasLost ? "restored" : "resumed"));
-                        log($"Computer {ShortID(record.ContainerID)} runs although it was recorded as {(wasLost ? "missing" : "asleep")}; its record is corrected.");
+                        if (!moved) record.LastUsedAt = DateTime.UtcNow; // from here it goes to sleep again like any other
+                        changes.Add((record, wasLost || moved ? "restored" : "resumed"));
+                        log(moved
+                            ? $"Computer {ShortID(record.ContainerID)} is reached on other ports than recorded; its screen is now at {record.VncHostPort}."
+                            : $"Computer {ShortID(record.ContainerID)} runs although it was recorded as {(wasLost ? "missing" : "asleep")}; its record is corrected.");
                     }
                     registry.Update(record);
                 }
@@ -1610,6 +1621,15 @@ namespace Omnipotent.Services.Demiurge.Containers
                 }
             }
             return changes;
+        }
+
+        /// <summary>Whether Docker's listing gives a running computer other ports than its record holds. A
+        /// listing without a screen port says nothing.</summary>
+        private static bool HasOtherPorts(DesktopContainerRecord record, ContainerListResponse container)
+        {
+            int Published(int inside) => container.Ports?.FirstOrDefault(p => p.PrivatePort == inside && p.PublicPort != 0)?.PublicPort ?? 0;
+            int screen = Published(VncContainerPort);
+            return screen != 0 && (screen != record.VncHostPort || Published(BrowserServiceContainerPort) != record.BrowserServiceHostPort);
         }
 
         /// <summary>A container's state as Docker names it, or null when there is no such container.</summary>

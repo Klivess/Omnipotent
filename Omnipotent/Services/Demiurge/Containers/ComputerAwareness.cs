@@ -98,7 +98,7 @@ namespace Omnipotent.Services.Demiurge.Containers
 
             var health = await daemon.HealthAsync(ct);
             if (health == null)
-                return $"Desktop {id} is running, but its control daemon is not answering; computer tools fall back to slower paths.";
+                return $"Desktop {id} is running, but its control daemon is not answering; computer tools fall back to slower paths. If your next one fails, desktop op=restart what=computer.";
 
             var memory = health.Resources?.Memory;
             sb.Append($"Desktop {id}: {record.Width}x{record.Height}");
@@ -123,7 +123,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 }
             }
             else if (health.Browser is { Process: true })
-                sb.AppendLine("Browser: process running but not answering yet (starting, or busy).");
+                sb.AppendLine("Browser: process running but not answering yet (starting, or busy). If it stays so, desktop op=restart what=browser.");
             else
                 sb.AppendLine("Browser: not running — browser op:navigate or op:open starts it with your saved profile.");
 

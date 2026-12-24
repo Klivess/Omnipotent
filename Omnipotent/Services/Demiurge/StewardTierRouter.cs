@@ -84,7 +84,7 @@ namespace Omnipotent.Services.Demiurge
             "computer_confirm_action", "computer_confirm_and_click",
             // Not a computer_* perception tool, but a desktop-preflight — gate it to the tiers that
             // actually get a desktop so text/image sub-agents aren't offered a no-op.
-            "ensure_desktop_ready",
+            "ensure_desktop_ready", "computer_restart",
         };
 
         internal static IReadOnlySet<string> KnownComputerToolNames => ComputerTools;

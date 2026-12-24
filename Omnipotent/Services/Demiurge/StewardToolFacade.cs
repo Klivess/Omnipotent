@@ -217,6 +217,7 @@ public static class StewardToolFacade
             new[]
             {
                 ("ensure_ready", "ensure_desktop_ready"),
+                ("restart", "computer_restart"),
                 ("window_state", "computer_window_state"),
                 ("read_screen", "computer_read_screen"),
                 ("screenshot", "computer_screenshot"),

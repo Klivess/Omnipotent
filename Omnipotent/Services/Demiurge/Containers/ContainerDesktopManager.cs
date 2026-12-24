@@ -739,13 +739,14 @@ namespace Omnipotent.Services.Demiurge.Containers
         // One shell probe of the baked stack. `set +e` so a missing tool yields "no", not a
         // non-zero exit that would mask the other answers.
         private const string ReadinessProbeScript =
+            ContainerOrchestrator.AliveShellFunction +
             "set +e\n" +
             "echo \"display=$(xdpyinfo -display :1 >/dev/null 2>&1 && echo up || echo down)\"\n" +
-            "echo \"desktop-shell=$(pgrep -x xfce4-session >/dev/null 2>&1 && pgrep -x xfdesktop >/dev/null 2>&1 && echo up || echo down)\"\n" +
-            "echo \"panel=$(pgrep -x xfce4-panel >/dev/null 2>&1 && echo up || echo down)\"\n" +
+            "echo \"desktop-shell=$(alive xfce4-session && alive xfdesktop && echo up || echo down)\"\n" +
+            "echo \"panel=$(alive xfce4-panel && echo up || echo down)\"\n" +
             "echo \"window-manager=$(DISPLAY=:1 wmctrl -m >/dev/null 2>&1 && echo up || echo down)\"\n" +
-            "echo \"xvfb=$(pgrep -x Xvfb >/dev/null 2>&1 && echo up || echo down)\"\n" +
-            "echo \"x11vnc=$(pgrep -x x11vnc >/dev/null 2>&1 && echo up || echo down)\"\n" +
+            "echo \"xvfb=$(alive Xvfb && echo up || echo down)\"\n" +
+            "echo \"x11vnc=$(alive x11vnc && echo up || echo down)\"\n" +
             "echo \"chromium=$(command -v chromium >/dev/null 2>&1 && echo yes || echo no)\"\n" +
             "echo \"firefox=$(command -v firefox >/dev/null 2>&1 && echo yes || echo no)\"\n" +
             "echo \"browser-inspect=$([ -f /usr/local/bin/browser-inspect.py ] && echo yes || echo no)\"\n" +
@@ -753,8 +754,9 @@ namespace Omnipotent.Services.Demiurge.Containers
             "echo \"image-version=$(sed -n 's/.*\\\"imageVersion\\\":\\\"\\([^\\\"]*\\)\\\".*/\\1/p' /etc/klive-desktop.json 2>/dev/null)\"\n";
 
         private const string BrowserReadinessProbeScript =
+            ContainerOrchestrator.AliveShellFunction +
             "set +e\n" +
-            "echo \"browser-process=$(pgrep -x chromium >/dev/null 2>&1 && echo up || echo down)\"\n" +
+            "echo \"browser-process=$(alive chromium && echo up || echo down)\"\n" +
             "echo \"browser-cdp=$(python3 -c 'import urllib.request; urllib.request.urlopen(\\\"http://127.0.0.1:9222/json/version\\\", timeout=2).read(); print(\\\"up\\\")' 2>/dev/null || echo down)\"\n" +
             "echo \"browser-tabs=$(python3 /usr/local/bin/browser-inspect.py tabs 1 0 >/dev/null 2>&1 && echo up || echo down)\"\n" +
             "printf 'chromium-log='\n" +
@@ -896,15 +898,15 @@ namespace Omnipotent.Services.Demiurge.Containers
             var caps = readiness.Capabilities;
             if (!string.Equals(caps.GetValueOrDefault("computerd"), "up", StringComparison.Ordinal)) return null;
             var steps = new List<string>();
-            var script = new System.Text.StringBuilder("set +e\nexport DISPLAY=:1\nif [ -r /tmp/desktop-session.env ]; then . /tmp/desktop-session.env; fi\n");
+            var script = new System.Text.StringBuilder(ContainerOrchestrator.AliveShellFunction + "set +e\nexport DISPLAY=:1\nif [ -r /tmp/desktop-session.env ]; then . /tmp/desktop-session.env; fi\n");
             if (!CapabilityIsReady("window-manager", caps))
             {
-                script.Append("pgrep -x xfwm4 >/dev/null 2>&1 || (nohup xfwm4 --compositor=off >>/tmp/xfwm4.log 2>&1 </dev/null &)\n");
+                script.Append("alive xfwm4 || (nohup xfwm4 --compositor=off >>/tmp/xfwm4.log 2>&1 </dev/null &)\n");
                 steps.Add("window manager restarted");
             }
             if (!CapabilityIsReady("panel", caps))
             {
-                script.Append("pgrep -x xfce4-panel >/dev/null 2>&1 || (nohup xfce4-panel >>/tmp/xfce4-panel.log 2>&1 </dev/null &)\n");
+                script.Append("alive xfce4-panel || (nohup xfce4-panel >>/tmp/xfce4-panel.log 2>&1 </dev/null &)\n");
                 steps.Add("panel restarted");
             }
             if (steps.Count == 0) return null;
@@ -1345,25 +1347,34 @@ namespace Omnipotent.Services.Demiurge.Containers
             return described.ToList();
         }
 
+        internal const string StopBrowsersScript = ContainerOrchestrator.AliveShellFunction +
+            "for b in chromium firefox-esr; do pkill -x $b >/dev/null 2>&1; done\n" +
+            "for i in $(seq 1 20); do alive chromium || alive firefox-esr || break; sleep 0.25; done\n" +
+            "for b in chromium firefox-esr; do pkill -KILL -x $b >/dev/null 2>&1; done\ntrue\n";
+
         /// <summary>
-        /// A repair Klives (or the watchdog) asks for by name. Ordered from gentlest to most disruptive:
+        /// A repair Klives, or an agent on its own computer, asks for by name. Ordered from gentlest to most disruptive:
         /// restarting the browser keeps everything but open pages; restarting desktop components keeps
         /// the browser; restarting the computer keeps installed software, files and sign-ins but ends
         /// every running process; refreshing helpers swaps in this build's in-container tooling.
         /// </summary>
-        public async Task<string> RepairComputerAsync(string containerID, string action, CancellationToken ct = default)
+        /// <param name="by">The agent that repairs its own computer; null when Klives does. An agent never
+        /// takes a shared computer from under the agent that is using it.</param>
+        public async Task<string> RepairComputerAsync(string containerID, string action, CancellationToken ct = default, string? by = null)
         {
             var record = registry.All().LastOrDefault(r => r.ContainerID == containerID && !r.Lost)
                 ?? throw new InvalidOperationException("That computer is not in the registry (or its container is gone).");
             string id12 = record.ContainerID[..Math.Min(12, record.ContainerID.Length)];
+            if (by != null && inputLock.CurrentHolder(record.ContainerID) is { } holder && holder != by)
+                throw new InvalidOperationException($"Agent {holder} is using this shared computer right now. Try again when it is done.");
             switch ((action ?? "").Trim().ToLowerInvariant())
             {
                 case "restart-browser":
                 {
                     if (record.Suspended) await ResumeDesktopAsync(record.ContainerID, ct);
-                    await orchestrator.ExecuteDesktopShellAsync(record.ContainerID,
-                        "pkill -x chromium >/dev/null 2>&1; for i in $(seq 1 20); do pgrep -x chromium >/dev/null || break; sleep 0.25; done; " +
-                        "pkill -KILL -x chromium >/dev/null 2>&1; true", "/home/agent", 20, idempotent: true, ct);
+                    // Firefox too: agents open it when Chromium will not start, and the two together do not
+                    // fit in a computer's memory.
+                    await orchestrator.ExecuteDesktopShellAsync(record.ContainerID, StopBrowsersScript, "/home/agent", 20, idempotent: true, ct);
                     await orchestrator.ExecuteDesktopControlAsync(record.ContainerID, ContainerDesktopControlCommand.LaunchBrowser, null, ct);
                     log($"Desktop {id12}: browser restarted on request.");
                     return "Browser restarted with its saved profile; sign-ins are kept, open pages were closed.";
@@ -1383,7 +1394,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 }
                 case "restart-computer":
                 {
-                    string owner = record.AgentID ?? "klives";
+                    string owner = by ?? record.AgentID ?? "klives";
                     if (record.Suspended) await ResumeDesktopAsync(record.ContainerID, ct);
                     else await ThrowUnlessVisibleAsync(record, await RestartDesktopAsync(record, owner, ct), ct);
                     log($"Desktop {id12}: computer restarted on request.");
@@ -1536,9 +1547,10 @@ namespace Omnipotent.Services.Demiurge.Containers
         private async Task StopBrowserForSessionHandoffAsync(string containerID, CancellationToken ct)
         {
             const string stopBrowser =
+                ContainerOrchestrator.AliveShellFunction +
                 "set +e\n" +
                 "pkill -x chromium >/dev/null 2>&1 || true\n" +
-                "for i in $(seq 1 40); do pgrep -x chromium >/dev/null 2>&1 || exit 0; sleep 0.25; done\n" +
+                "for i in $(seq 1 40); do alive chromium || exit 0; sleep 0.25; done\n" +
                 "echo 'Chromium did not exit before the session handoff.' >&2\n" +
                 "exit 1\n";
             var result = await orchestrator.ExecuteDesktopShellAsync(containerID, stopBrowser, "/home/agent", 20, ct);
@@ -1690,10 +1702,11 @@ namespace Omnipotent.Services.Demiurge.Containers
         private async Task<string> DescribeDesktopFailureAsync(DesktopContainerRecord record, CancellationToken ct)
         {
             const string probe =
+                ContainerOrchestrator.AliveShellFunction +
                 "set +e\n" +
-                "echo \"xvfb=$(pgrep -x Xvfb >/dev/null 2>&1 && echo up || echo down)\"\n" +
-                "echo \"x11vnc=$(pgrep -x x11vnc >/dev/null 2>&1 && echo up || echo down)\"\n" +
-                "echo \"xfwm4=$(pgrep -x xfwm4 >/dev/null 2>&1 && echo up || echo down)\"\n" +
+                "echo \"xvfb=$(alive Xvfb && echo up || echo down)\"\n" +
+                "echo \"x11vnc=$(alive x11vnc && echo up || echo down)\"\n" +
+                "echo \"xfwm4=$(alive xfwm4 && echo up || echo down)\"\n" +
                 "echo \"display=$(xdpyinfo -display :1 >/dev/null 2>&1 && echo up || echo down)\"\n" +
                 "echo \"xsetroot=$(command -v xsetroot >/dev/null 2>&1 && echo present || echo missing)\"\n" +
                 "echo \"--- x11vnc.log tail ---\"\n" +

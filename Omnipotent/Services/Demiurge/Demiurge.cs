@@ -2524,6 +2524,10 @@ namespace Omnipotent.Services.Demiurge
                 return await DispatchComputerConfirmationAsync(steward, actingAgentID, wakeID, toolName, argsJson, ct);
             if (toolName is "ensure_desktop_ready")
                 return await DispatchEnsureDesktopReadyAsync(steward, actingAgentID, ct);
+            if (toolName is "computer_restart")
+                return await DispatchComputerRestartAsync(steward, actingAgentID, argsJson, ct);
+            if (toolName == "request_user_approval" && RestartItYourself(steward.StewardID, argsJson) is { } unneeded)
+                return new CommanderToolResult(unneeded) { Succeeded = false };
             if (toolName.StartsWith("computer_", StringComparison.Ordinal))
                 return await DispatchComputerToolAsync(steward, actingAgentID, toolName, argsJson, ct);
             if (toolName == "record_money_spend" && PurchaseRecorder.Handle(steward.StewardID, actingAgentID, argsJson) is { } recordedPurchase)
@@ -3202,7 +3206,95 @@ namespace Omnipotent.Services.Demiurge
             }
             catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: failed to record desktop-ready fact"); }
 
-            return new CommanderToolResult(readiness.Summary) { Succeeded = readiness.Ok };
+            return new CommanderToolResult(readiness.Summary + (readiness.Ok ? TakeBackRestartCards(steward.StewardID, actingAgentID) : "")) { Succeeded = readiness.Ok };
+        }
+
+        /// <summary>When a Steward last restarted a computer itself, whether that worked or not.</summary>
+        private readonly ConcurrentDictionary<string, DateTime> computerRestartsTried = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// An agent restarts its own browser or computer. That needs nobody's approval: only its own work is in
+        /// it, and files and sign-ins stay. It used to be possible for Klives alone, so agents asked and waited.
+        /// </summary>
+        private async Task<CommanderToolResult> DispatchComputerRestartAsync(
+            Steward steward, string actingAgentID, string argsJson, CancellationToken ct)
+        {
+            var settings = Settings.Get(steward.StewardID);
+            if (!settings.ContainersEnabled || Desktops == null || !OperatingSystem.IsWindows())
+                return new CommanderToolResult("There is no computer to restart: agent computers are switched off for this Steward or on this server.") { Succeeded = false };
+            string what;
+            try { what = ((string?)JObject.Parse(string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson)["what"] ?? "browser").Trim().ToLowerInvariant(); }
+            catch (JsonException) { what = ""; }
+            if (what is not ("browser" or "computer"))
+                return new CommanderToolResult("'what' must be browser or computer.") { Succeeded = false };
+
+            computerRestartsTried[steward.StewardID] = DateTime.UtcNow;
+            try
+            {
+                if (await Desktops.PrepareAsync(steward, actingAgentID, settings.DesktopImage, ct) is { } notReady)
+                    return new CommanderToolResult($"The {what} was not restarted: {notReady} It is brought back without your help; go on with work that needs no computer and try again later.") { Succeeded = false };
+                var record = Desktops.Registry.ResolveForAgent(steward.StewardID, actingAgentID);
+                if (record == null)
+                    return new CommanderToolResult("You have no computer yet, so there is nothing to restart. Your next computer tool makes one.") { Succeeded = false };
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                limit.CancelAfter(TimeSpan.FromMinutes(6));
+                string outcome = await Desktops.RepairComputerAsync(record.ContainerID, "restart-" + what, limit.Token, by: actingAgentID);
+                EventLog.Append(new StewardEvent
+                {
+                    StewardID = steward.StewardID,
+                    AgentID = actingAgentID,
+                    Type = StewardEventTypes.Status,
+                    Author = "system",
+                    Text = $"The agent restarted its own {what}. {outcome}",
+                });
+                return new CommanderToolResult(outcome + " Look at it again (browser op=inspect or desktop op=read_screen) before your next action."
+                    + (what == "computer" ? TakeBackRestartCards(steward.StewardID, actingAgentID) : ""));
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                _ = ServiceLogError(ex, $"Demiurge: {actingAgentID} of {steward.StewardID} could not restart its {what}");
+                string problem = ex is OperationCanceledException ? "it took longer than six minutes" : ex.Message.TrimEnd('.');
+                return new CommanderToolResult($"Restarting the {what} did not work: {problem}."
+                    + (what == "browser" ? " Restart the whole computer next (what=computer); files and sign-ins stay." : " Desktop op=ensure_ready says what is missing."))
+                { Succeeded = false };
+            }
+            finally
+            {
+                if (what == "computer")
+                    try { RuntimeState.InvalidateVerifiedFact(steward.StewardID, DesktopReadyFactKey(actingAgentID), "The computer was restarted."); }
+                    catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: could not note a computer restart"); }
+            }
+        }
+
+        /// <summary>What a Commander is told instead of a card asking Klives to restart its computer; null when
+        /// the request may go to him, because it is about something else or restarting was tried this hour.</summary>
+        private string? RestartItYourself(string stewardID, string argsJson)
+        {
+            if (Desktops == null || !Settings.Get(stewardID).ContainersEnabled) return null;
+            if (computerRestartsTried.TryGetValue(stewardID, out var tried) && DateTime.UtcNow - tried < TimeSpan.FromHours(1)) return null;
+            string? title;
+            try { title = (string?)JObject.Parse(string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson)["title"]; }
+            catch (JsonException) { return null; }
+            return !StewardOwnComputer.AsksForRestart(title) ? null
+                : "NO_APPROVAL_NEEDED: Klives was not asked, because restarting your own computer is yours to do. Call desktop op=restart with " +
+                  "what=browser, or with what=computer when its screen is gone, and go on with your work. Files and sign-ins stay. If that " +
+                  "does not help, ask again and say what it answered.";
+        }
+
+        /// <summary>Takes back this agent's open requests to restart a computer that works, and says so in one
+        /// sentence each. Left open, they told Klives and every later wake that the work was still blocked.</summary>
+        private string TakeBackRestartCards(string stewardID, string agentID)
+        {
+            string said = "";
+            try
+            {
+                foreach (var gate in Gates.ListPending(stewardID).Where(g => StewardOwnComputer.IsRestartCard(g, agentID)))
+                    if (Gates.Withdraw(stewardID, gate.GateID, "The computer works again, so there is nothing left to decide."))
+                        said += $" Your request \"{gate.Title}\" was taken back: the computer works, so go on with what it held up.";
+            }
+            catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: could not take back a request about a computer that works"); }
+            return said;
         }
 
         /// <summary>

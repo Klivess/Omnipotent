@@ -215,6 +215,9 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Contains("EXPOSE 5901 5902", dockerfile);
             Assert.Contains("browser-service.py", entrypoint);
             Assert.Contains("start_browser_service", entrypoint);
+            // Process 1 has to collect every program that ends, which x11vnc does not do.
+            Assert.DoesNotContain("exec x11vnc", entrypoint);
+            Assert.Contains("wait \"$VNC_PID\"", entrypoint);
             // Text entry is read back, overlays are cleared, and captchas are solved in-image.
             Assert.Contains("\"verified-text-entry\"", dockerfile);
             Assert.Contains("\"overlay-dismissal\"", dockerfile);

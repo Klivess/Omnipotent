@@ -205,9 +205,18 @@ def check_token(headers):
 
 # ── probes (no subprocess on the health path) ─────────────────────────────────────────────────
 
+def running_command(stat):
+    """The program name in one /proc/<pid>/stat line, or None for a process that has ended and only waits
+    to be collected. Such an entry kept a dead browser "running but not answering" for good."""
+    start, end = stat.find("("), stat.rfind(")")
+    if start < 0 or end < start or stat[end + 1:].split()[:1] in (["Z"], ["X"], []):
+        return None
+    return stat[start + 1:end]
+
+
 def process_table():
-    """{comm: [pid, …]} from /proc. Health must stay cheap enough to poll every few seconds, so it
-    reads the kernel's own table instead of spawning pgrep once per component."""
+    """{comm: [pid, …]} from /proc, living processes only. Health must stay cheap enough to poll every few
+    seconds, so it reads the kernel's own table instead of spawning pgrep once per component."""
     table = {}
     if not LINUX:
         return table
@@ -219,9 +228,11 @@ def process_table():
         if not entry.isdigit():
             continue
         try:
-            with open("/proc/%s/comm" % entry, "r") as handle:
-                comm = handle.read().strip()
+            with open("/proc/%s/stat" % entry, "r") as handle:
+                comm = running_command(handle.read())
         except OSError:
+            continue
+        if comm is None:
             continue
         table.setdefault(comm, []).append(int(entry))
     return table

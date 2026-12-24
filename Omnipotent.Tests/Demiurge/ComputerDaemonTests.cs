@@ -71,6 +71,18 @@ namespace Omnipotent.Tests.Demiurge
             }
         }
 
+        // A browser that had died was reported as running and "not answering" until the computer restarted.
+        [PythonFact]
+        public async Task AProcessThatHasEndedDoesNotCountAsRunning()
+        {
+            const string script = "import runpy, sys; f = runpy.run_path(sys.argv[1])['running_command']; " +
+                "print([f(s) for s in ('184 (chromium) S 1 9 9', '184 (chromium) Z 1 9 9', '7 (a) b) R 1', '7 (x) X 1', '')])";
+            var (exit, text) = await ContainerDependencyBootstrapper.RunProcessAsync(PythonFactAttribute.Interpreter,
+                new[] { "-I", "-c", script, ServicePath() }, TimeSpan.FromSeconds(30), CancellationToken.None);
+            Assert.True(exit == 0, text);
+            Assert.Contains("['chromium', None, 'a) b', None, None]", text);
+        }
+
         [PythonFact]
         public async Task RealDaemon_WithAnotherContainersToken_IsNotReached_SoExecFallsBack()
         {
