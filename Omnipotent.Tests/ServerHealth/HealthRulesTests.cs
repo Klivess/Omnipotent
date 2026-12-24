@@ -405,8 +405,8 @@ public sealed class HealthRulesTests
         var now = Machine();
         now.Disks =
         [
-            new DiskNow { Index = 0, Name = "Samsung SSD 980 1TB", Drives = ["C:"], BusyPct = 5, Busy5mPct = 5, Wait5mMs = 1, Moved5mMBPerSec = 1, ReadMBPerSec = 1, RequestsPerSec = 40 },
-            new DiskNow { Index = 1, Name = "Seagate ST4000", Drives = ["D:"], BusyPct = 99, Busy5mPct = 97, Wait5mMs = wait, Moved5mMBPerSec = 75, ReadMBPerSec = 20, WriteMBPerSec = 60, RequestsPerSec = 180 },
+            new DiskNow { Index = 0, Name = "Samsung SSD 980 1TB", Drives = ["C:"], BusyPct = 5, Busy5mPct = 5, Wait5mMs = 1, Moved5mMBPerSec = 1, Requests5mPerSec = 40, ReadMBPerSec = 1, RequestsPerSec = 40 },
+            new DiskNow { Index = 1, Name = "Seagate ST4000", Drives = ["D:"], BusyPct = 99, Busy5mPct = 97, Wait5mMs = wait, Moved5mMBPerSec = 75, Requests5mPerSec = 170, ReadMBPerSec = 20, WriteMBPerSec = 60, RequestsPerSec = 180 },
         ];
         now.Consumers.Add(new Consumer { Key = "program:qbittorrent", Name = "qBittorrent", IoMBPerSec = programIo });
         return now;
@@ -463,10 +463,12 @@ public sealed class HealthRulesTests
         Assert.Equal(tone, Of(found, "disk-busy", "D:")?.Tone);
     }
 
-    [Fact]
-    public void DiskBusy_AProgramIsNotNamedForADiskThatHadLittleOfTheTraffic()
+    [Theory]
+    [InlineData(300)]
+    [InlineData(2)]     // Omnipotent itself reads the other disk
+    public void DiskBusy_NobodyIsBlamedForADiskThatHadLittleOfTheTraffic(double programIo)
     {
-        var now = TwoDisks(300);
+        var now = TwoDisks(programIo);
         now.Disks[0].ReadMBPerSec = 310;
         (now.Disks[1].ReadMBPerSec, now.Disks[1].WriteMBPerSec) = (1, 1);
         var finding = Of(Evaluate(new Window(), now), "disk-busy", "D:")!;
@@ -475,24 +477,47 @@ public sealed class HealthRulesTests
     }
 
     [Fact]
+    public void DiskBusy_NobodyIsBlamedWhenNothingMoved()
+    {
+        var now = TwoDisks(0);
+        foreach (var disk in now.Disks) (disk.ReadMBPerSec, disk.WriteMBPerSec) = (0, 0);
+        Assert.EndsWith("Hardly anything was read or written at that moment, so who keeps it busy is not known.", Of(Evaluate(new Window(), now), "disk-busy", "D:")!.Detail);
+    }
+
+    [Fact]
     public void ADiskThatHardlyAnswers_IsNotCalledOverloaded()
     {
         var now = TwoDisks(70, 9000);
         var disk = now.Disks[1];
-        (disk.Moved5mMBPerSec, disk.ReadMBPerSec, disk.WriteMBPerSec, disk.RequestsPerSec) = (0.01, 0, 0, 0.2);
+        // At this moment it finishes all that was waiting, which is not what the five minutes were like.
+        (disk.Moved5mMBPerSec, disk.Requests5mPerSec, disk.ReadMBPerSec, disk.WriteMBPerSec, disk.RequestsPerSec) = (0.01, 0.2, 0, 0, 64);
         var finding = Of(Evaluate(new Window(), now), "disk-busy", "D:")!;
-        Assert.Equal("The disk with D: (Seagate ST4000) has hardly answered for 5 minutes", finding.Title);
-        Assert.StartsWith("Each request waited 9 seconds on average, where under 25 ms is normal", finding.Detail);
+        Assert.Equal("The disk with D: (Seagate ST4000) hardly answers", finding.Title);
+        Assert.StartsWith("Each request waited 9 seconds on average, where under 25 ms is normal, and next to nothing was read or written in that time.", finding.Detail);
         Assert.Equal("First copy what matters on D: to somewhere else. Then check this disk's cable and its health.", finding.Advice);
         Assert.Equal((HealthTone.Crit, true), (finding.Tone, finding.Urgent));
         Assert.Empty(finding.Causes);
-        Assert.Equal("The disk with D: (Seagate ST4000) hardly answered for 42 minutes", HealthRules.Reword(finding.Title, finding.Kind, finding.Tone, TimeSpan.FromMinutes(42), over: true));
+        Assert.Equal("The disk with D: (Seagate ST4000) hardly answered", HealthRules.Reword(finding.Title, finding.Kind, finding.Tone, TimeSpan.FromMinutes(42), over: true));
+
+        // One saved by the first version, which gave a length of time.
+        Assert.Equal("The disk with D: hardly answered for 42 minutes", HealthRules.Reword("The disk with D: has hardly answered for 5 minutes", "disk-busy", HealthTone.Crit, TimeSpan.FromMinutes(42), over: true));
+
+        // It hangs, does a lot in a moment and hangs again. What a request took on average says nothing then.
+        foreach (double? average in new double?[] { 2255, 297, 18, null })
+        {
+            (disk.Requests5mPerSec, disk.Moved5mMBPerSec, disk.Silent5mPct, disk.Wait5mMs) = (420, 16, 92, average);
+            finding = Of(Evaluate(new Window(), now), "disk-busy", "D:")!;
+            Assert.Equal(("The disk with D: (Seagate ST4000) hardly answers", true, average), (finding.Title, finding.Urgent, finding.Value));
+            Assert.StartsWith("For 92% of the time requests waited and next to none was finished. That is not too much work", finding.Detail);
+        }
+        (disk.Silent5mPct, disk.Wait5mMs) = (20, 9000);
+        Assert.Contains("has been overloaded", Of(Evaluate(new Window(), now), "disk-busy", "D:")!.Title);
 
         // It writes slowly, but it writes.
-        disk.Moved5mMBPerSec = 4;
+        (disk.Requests5mPerSec, disk.Moved5mMBPerSec, disk.Silent5mPct) = (0.2, 4, 0);
         Assert.Contains("has been overloaded", Of(Evaluate(new Window(), now), "disk-busy", "D:")!.Title);
-        // A hard disk with hundreds of tiny requests in line does not move much either.
-        (disk.Moved5mMBPerSec, disk.RequestsPerSec) = (0.4, 110);
+        // A hard disk with hundreds of tiny requests in line does not move much either, and has a moment with nothing to do.
+        (disk.Moved5mMBPerSec, disk.Requests5mPerSec, disk.RequestsPerSec) = (0.4, 94, 3.8);
         Assert.Contains("has been overloaded", Of(Evaluate(new Window(), now), "disk-busy", "D:")!.Title);
     }
 

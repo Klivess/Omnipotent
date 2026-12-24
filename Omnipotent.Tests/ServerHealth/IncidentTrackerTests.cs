@@ -675,7 +675,7 @@ public sealed class IncidentTrackerTests : IDisposable
         long drive = now;
         Rounds(tracker, Hour, Space(3));
 
-        string[] Kinds(long from, long to) => tracker.Between(from, to).Select(incident => incident.Kind).ToArray();
+        string[] Kinds(long from, long to) => tracker.Between(from, to).Found.Select(incident => incident.Kind).ToArray();
         Assert.Equal(new[] { "disk-space", "memory", "cpu" }, Kinds(cpu, now));
         // One that ends or begins in it is in it, and what is still going on touches every time since it began.
         Assert.Equal(new[] { "cpu" }, Kinds(cpu + 59 * Minute, memory - 10 * Minute));

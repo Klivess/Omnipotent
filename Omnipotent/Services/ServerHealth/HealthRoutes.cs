@@ -37,9 +37,16 @@ namespace Omnipotent.Services.ServerHealth
             await Add("/serverhealth/incidents", req =>
             {
                 int days = int.TryParse(req.userParameters["days"], NumberStyles.Integer, CultureInfo.InvariantCulture, out int asked) ? Math.Clamp(asked, 1, 730) : 30;
-                return new { incidents = service.Incidents?.Recent(days, 500) ?? new List<Incident>(), sinceMs = service.History?.SinceMs };
+                var (incidents, unread) = service.Incidents?.LastDays(days, 500) ?? (new List<Incident>(), null);
+                service.History?.NoteRead(HealthHistory.WhatWentWrong, $"the last {days} days", unread);
+                // A list with only what memory has would read as if nothing had happened before.
+                if (unread != null) throw new UnreadException();
+                return new { incidents, sinceMs = service.History?.SinceMs };
             });
         }
+
+        /// <summary>It is logged once, with the other parts of the file that cannot be read. The page asks again every few seconds.</summary>
+        private sealed class UnreadException : Exception;
 
         private async Task Add(string path, Func<KliveAPI.KliveAPI.UserRequest, object> read)
         {
@@ -53,7 +60,7 @@ namespace Omnipotent.Services.ServerHealth
                 }
                 catch (Exception ex)
                 {
-                    await service.ServiceLogError(ex, $"Server Health could not answer {path}.");
+                    if (ex is not UnreadException) await service.ServiceLogError(ex, $"Server Health could not answer {path}.");
                     await req.ReturnResponse(JsonConvert.SerializeObject(new { error = "The reading could not be prepared. The service log has the reason." }), code: HttpStatusCode.InternalServerError);
                 }
             }

@@ -158,6 +158,25 @@ namespace Omnipotent.Tests.ServerHealth
         }
 
         [Fact]
+        public void ADiskThatHangsOverAndOver_IsSilentMostOfTheTime()
+        {
+            var disk = new MadeUpDisk();
+            DiskNow reading = new();
+            for (int minute = 0; minute < 6; minute++)
+            {
+                disk.Look(100, 0, 0, waiting: 32, looks: 11);
+                reading = disk.Look(100, 782, 2255, mbPerSec: 0.6);
+            }
+            Assert.Equal(100 * 11 / 12.0, reading.Silent5mPct!.Value, 6);
+            Assert.True(reading.Requests5mPerSec > 10 && reading.Wait5mMs > 1000);
+            // One request every five seconds is no answer either.
+            Assert.Equal(100, new MadeUpDisk().Look(100, 1, 5000, waiting: 4, looks: 60).Silent5mPct!.Value, 6);
+            // Nothing to do is not silence, and neither is a line of requests that is being worked off.
+            Assert.Equal(0, new MadeUpDisk().Look(0, 0, 0, looks: 60).Silent5mPct!.Value);
+            Assert.Equal(0, new MadeUpDisk().Look(100, 500, 1200, waiting: 120, looks: 60).Silent5mPct!.Value);
+        }
+
+        [Fact]
         public void FiveMinutesOfADisk_AreKnownOnceFourOfThemAreThere()
         {
             var disk = new MadeUpDisk();
@@ -165,6 +184,7 @@ namespace Omnipotent.Tests.ServerHealth
             Assert.Equal((null, null, null), (early.Busy5mPct, early.Wait5mMs, early.Moved5mMBPerSec));
             var known = disk.Look(100, 50, 200, mbPerSec: 30);
             Assert.Equal((100, 200, 30), (known.Busy5mPct!.Value, known.Wait5mMs!.Value, known.Moved5mMBPerSec!.Value));
+            Assert.Equal(known.RequestsPerSec, known.Requests5mPerSec!.Value, 6);
             // After five other minutes nothing is left of these.
             var later = disk.Look(20, 500, 4, mbPerSec: 10, looks: 60);
             Assert.Equal((20, 4, 10), (Math.Round(later.Busy5mPct!.Value, 6), later.Wait5mMs!.Value, Math.Round(later.Moved5mMBPerSec!.Value, 6)));

@@ -72,16 +72,31 @@ namespace Omnipotent.Services.ServerHealth
         /// <summary>Why the last save failed, or null when it did not.</summary>
         public string? LastError { get; private set; }
 
-        /// <summary>What of the file could not be read, and why, in full sentences. It stands until the same can be read,
-        /// however well saving goes: that touches other parts of the file.</summary>
-        public string? LastReadError
+        /// <summary>What of the file could not be read, and why, in full sentences. Each stands until the same can be read or
+        /// there is a new file, however well saving goes: that touches other parts of the file.</summary>
+        public string[] ReadErrors
         {
-            get { lock (readErrors) return readErrors.Count > 0 ? string.Join(" ", readErrors.Values.Distinct()) : null; }
+            get { lock (readErrors) return readErrors.Values.Distinct().ToArray(); }
         }
         private readonly Dictionary<(string What, string Range), string> readErrors = new();
+        private readonly List<string> newReadErrors = new();
 
-        /// <summary>Every incident that touches the time between the two, newest first. Without it only those in the file are known.</summary>
-        public Func<long, long, IReadOnlyList<Incident>>? IncidentsBetween { get; set; }
+        /// <summary>Those that came up since this was last asked, also when the same could be read again since.</summary>
+        public string[] TakeNewReadErrors()
+        {
+            lock (readErrors)
+            {
+                var taken = newReadErrors.ToArray();
+                newReadErrors.Clear();
+                return taken;
+            }
+        }
+        /// <summary>The damaged file the errors about reading were last cleared for.</summary>
+        private string? forgotten;
+
+        /// <summary>Every incident that touches the time between the two, newest first, and why some may be missing. Without it
+        /// only those in the file are known.</summary>
+        public Func<long, long, (List<Incident> Found, string? Unread)>? IncidentsBetween { get; set; }
         public IHealthWindow Window { get; }
 
         /// <param name="store">Null keeps a day in memory and nothing longer.</param>
@@ -91,6 +106,7 @@ namespace Omnipotent.Services.ServerHealth
             this.stepSeconds = Math.Max(1, stepSeconds);
             this.nowMs = nowMs;
             names = store?.Names ?? new UsageNames();
+            forgotten = store?.SetAside;
             Window = new LiveWindow(this);
             ranges = Ranges(this.stepSeconds);
             createdMs = lastMinuteTs = nowMs();
@@ -359,6 +375,7 @@ namespace Omnipotent.Services.ServerHealth
                     store.Prune(now);
                 }
                 LastError = null;
+                ForgetTheOldFile();
             }
             catch (Exception ex)
             {
@@ -405,6 +422,7 @@ namespace Omnipotent.Services.ServerHealth
             {
                 if (!store.TryStartAfresh()) return;
                 LastError = $"The history file was damaged. It was kept as {Path.GetFileName(store.SetAside)} and a new one was started.";
+                ForgetTheOldFile();
                 lock (gate)
                 {
                     before = null;
@@ -416,6 +434,18 @@ namespace Omnipotent.Services.ServerHealth
             {
                 LastError = store.SetAside == setAside ? Reason(ex)
                     : $"The history file was damaged. It was kept as {Path.GetFileName(store.SetAside)}, and a new one could not be started yet: {Reason(ex)}";
+            }
+        }
+
+        /// <summary>What could not be read of a file that was set aside says nothing about the one in its place.</summary>
+        private void ForgetTheOldFile()
+        {
+            if (store!.SetAside == forgotten) return;
+            forgotten = store.SetAside;
+            lock (readErrors)
+            {
+                readErrors.Clear();
+                newReadErrors.Clear();
             }
         }
 
@@ -592,8 +622,14 @@ namespace Omnipotent.Services.ServerHealth
             lock (gate) report.Starts = starts.Where(start => start >= first && start <= now).ToArray();
             FromFile("The list of starts", file => report.Starts = report.Starts.Concat(file.ReadStarts(first, now)).Distinct().Order().ToArray(), range.Name);
 
-            var incidents = IncidentsBetween?.Invoke(first, now) ?? [];
-            if (IncidentsBetween == null) FromFile("The list of what went wrong", file => incidents = file.ReadIncidents(first, now, int.MaxValue).Select(row => row.Incident).ToList(), range.Name);
+            List<Incident> incidents = [];
+            if (IncidentsBetween == null) FromFile(WhatWentWrong, file => incidents = file.ReadIncidents(first, now, int.MaxValue).Select(row => row.Incident).ToList(), range.Name);
+            else
+            {
+                (incidents, string? unread) = IncidentsBetween(first, now);
+                NoteRead(WhatWentWrong, range.Name, unread);
+                report.IncidentsUnread = unread != null;
+            }
             (report.Incidents, report.IncidentsFromMs) = MostTelling(incidents, first, now);
             return report;
         }
@@ -740,21 +776,30 @@ namespace Omnipotent.Services.ServerHealth
             }, range.Name);
         }
 
+        internal const string WhatWentWrong = "The list of what went wrong";
         private const string EachMinute = "The figures of each minute", EachFiveMinutes = "Who used the server in every five minutes";
 
         /// <summary>A file that cannot be read leaves what memory has, and what was read of it until then.</summary>
-        /// <param name="what">Begins the sentence in <see cref="LastReadError"/>.</param>
+        /// <param name="what">Begins the sentence in <see cref="ReadErrors"/>.</param>
         /// <param name="range">A shorter one that can be read says nothing about a longer one.</param>
         private void FromFile(string what, Action<HealthStore> read, string range = "")
         {
             if (store == null) return;
             string? error = null;
             try { read(store); }
-            catch (Exception ex) { error = $"{what} could not be read: {Reason(ex)}"; }
+            catch (Exception ex) { error = Reason(ex); }
+            NoteRead(what, range, error);
+        }
+
+        /// <param name="error">Why it could not be read, or null when it could.</param>
+        internal void NoteRead(string what, string range, string? error)
+        {
             lock (readErrors)
             {
-                if (error == null) readErrors.Remove((what, range));
-                else readErrors[(what, range)] = error;
+                if (error == null) { readErrors.Remove((what, range)); return; }
+                string says = $"{what} could not be read: {error}";
+                if (readErrors.GetValueOrDefault((what, range)) != says && !newReadErrors.Contains(says)) newReadErrors.Add(says);
+                readErrors[(what, range)] = says;
             }
         }
 

@@ -50,7 +50,7 @@ lower mark at which the problem counts as over, so a value that hovers around th
 | Memory | under 8% free for 3 min | under 4% free | over 12% free |
 | Memory and page file taken | 90% for 3 min of all Windows can hand out once the page file has grown as far as it may | 96% | under 85% |
 | Garbage collection | stopped 10% of the time, or 40 full collections a minute, for 5 min | stopped 25% of the time | under 5% and under 25 a minute |
-| Disk overloaded (each by its own figures; USB sticks and memory cards are not judged) | 90% busy with waits of 25 ms, for 5 min | waits of 100 ms; or it hardly answers: waits of 1 s while next to nothing is read or written | under 60% busy |
+| Disk overloaded (each by its own figures; USB sticks and memory cards are not judged) | 90% busy with waits of 25 ms, for 5 min | waits of 100 ms; or it hardly answers: waits of 1 s while next to nothing is read or written, or next to no request finished for half of the time | under 60% busy |
 | Drive almost full | under 10% and under 50 GB free, or full within 14 days | under 4% or 5 GB free, or full within 3 days | over 12% or 60 GB free, and not full within 21 days |
 | Disk health | what the disk itself reports, or 90% worn | the disk says it is failing | the report is clean |
 | Disk too hot | its own limit (when it gives none: 70 °C for an SSD, 60 °C for a hard disk), or the alarm an NVMe disk raises itself | | 5 °C under the limit and the alarm off |
@@ -70,16 +70,15 @@ the time it really began.
 
 ### Messages
 
-Discord is told only about what can lose data or stop the server and needs a person: a disk that is failing, too hot or hardly answers, a drive about to
-be full, memory running out, a power cut or blue screen. A full processor or a busy garbage collector is never a message.
-It is on the page.
+Discord is told only about what can lose data or stop the server and needs a person: a disk that is failing, too hot or
+hardly answers, a drive about to be full, memory running out, a power cut or blue screen. A full processor or a busy
+garbage collector is never a message. It is on the page.
 
 - **Memory** is told when under 4% has been free for 15 minutes, or at once when 96% of memory and the
-  largest page file there can be is taken.
-  The two are one message.
+  largest page file there can be is taken. The two are one message.
 - **Once each.** The same problem is told again only when it becomes more serious or clearly worse (a quarter of the room
-  that was left, 5 °C hotter, ten times the errors on a disk), or when it is new again after three days. For a drive that was fine in between, one day.
-  The same error on a second disk is a problem of its own.
+  that was left, 5 °C hotter, ten times the errors on a disk), or when it is new again after three days. For a drive that
+  was fine in between, one day. The same error on a second disk is a problem of its own.
 - **A crash** is told once, with its time, for up to a day after the server is back.
 - **When Discord does not take it,** it is tried again after 1, 5 and 15 minutes, then every hour.
 
@@ -93,7 +92,7 @@ All `GET`, all need `system.health.view`. Times are Unix milliseconds. A value t
 | `/serverhealth/history?range=1h\|6h\|24h\|7d\|30d\|1y` | averages and peaks, who used the processor, starts, incidents | 5 s to 1 h |
 | `/serverhealth/hardware` | disk health, memory modules, temperatures, crashes, pending restart, and what is not known | 30 min |
 | `/serverhealth/storage` | free space with history and forecast, size of each service's folder | 1 min, folders once a day |
-| `/serverhealth/incidents?days=1..730` | what went wrong and who was behind it | 15 s |
+| `/serverhealth/incidents?days=1..730` | what went wrong and who was behind it; an error when the file cannot be read, never a short list | 15 s |
 
 ## Where it is kept
 
