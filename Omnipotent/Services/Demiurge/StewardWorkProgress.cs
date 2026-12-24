@@ -38,12 +38,46 @@ public static class StewardWorkProgress
     }
 
     public static bool RecordIfNovel(StewardRuntimeStateStore runtime, string stewardID, string actorID,
-        string toolName, string normalizedArgumentsJson, CommanderToolResult result)
+        string toolName, string normalizedArgumentsJson, CommanderToolResult result) =>
+        SuccessOf(actorID, toolName, normalizedArgumentsJson, result) is { } success
+            && runtime.TryRecordNovelSuccessfulAction(stewardID, actorID, success).Applied;
+
+    /// <summary>
+    /// <see cref="RecordIfNovel"/> and the durable attempt ledger in one save of the runtime state.
+    /// <paramref name="attemptSummary"/> null leaves the ledger alone; <paramref name="attemptOutcome"/> is the
+    /// text the ledger keeps. The warning is for an intent that failed again after failing repeatedly. The
+    /// ledger is advisory: no failure in it costs the success or reaches the caller.
+    /// </summary>
+    public static (bool Novel, string? RepeatWarning) RecordOutcome(StewardRuntimeStateStore runtime, string stewardID,
+        string actorID, string toolName, string normalizedArgumentsJson, CommanderToolResult result,
+        string? attemptSummary, string? attemptOutcome, string? wakeID)
     {
-        if (!result.Succeeded) return false;
-        if (!IsProductiveResult(result.ResultText, result.ArtifactIDs)) return false;
+        StewardToolAttempt? attempt = null;
+        try
+        {
+            if (attemptSummary != null)
+                attempt = new(StewardAttemptKey.For(toolName, normalizedArgumentsJson), toolName, attemptSummary,
+                    result.Succeeded, attemptOutcome, wakeID, actorID);
+        }
+        catch { }
+        var (novel, previous) = runtime.RecordToolOutcome(stewardID, actorID,
+            SuccessOf(actorID, toolName, normalizedArgumentsJson, result), attempt);
+        try
+        {
+            return (novel, StewardAttemptWarning.ShouldWarn(previous, result.Succeeded, toolName)
+                ? StewardAttemptWarning.Render(previous!) : null);
+        }
+        catch { return (novel, null); }
+    }
+
+    /// <summary>The record of a successful, productive result; null for any other.</summary>
+    private static StewardActionCheckpoint? SuccessOf(string actorID, string toolName, string normalizedArgumentsJson,
+        CommanderToolResult result)
+    {
+        if (!result.Succeeded) return null;
+        if (!IsProductiveResult(result.ResultText, result.ArtifactIDs)) return null;
         string fingerprint = Fingerprint(toolName, normalizedArgumentsJson, result.ResultText, result.ArtifactIDs);
-        var action = new StewardActionCheckpoint
+        return new StewardActionCheckpoint
         {
             ActionID = fingerprint,
             Kind = "tool-result",
@@ -57,7 +91,6 @@ public static class StewardWorkProgress
                 Reference = id,
             }).ToList(),
         };
-        return runtime.TryRecordNovelSuccessfulAction(stewardID, actorID, action).Applied;
     }
 
     private static string Clip(string text, int max) =>
