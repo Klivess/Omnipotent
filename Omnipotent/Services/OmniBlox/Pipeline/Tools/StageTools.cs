@@ -161,6 +161,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                     byte[] png = ctx.Marketing.MakeIcon(Spec(args, 1024, 1024));
                     string path = Path.Combine(ctx.Store.MediaDirectory(gameId), "icon.png");
                     OmniBloxStore.WriteAtomic(path, png);
+                    ctx.Store.ReadIconVersion(gameId);
                     ctx.Update(gameId, g => g.Store.IconFile = "icon.png");
                     return ToolResult.WithImages("Icon saved. Look at it: is the headline crisp and the focal point clear at phone size? Remake it if not.", new[] { png });
                 });

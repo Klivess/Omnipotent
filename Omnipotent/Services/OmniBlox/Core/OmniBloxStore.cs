@@ -122,6 +122,40 @@ namespace Omnipotent.Services.OmniBlox.Core
         public string WorkspaceDirectory(string gameId) => Path.Combine(GameDirectory(gameId), "workspace");
         public string BuildDirectory(string gameId) => Path.Combine(GameDirectory(gameId), "build");
         public string MediaDirectory(string gameId) => Path.Combine(GameDirectory(gameId), "media");
+        // The icon's version by game id ("" = no file). The source of truth is the file; its only writer here is make_icon,
+        // which reads the version again after writing, as does every read of the game's page: that one also catches a file
+        // changed by hand or restored. In memory only, so a restart starts from the files.
+        private readonly Dictionary<string, string> iconVersions = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// What changes only when <paramref name="file"/> is written again (its write time and size), for the address the
+        /// site keeps a copy under; null when there is no such file.
+        /// </summary>
+        public string? MediaVersion(string gameId, string file)
+        {
+            var info = new FileInfo(Path.Combine(MediaDirectory(gameId), file));
+            return info.Exists ? $"{info.LastWriteTimeUtc.Ticks:x}-{info.Length:x}" : null;
+        }
+
+        /// <summary>The icon's <see cref="MediaVersion"/>, from memory: the overview is polled for every game.</summary>
+        public string? IconVersion(string gameId)
+        {
+            lock (iconVersions)
+                return iconVersions.TryGetValue(gameId, out var known) ? (known.Length > 0 ? known : null) : ReadIconVersion(gameId);
+        }
+
+        /// <summary>Reads the icon's version from its file again.</summary>
+        public string? ReadIconVersion(string gameId)
+        {
+            // Read and kept under one lock, so an older reading never replaces a newer one.
+            lock (iconVersions)
+            {
+                string? version = MediaVersion(gameId, "icon.png");
+                iconVersions[gameId] = version ?? "";
+                return version;
+            }
+        }
+
         private string StudioPath => Path.Combine(Root, "studio.json");
         private string PlaybookPath => Path.Combine(Root, "playbook.json");
         private string EventsPath => Path.Combine(Root, "events.jsonl");

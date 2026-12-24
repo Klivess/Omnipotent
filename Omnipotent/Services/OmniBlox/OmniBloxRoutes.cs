@@ -272,7 +272,7 @@ namespace Omnipotent.Services.OmniBlox
             if (!File.Exists(path)) throw NotFound("Not made yet.");
             string type = file.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase) ? "video/mp4" : "image/png";
             var headers = new NameValueCollection { ["Content-Disposition"] = $"inline; filename=\"{game.GameId}-{file}\"" };
-            // The site versions these URLs (v = the game's last update), so a versioned copy can be reused.
+            // The site versions these URLs (v = the file's version), so a versioned copy can be reused.
             await req.ReturnFileResponse(path, type, Query(req, "v").Length > 0 ? ImmutableImageCaching : RevalidateCaching, headers);
         }
 
