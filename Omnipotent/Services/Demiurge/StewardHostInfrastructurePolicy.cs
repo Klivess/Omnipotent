@@ -171,8 +171,9 @@ public static class StewardHostInfrastructurePolicy
                "Steward and are owned by Omnipotent's supervised desktop recovery. An agent-run repair on 2026-09-18 " +
                "(wsl --update, a WSL package the host could not run, and a Docker Desktop reset) took every Steward's " +
                "computer offline for five days. Read-only diagnostics (docker ps/info/logs, wsl --status, wsl -l -v, " +
-               "Get-Process) remain allowed in run_powershell/run_bash. Use ensure_desktop_ready to run the supervised " +
-               "recovery, and report anything it cannot fix to Klives. If this was meant for another machine, such as a server " +
+               "Get-Process) remain allowed in run_powershell/run_bash. Your own computer you restart with desktop op=restart " +
+               "(what=browser or what=computer), without asking anyone. Use ensure_desktop_ready to run the supervised " +
+               "recovery, and report anything neither can fix to Klives. If this was meant for another machine, such as a server " +
                "you rent, nothing is wrong with it: run it from your own desktop with computer_terminal.";
     }
 

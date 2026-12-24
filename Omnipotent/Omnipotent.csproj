@@ -122,10 +122,6 @@
 		<EmbeddedResource Include="Services\OmniBlox\LocalEngine\engine.luau" LogicalName="OmniBloxLocalEngine/engine.luau" />
 	</ItemGroup>
 
-	<ItemGroup>
-	  <ProjectReference Include="..\KliveLink\KliveLink.Contracts\KliveLink.Contracts.csproj" />
-	</ItemGroup>
-
 	<!-- Two builds of BouncyCastle arrive with other packages and declare the same types. The old one (for Certes)
 	     goes behind an alias, so code here can name the types MimeKit uses. -->
 	<Target Name="AliasOldBouncyCastle" AfterTargets="ResolveAssemblyReferences">

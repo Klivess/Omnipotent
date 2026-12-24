@@ -196,6 +196,8 @@ namespace Omnipotent.Data_Handling
             public static string DemiurgeVaultsDirectory => $"{DemiurgeDirectory}/Vaults";
             public static string DemiurgeStimulusDirectory => $"{DemiurgeDirectory}/Stimulus";
             public static string DemiurgeContainersFile => $"{DemiurgeDirectory}/containers.json";
+            /// <summary>The last picture of every agent computer, one JPEG per container ID.</summary>
+            public static string DemiurgeScreensDirectory => $"{DemiurgeDirectory}/Screens";
             public static string DemiurgeVolumesDirectory => $"{DemiurgeDirectory}/Volumes";
             public static string DemiurgeFileMetadataDirectory => $"{DemiurgeDirectory}/FileMetadata";
             public static string DemiurgeFileMetadataDatabase => $"{DemiurgeFileMetadataDirectory}/steward-files.db";

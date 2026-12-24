@@ -1,3 +1,57 @@
+# Agent computers: a dead browser starts again, and agents restart their own — 24 December 2026
+
+## What was failing
+
+- **A browser that died could never start again.** The computer's start-up script ended by becoming x11vnc, so x11vnc was
+  process 1. Process 1 has to collect every program whose parent has gone, and x11vnc does not. A dead Chromium stayed in
+  the process table (state Z), `pgrep` and the control program counted it as running, and every start ended with "Chromium
+  still owns the profile after TERM/KILL". Only restarting the whole computer cleared it.
+- **A computer whose ports had changed kept its old ones in the record.** The check each minute skipped a computer that was
+  running and recorded as awake, without comparing ports. Until the next full pass its agent had no screen.
+- **An agent could not restart its own browser or computer.** Only Klives could, so a Commander asked him and waited. The
+  request stayed open after the computer had come back.
+
+## What it does now
+
+- **The start-up script stays process 1** and collects what ends. A computer gets it the next time it wakes or restarts.
+- **"Is it running" leaves out programs that have ended** (`ContainerOrchestrator.AliveShellFunction`, and `running_command`
+  in `browser-service.py`). The browser start uses it too, so it works on computers that still have the old script.
+- **The check each minute compares ports** and reads them again when they differ, without restarting the computer.
+- **`desktop op=restart`** (`what=browser` or `what=computer`) restarts the agent's own. It is refused while another agent is
+  using a shared computer. Restarting the browser also closes Firefox.
+- **A request to Klives that only asks for such a restart** is answered with that tool, unless a restart was tried within the
+  last hour. One that is already open is taken back once the computer works.
+
+# Agent computers: a picture the moment you look — 24 December 2026
+
+## What was failing
+
+- **The live view had one source, VNC.** It shows nothing until a handshake and one full 8.3 MB picture are through. A
+  connection that was too slow for its time limit was thrown away and begun again. Agents already fell back to the
+  control program's picture; the live view did not.
+- **No picture was kept**, so every tile and every opened computer began with nothing.
+- **Viewers who had left were not noticed** while no picture came. A blank tile tried again every 15 seconds and left a
+  stream behind for up to 90 seconds each time, all waiting for the same connection.
+- The page said "Watching live" before there was a picture.
+
+## What it does now
+
+- **The last picture is sent first** (`ScreenStream`, `LastPictures`), with the time it was taken. A picture of every running
+  computer is taken each minute through the control program and kept in `Demiurge/Screens`, so it survives a restart.
+- **The live picture comes from whichever answers first**, VNC or the control program. All viewers of a computer share one
+  VNC attempt.
+- **A sleeping computer shows what it last had on its screen.** Looking does not wake it; once it wakes, the stream goes live.
+- **The website says what it shows**: how old a picture is, and "Watching live" only when it is. Clicks and keys go nowhere
+  until the picture is live.
+- Before a picture whose kind differs from the last, the stream sends a text note: `{"live":true}` or
+  `{"live":false,"takenAt":…,"asleep":…}`. An older website ignores it.
+
+## Checked on 24 December 2026 (Klives' PC, not the server)
+
+`MeasureFirstPictures` (`DEMIURGE_MEASURE_SCREENS=1`), one real computer: a stored picture after 0.000–0.004 s. The live one
+after 0.02–0.18 s while awake; just woken, 1.1 s with two processors and 3.0 s with a fifth of one, where VNC took 1.6 s and
+5.3 s. The log line "live view had its first live picture after" gives the same figure on the server.
+
 # Agent computers: Docker that goes down comes back — 23 December 2026
 
 ## What was failing

@@ -43,8 +43,8 @@ namespace Omnipotent.Services.ServerHealth.Probes
         /// </summary>
         internal sealed class FiveMinutes
         {
-            private const double Span = 300, Enough = 240, LongestLook = 60;
-            private readonly record struct Look(double Seconds, double BusyPct, double MB, double Finished, double TookMs);
+            private const double Span = 300, Enough = 240, LongestLook = 60, SilentBelowPerSec = 1;
+            private readonly record struct Look(double Seconds, double BusyPct, double MB, double Finished, double TookMs, bool Silent);
 
             private readonly Queue<Look> looks = new();
             private double seconds;
@@ -63,7 +63,7 @@ namespace Omnipotent.Services.ServerHealth.Probes
                     return;
                 }
                 var (reads, readMs, writes, writeMs) = Finished(before, now);
-                looks.Enqueue(new Look(beat, into.BusyPct, (into.ReadMBPerSec + into.WriteMBPerSec) * beat, reads + writes, readMs + writeMs));
+                looks.Enqueue(new Look(beat, into.BusyPct, (into.ReadMBPerSec + into.WriteMBPerSec) * beat, reads + writes, readMs + writeMs, now.Queue > 0 && reads + writes < beat * SilentBelowPerSec));
                 seconds += beat;
                 while (looks.Count > 1 && seconds - looks.Peek().Seconds >= Span) seconds -= looks.Dequeue().Seconds;
                 waitedMs = reads + writes > 0 ? 0 : waitedMs + Math.Max(0, before.Queue) * beat * 1000;
@@ -73,6 +73,8 @@ namespace Omnipotent.Services.ServerHealth.Probes
                 double requests = looks.Sum(look => look.Finished) + (waitedMs > 0 ? Math.Max(1, now.Queue) : 0);
                 into.Busy5mPct = busy;
                 into.Moved5mMBPerSec = looks.Sum(look => look.MB) / seconds;
+                into.Requests5mPerSec = looks.Sum(look => look.Finished) / seconds;
+                into.Silent5mPct = 100 * looks.Where(look => look.Silent).Sum(look => look.Seconds) / seconds;
                 into.Wait5mMs = AreEnough(requests, busy, seconds) ? (looks.Sum(look => look.TookMs) + waitedMs) / requests : null;
             }
         }

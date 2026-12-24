@@ -217,6 +217,8 @@ namespace Omnipotent.Services.Demiurge.Containers
                 new(false, text) { FailureKind = kind };
         }
 
+        private readonly Action<byte[]>? pictureTaken;
+
         public ContainerToolAdapter(VncTransport transport, string containerID, string? agentID,
             SemaphoreSlim actionGate, InputLockCoordinator? inputLock = null,
             Func<ContainerDesktopControlCommand, string?, CancellationToken, Task>? dockerControlAsync = null,
@@ -225,8 +227,9 @@ namespace Omnipotent.Services.Demiurge.Containers
             Func<string, CancellationToken, Task<string>>? takeBrowserSessionAsync = null,
             int actionSettleMs = 350, int typingDelayMs = 18, TimeSpan? visualGateWait = null,
             int browserServiceHostPort = 0, string browserServiceHost = "127.0.0.1",
-            int desktopWidth = 0, int desktopHeight = 0)
+            int desktopWidth = 0, int desktopHeight = 0, Action<byte[]>? pictureTaken = null)
         {
+            this.pictureTaken = pictureTaken;
             browserService = new BrowserServiceClient(browserServiceHost, browserServiceHostPort, containerID);
             daemon = new ComputerDaemonClient(browserServiceHost, browserServiceHostPort, containerID);
             fallbackWidth = desktopWidth;
@@ -2602,6 +2605,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 frameState.Height = frame.height;
                 frameState.CapturedUtc = DateTime.UtcNow;
             }
+            pictureTaken?.Invoke(jpeg);
             return (jpeg, frame.width, frame.height);
         }
 

@@ -273,7 +273,7 @@ namespace Omnipotent.Services.ServerHealth
         private void ApplyRulesAndSave(CancellationToken stopping)
         {
             var sinceSave = Stopwatch.StartNew();
-            string? lastFailure = null, lastSaveError = null, lastReadError = null;
+            string? lastFailure = null, lastSaveError = null;
             while (!stopping.WaitHandle.WaitOne(TimeSpan.FromSeconds(RulesEverySeconds)))
             {
                 try
@@ -288,8 +288,8 @@ namespace Omnipotent.Services.ServerHealth
                         history.Flush();
                         if (history.LastError != lastSaveError && (lastSaveError = history.LastError) != null)
                             _ = ServiceLogError($"Server Health could not save its history: {lastSaveError}");
-                        if (history.LastReadError != lastReadError && (lastReadError = history.LastReadError) != null)
-                            _ = ServiceLogError($"Server Health cannot show all of its history. {lastReadError}");
+                        if (history.TakeNewReadErrors() is { Length: > 0 } unread)
+                            _ = ServiceLogError($"Server Health cannot show all of its history. {string.Join(" ", unread)}");
                     }
 
                     if (now is not { } look) continue;

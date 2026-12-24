@@ -36,7 +36,7 @@ namespace Omnipotent.Services.ServerHealth
         private const double DiskBusyWarnPct = 90, DiskBusyOkPct = 60, DiskSlowMs = 25, DiskVerySlowMs = 100;
         /// <summary>A disk that lets everyone wait this long and moves next to nothing is not overloaded but failing. One kept busy
         /// with tiny requests does not move much either, but it still answers dozens of them a second.</summary>
-        private const double DiskFailingMs = 1000, DiskFailingMBPerSec = 0.5, DiskFailingRequestsPerSec = 10;
+        private const double DiskFailingMs = 1000, DiskFailingMBPerSec = 0.5, DiskFailingRequestsPerSec = 10, DiskSilentPct = 50;
         /// <summary>A program is only named for a slow disk when it moves at least this share of the traffic, and this
         /// many times what the next one does. It is what it moved at the last look, so it is not called the cause.</summary>
         private const double DiskBlamePct = 50, DiskBlameTimes = 2;
@@ -387,23 +387,29 @@ namespace Omnipotent.Services.ServerHealth
             {
                 string subject = DiskSubject(disk.Drives, disk.Name, disk.Index);
                 fine.Add((subject, disk.Busy5mPct < DiskBusyOkPct));
-                if (disk.Busy5mPct is not { } busy || busy < DiskBusyWarnPct || disk.Wait5mMs is not { } wait || wait < DiskSlowMs) continue;
-                bool failing = wait >= DiskFailingMs && disk.Moved5mMBPerSec < DiskFailingMBPerSec && disk.RequestsPerSec < DiskFailingRequestsPerSec;
-                var finding = failing ? HardlyAnswers(disk, wait) : Overloaded(x, disk, busy, wait);
+                if (disk.Busy5mPct is not { } busy || busy < DiskBusyWarnPct) continue;
+                // A disk that hangs, comes back and hangs again does thousands of quick requests in between. On average nothing is wrong with it.
+                bool silent = disk.Silent5mPct >= DiskSilentPct;
+                double? wait = disk.Wait5mMs;
+                if (!silent && !(wait >= DiskSlowMs)) continue;
+                bool failing = silent || wait >= DiskFailingMs && disk.Moved5mMBPerSec < DiskFailingMBPerSec && disk.Requests5mPerSec < DiskFailingRequestsPerSec;
+                var finding = failing ? HardlyAnswers(disk, silent) : Overloaded(x, disk, busy, wait!.Value);
                 finding.Subject = subject;
-                finding.Value = Math.Round(wait, 1);
+                finding.Value = wait is { } ms ? Math.Round(ms, 1) : null;
                 finding.Unit = "ms";
                 found.Add(finding);
             }
             OkWhereAllAreFine(found, "disk-busy", fine);
         }
 
-        private static Finding HardlyAnswers(DiskNow disk, double wait) => new()
+        private static Finding HardlyAnswers(DiskNow disk, bool silent) => new()
         {
             Kind = "disk-busy",
             Tone = HealthTone.Crit,
-            Title = $"{DiskAtStart(disk.Drives, disk.Name)} has hardly answered {For("disk-busy")}",
-            Detail = $"Each request waited {Ms(wait)} on average, where under {DiskSlowMs:0} ms is normal, and next to nothing was read or written in that time. That is not too much work: most likely the disk, its cable or its connection is failing.",
+            // Without a length of time: the incident may have begun as an overloaded disk, hours ago.
+            Title = $"{DiskAtStart(disk.Drives, disk.Name)} hardly answers",
+            Detail = (silent ? $"For {Pct(disk.Silent5mPct!.Value)} of the time requests waited and next to none was finished."
+                : $"Each request waited {Ms(disk.Wait5mMs!.Value)} on average, where under {DiskSlowMs:0} ms is normal, and next to nothing was read or written in that time.") + " That is not too much work: most likely the disk, its cable or its connection is failing.",
             Advice = $"First copy what matters on {(disk.Drives.Length > 0 ? Join(disk.Drives) : "it")} to somewhere else. Then check this disk's cable and its health.",
             Urgent = true,
         };
@@ -415,17 +421,16 @@ namespace Omnipotent.Services.ServerHealth
             var programs = x.Now.Consumers.Where(c => c.IoMBPerSec > 0).OrderByDescending(c => c.IoMBPerSec).ToList();
             var causes = new List<IncidentCause>();
             string who = "", blame = "No other program stood out, so it was either Omnipotent or many small ones together.";
-            if (traffic > 0 && programs.Count > 0 && 100 * programs[0].IoMBPerSec!.Value / traffic >= DiskBlamePct
+            // What a program moves is known for all disks together, so it says something only about the disk that had most of it.
+            if (!(traffic > 0)) blame = "Hardly anything was read or written at that moment, so who keeps it busy is not known.";
+            else if (100 * Moved(disk) / traffic < DiskBlamePct)
+                blame = "Most of what was read and written then was on another disk, so who keeps this one busy is not known.";
+            else if (programs.Count > 0 && 100 * programs[0].IoMBPerSec!.Value / traffic >= DiskBlamePct
                 && (programs.Count == 1 || programs[0].IoMBPerSec >= DiskBlameTimes * programs[1].IoMBPerSec))
             {
-                // What a program moves is known for all disks together, so it is only named for the one that had most of it.
-                if (100 * Moved(disk) / traffic >= DiskBlamePct)
-                {
-                    causes.Add(Cause(programs[0], Math.Min(100, 100 * programs[0].IoMBPerSec!.Value / traffic), null));
-                    who = $", with {InSentence(causes[0])} moving the most";
-                    blame = $"Of all programs {InSentence(causes[0])} moved by far the most then: {Rate(programs[0].IoMBPerSec!.Value)}, over all disks and the network.";
-                }
-                else blame = "Most of what was read and written then was on another disk, so who keeps this one busy is not known.";
+                causes.Add(Cause(programs[0], Math.Min(100, 100 * programs[0].IoMBPerSec!.Value / traffic), null));
+                who = $", with {InSentence(causes[0])} moving the most";
+                blame = $"Of all programs {InSentence(causes[0])} moved by far the most then: {Rate(programs[0].IoMBPerSec!.Value)}, over all disks and the network.";
             }
             return new Finding
             {
@@ -797,14 +802,15 @@ namespace Omnipotent.Services.ServerHealth
             return over ? InThePast(title) : title;
         }
 
-        private static readonly Regex FirstVerb = new(@"\b(has been|have been|has hardly|is|are|will be)\b", RegexOptions.CultureInvariant);
+        private static readonly Regex FirstVerb = new(@"\b(has been|have been|has hardly|hardly answers|is|are|will be)\b", RegexOptions.CultureInvariant);
 
         /// <summary>"has been full" while it lasts, "was full" once it is over. The verb always comes before any name.</summary>
         internal static string InThePast(string title) => FirstVerb.Replace(title, verb => verb.Value switch
         {
             "have been" or "are" => "were",
             "will be" => "was going to be",
-            "has hardly" => "hardly",
+            "hardly answers" => "hardly answered",
+            "has hardly" => "hardly",   // as saved by the first version
             _ => "was",
         }, 1);
 

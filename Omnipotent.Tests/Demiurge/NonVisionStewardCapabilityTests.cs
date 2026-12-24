@@ -158,6 +158,7 @@ public class NonVisionStewardCapabilityTests
         var centrallyDispatched = new HashSet<string>(StringComparer.Ordinal)
         {
             "ensure_desktop_ready",
+            "computer_restart",
             "computer_confirm_action",
             "computer_confirm_and_click",
         };

@@ -734,8 +734,8 @@ namespace Omnipotent.Services.Demiurge
                         case "upsert_fact":
                             if (key.Length == 0 || a["value"] == null) return new CommanderToolResult("upsert_fact requires 'key' and 'value'.");
                             if (evidence.Count == 0) return new CommanderToolResult("upsert_fact requires a stable evidenceReference and/or evidenceEventSequence.");
-                            // KliveMail mailbox facts decide which mailboxes this Steward may read, so only
-                            // the klivemail tools write them.
+                            // KliveMail facts record what the klivemail tools saw in the live store, so only
+                            // those tools write them.
                             if (key.StartsWith("klivemail.", StringComparison.OrdinalIgnoreCase))
                                 return FailedResult("klivemail.* facts are written by the klivemail tools themselves; use klivemail_create_mailbox.");
                             changed = RuntimeState.UpsertVerifiedFact(steward.StewardID, new StewardVerifiedFact
@@ -1718,15 +1718,15 @@ namespace Omnipotent.Services.Demiurge
                         return FailedResult($"'{normalized}' isn't a KliveMail address — KliveMail only accepts its own @{Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.MailDomain} domain.");
                     try
                     {
-                        // Before creating: KliveMail is catch-all, so an address without a mailbox row can
-                        // still hold years of someone else's mail.
-                        if (await MailboxAccessRefusalAsync(repo, normalized, DateTime.UtcNow.AddSeconds(-MailboxClaimGraceSeconds), ct) is { } notOwned)
-                            return FailedResult(notOwned);
+                        // KliveMail is catch-all, so an address nobody set up can still hold someone's mail.
+                        bool inUse = (await repo.ListMessagesAsync(normalized, false, false, false, 1, 1, ct)).Count > 0;
                         bool created = await repo.CreateMailboxAsync(normalized, displayName, ct);
-                        RecordMailboxAvailable(normalized, purpose);
+                        RecordMailboxAvailable(normalized, purpose, own: created);
                         return new CommanderToolResult(created
                             ? $"Created canonical mailbox {normalized}{(purpose.Length == 0 ? "" : $" for purpose '{purpose}'")}. It receives mail immediately (catch-all). Poll it with klivemail_list_messages, or block for a code with klivemail_wait_for_code."
-                            : $"Canonical mailbox {normalized}{(purpose.Length == 0 ? "" : $" for purpose '{purpose}'")} already exists and is ready to receive. Use this exact address.");
+                                + (inUse ? " It already holds mail from before it was set up; read that first if you wanted an unused address." : "")
+                            : $"Canonical mailbox {normalized}{(purpose.Length == 0 ? "" : $" for purpose '{purpose}'")} already exists and is ready to receive. Use this exact address."
+                                + (OwnedMailboxes().Contains(normalized) ? "" : " This Steward did not set it up, so other mail may arrive there too."));
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                     catch (Exception ex)
@@ -1736,33 +1736,65 @@ namespace Omnipotent.Services.Demiurge
                     }
                 }
 
+                case "klivemail_list_mailboxes":
+                {
+                    var repo = GetKliveMailRepo(out var kmErr);
+                    if (repo == null) return FailedResult(kmErr!);
+                    try
+                    {
+                        var summary = await repo.GetSummaryAsync(DateTime.UtcNow, ct);
+                        RecordKliveMailHealth(true, "RepositoryReachable", "The live KliveMail repository was queried successfully.");
+                        var owned = OwnedMailboxes();
+                        string Row(Omnipotent.Services.KliveMail.Models.MailboxInfo m) =>
+                            $"- {m.Address}{(string.IsNullOrWhiteSpace(m.DisplayName) ? "" : $" ({Trunc(m.DisplayName, 60)})")} | {m.Total} message(s), {m.Unread} unread"
+                            + (m.LastReceivedUtc is { } last ? $", newest {last:yyyy-MM-dd HH:mm}Z" : "")
+                            + (owned.Contains(m.Address) ? " | yours" : "");
+                        // Display names and catch-all local parts are text other people chose.
+                        var sb = new StringBuilder();
+                        foreach (var m in summary.Mailboxes) sb.AppendLine(Row(m));
+                        if (summary.Others.Count > 0)
+                        {
+                            sb.AppendLine("Addresses that hold mail without having been set up as a mailbox:");
+                            foreach (var m in summary.Others) sb.AppendLine(Row(m));
+                        }
+                        int unlisted = summary.OthersTotal - summary.Others.Count;
+                        return new CommanderToolResult(sb.Length == 0
+                            ? "KliveMail has no mailboxes yet."
+                            : $"{summary.Mailboxes.Count} mailbox(es) and {summary.OthersTotal} other address(es) with mail. You can read all of them and send as any of them; 'yours' marks the ones this Steward set up.\n"
+                                + FenceUntrusted("mailbox list", sb.ToString().TrimEnd())
+                                + (unlisted > 0 ? $"\n{unlisted} more address(es) with older mail are not shown; klivemail_list_messages reads them by address." : ""));
+                    }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                    catch (Exception ex)
+                    {
+                        RecordKliveMailHealth(false, ex.GetType().Name, ex.Message);
+                        return new CommanderToolResult($"klivemail_list_mailboxes failed: {ex.Message}") { Succeeded = false };
+                    }
+                }
+
                 case "klivemail_list_messages":
                 {
                     var repo = GetKliveMailRepo(out var kmErr);
                     if (repo == null) return FailedResult(kmErr!);
                     string mailbox = ((string?)a["mailbox"] ?? "").Trim();
                     int limit = Math.Clamp((int?)a["limit"] ?? 20, 1, 100);
+                    int page = Math.Max((int?)a["page"] ?? 1, 1);
                     bool unreadOnly = (bool?)a["unreadOnly"] ?? false;
-                    // KliveMail holds every @klive.dev address, Klives' own and other Stewards' included:
-                    // a Steward lists one of its own mailboxes, never the whole store.
-                    if (mailbox.Length == 0)
-                        return FailedResult("Provide the 'mailbox' to list: one this Steward created with klivemail_create_mailbox, or the email of an account in account_list.");
                     try
                     {
-                        string? mb = Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress(mailbox);
-                        if (await MailboxAccessRefusalAsync(repo, mb, DateTime.UtcNow.AddSeconds(-MailboxClaimGraceSeconds), ct) is { } notOwned)
-                            return FailedResult(notOwned);
-                        ClaimMailbox(mb);
-                        var msgs = await repo.ListMessagesAsync(mb, unreadOnly, false, false, 1, limit, ct);
+                        // Every mailbox is open to every Steward, Klives' own included; none named means all of them.
+                        string? mb = mailbox.Length == 0 ? null : Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress(mailbox);
+                        var msgs = await repo.ListMessagesAsync(mb, unreadOnly, false, false, page, limit, ct);
                         RecordKliveMailHealth(true, "RepositoryReachable", mb == null
                             ? "The live KliveMail repository was queried successfully."
                             : $"The live KliveMail repository was queried successfully for {mb}.");
                         if (msgs.Count == 0)
-                            return new CommanderToolResult(mb == null ? "No messages in KliveMail." : $"No messages for {mb} yet.");
+                            return new CommanderToolResult(page > 1 ? $"No more messages{(mb == null ? "" : " for " + mb)}: page {page} is past the last one."
+                                : mb == null ? "No messages in KliveMail." : $"No messages for {mb} yet.");
                         var sb = new StringBuilder();
                         foreach (var m in msgs)
                             sb.AppendLine($"- id={m.Id} | {m.ReceivedUtc:yyyy-MM-dd HH:mm}Z | from {m.FromAddress} → {m.ToAddress} | {KliveMailSenderTrust.Tag(m.SenderCheck)} | {(m.IsRead ? "" : "[unread] ")}{Trunc(m.Subject ?? "(no subject)", 80)} — {Trunc(m.Snippet ?? "", 100)}");
-                        return new CommanderToolResult($"{msgs.Count} message(s){(mb == null ? "" : " for " + mb)} (newest first):\n" +
+                        return new CommanderToolResult($"{msgs.Count} message(s){(mb == null ? " across every mailbox" : " for " + mb)} (newest first{(page > 1 ? $", page {page}" : "")}{(msgs.Count == limit ? $"; page:{page + 1} for older" : "")}):\n" +
                             FenceUntrusted("email list", sb.ToString().TrimEnd()))
                         {
                             AuditText = $"KliveMail listed {msgs.Count} message summary record(s){(mb == null ? "" : " for " + mb)}; ids/from/to retained, subjects and snippets omitted from durable history. " +
@@ -1786,10 +1818,7 @@ namespace Omnipotent.Services.Demiurge
                     try
                     {
                         var m = await repo.GetMessageAsync(id, ct);
-                        if (m == null || await MailboxAccessRefusalAsync(repo,
-                                Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress(m.ToAddress ?? ""),
-                                DateTime.UtcNow.AddSeconds(-MailboxClaimGraceSeconds), ct) != null)
-                            return FailedResult($"No message with id '{id}' in a mailbox this Steward may read.");
+                        if (m == null) return FailedResult($"No message with id '{id}'.");
                         RecordKliveMailHealth(true, "RepositoryReachable", "The live KliveMail message store returned a message successfully.");
                         string bodyText = !string.IsNullOrWhiteSpace(m.BodyText) ? m.BodyText : (StripHtml(m.BodyHtml) ?? "");
                         var sb = new StringBuilder();
@@ -1851,8 +1880,6 @@ namespace Omnipotent.Services.Demiurge
                     }
                     try
                     {
-                        DateTime claimFloor = DateTime.UtcNow.AddSeconds(-MailboxClaimGraceSeconds);
-                        if (await SenderRefusalAsync(fromAddress, claimFloor, ct) is { } notSender) return FailedResult(notSender);
                         string outcome = mailService == null
                             ? await SendMailOverride!(fromAddress, to, subject)
                             : await mailService.SendMailAsync(
@@ -1861,11 +1888,13 @@ namespace Omnipotent.Services.Demiurge
                                 replyTo.Length == 0 ? null : replyTo,
                                 attachmentPaths, "steward:" + steward.StewardID, ct);
                         RecordKliveMailHealth(true, "RelayReachable", "An outbound message was accepted by the mail relay.");
+                        // Any mailbox may be the sender, so the ledger names the one that was used.
+                        string sender = SenderOf(outcome, fromAddress);
                         StewardExternalActions.Record(eventLog, steward.StewardID, wakeID, actingAgentID,
                             "agent", "email_sent", to,
-                            $"Subject: {Trunc(subject, 120)}",
+                            (sender.Length == 0 ? "" : $"From: {sender}. ") + $"Subject: {Trunc(subject, 120)}",
                             "klivemail_send returned success from the relay; a copy is filed in the sending mailbox.");
-                        string replyNote = await ClaimSendAddressesAsync(SenderOf(outcome, fromAddress), replyTo, claimFloor, ct);
+                        string replyNote = OutsideReplyNote(sender, replyTo);
                         return new CommanderToolResult(
                             outcome + " A copy is filed in the sending mailbox: that copy is the evidence this send happened." + replyNote)
                         {
@@ -1910,9 +1939,6 @@ namespace Omnipotent.Services.Demiurge
                     var examined = new Dictionary<string, string?>(StringComparer.Ordinal);
                     try
                     {
-                        if (await MailboxAccessRefusalAsync(repo, mb, DateTime.UtcNow.AddSeconds(-Math.Max(lookbackSeconds, MailboxClaimGraceSeconds)), ct) is { } notOwned)
-                            return FailedResult(notOwned);
-                        ClaimMailbox(mb);
                         while (true)
                         {
                             bool last = DateTime.UtcNow >= deadline;
@@ -1935,16 +1961,16 @@ namespace Omnipotent.Services.Demiurge
                             // Mail whose sender is confirmed comes first. Any other match is held only until
                             // it is a few seconds old (its check may still run, or the real one be right
                             // behind it) and then returned, labelled: a code that did arrive is never lost.
-                            var own = await WithCodeAsync(await repo.ListMessagesAsync(mb, false, false, false, 1, 20, ct));
-                            var hit = KliveMailSenderTrust.Best(own, senderContains);
-                            if (hit != null && (last || KliveMailSenderTrust.Ready(hit, own, senderContains, DateTime.UtcNow)))
+                            var arrived = await WithCodeAsync(await repo.ListMessagesAsync(mb, false, false, false, 1, 20, ct));
+                            var hit = KliveMailSenderTrust.Best(arrived, senderContains);
+                            if (hit != null && (last || KliveMailSenderTrust.Ready(hit, arrived, senderContains, DateTime.UtcNow)))
                             {
                                 MarkCodeHandedOut(hit.Id);
-                                RecordMailboxAvailable(mb, purpose);
+                                RecordMailboxAvailable(mb, purpose, own: false);
                                 RecordMailboxDelivery(mb, true, "VerificationCodeReceived",
                                     $"A verification message from {hit.FromAddress} arrived at {mb}.");
                                 return new CommanderToolResult($"Verification code {codes[hit.Id]} (message id={hit.Id}).\n" +
-                                    SenderNote(hit, own, senderContains) + "\n" +
+                                    SenderNote(hit, arrived, senderContains) + "\n" +
                                     FenceUntrusted("email header", $"From: {hit.FromAddress}\nSubject: {Trunc(hit.Subject ?? "", 80)}"))
                                 {
                                     AuditText = $"Verification code retrieved from {hit.FromAddress} ({KliveMailSenderTrust.Tag(hit.SenderCheck)}), message id={hit.Id}; subject and code redacted from durable history.",
@@ -1953,18 +1979,14 @@ namespace Omnipotent.Services.Demiurge
 
                             // Catch the exact dotted/undotted or one-character mailbox typo that
                             // previously caused an agent to poll an empty address while the code sat
-                            // in the same catch-all inbox. Never search arbitrary mailboxes: only a
-                            // near-identical local part at the same @klive.dev domain qualifies, and
-                            // only one this Steward may read.
+                            // in the same catch-all inbox. Never guess from arbitrary mailboxes: only a
+                            // near-identical local part at the same @klive.dev domain qualifies.
                             if (hit == null)
                             {
-                                var readable = new List<Omnipotent.Services.KliveMail.Models.MessageSummary>();
-                                foreach (var summary in await WithCodeAsync((await repo.ListMessagesAsync(null, false, false, false, 1, 100, ct))
-                                             .Where(x => !string.Equals(x.ToAddress, mb, StringComparison.OrdinalIgnoreCase) && LikelyMailboxVariant(mb, x.ToAddress))))
-                                    if (await MailboxAccessRefusalAsync(repo, Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress(summary.ToAddress), floor, ct) == null)
-                                        readable.Add(summary);
-                                hit = KliveMailSenderTrust.Best(readable, senderContains);
-                                if (hit != null && (last || KliveMailSenderTrust.Ready(hit, readable, senderContains, DateTime.UtcNow)))
+                                var variants = await WithCodeAsync((await repo.ListMessagesAsync(null, false, false, false, 1, 100, ct))
+                                    .Where(x => !string.Equals(x.ToAddress, mb, StringComparison.OrdinalIgnoreCase) && LikelyMailboxVariant(mb, x.ToAddress)));
+                                hit = KliveMailSenderTrust.Best(variants, senderContains);
+                                if (hit != null && (last || KliveMailSenderTrust.Ready(hit, variants, senderContains, DateTime.UtcNow)))
                                 {
                                     string variant = Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress(hit.ToAddress);
                                     MarkCodeHandedOut(hit.Id);
@@ -1977,7 +1999,7 @@ namespace Omnipotent.Services.Demiurge
                                     return new CommanderToolResult(
                                         $"Verification code {codes[hit.Id]}. ADDRESS MISMATCH: mail arrived at {variant}, not requested {mb} (message id={hit.Id}). " +
                                         $"If the signup form really used {variant}, make it canonical with klivemail_create_mailbox (address {variant}{(purpose.Length == 0 ? "" : $", purpose '{purpose}'")}).\n" +
-                                        SenderNote(hit, readable, senderContains))
+                                        SenderNote(hit, variants, senderContains))
                                     {
                                         AuditText = $"Verification code retrieved with ADDRESS MISMATCH: mail arrived at {variant}, not requested {mb} ({KliveMailSenderTrust.Tag(hit.SenderCheck)}); message id={hit.Id}; code redacted from durable history.",
                                     };
@@ -2354,7 +2376,6 @@ namespace Omnipotent.Services.Demiurge
                     if (!destination.Equals("commander", StringComparison.Ordinal)
                         && !subAgents.ListActive(steward.StewardID).Any(x => x.AgentID == destination))
                         return new CommanderToolResult($"Destination agent '{destination}' is not active in this Steward.") { Succeeded = false };
-                    if (sourceKind == "email") await ClaimHookMailboxAsync(a["sourceSpec"] as JObject, ct);
                     var hook = HookStore.Create(new StimulusHookRecord
                     {
                         StewardID = steward.StewardID,
@@ -3990,16 +4011,18 @@ namespace Omnipotent.Services.Demiurge
             catch { }
         }
 
-        private void RecordMailboxAvailable(string address, string? purpose = null)
+        /// <summary>Records a mailbox the Steward uses. <paramref name="own"/> marks it as one this Steward
+        /// set up (<see cref="OwnedMailboxes"/>).</summary>
+        private void RecordMailboxAvailable(string address, string? purpose, bool own)
         {
             address = address.ToLowerInvariant();
             purpose = NormalizeMailboxPurpose(purpose);
             RecordKliveMailHealth(true, "RepositoryReady", $"KliveMail mailbox {address} is available in the live repository.");
             try
             {
-                RuntimeState?.UpsertVerifiedFact(steward.StewardID, new StewardVerifiedFact
+                if (own) RuntimeState?.UpsertVerifiedFact(steward.StewardID, new StewardVerifiedFact
                 {
-                    Key = "klivemail.mailbox." + address,
+                    Key = MailboxFactPrefix + address,
                     Value = address,
                     Description = "Canonical KliveMail mailbox identity; use this exact address without dotted/undotted substitutions.",
                     Evidence = new List<StewardEvidenceReference>
@@ -4056,11 +4079,9 @@ namespace Omnipotent.Services.Demiurge
         }
 
         internal const string MailboxFactPrefix = "klivemail.mailbox.";
-        /// <summary>How recent a mailbox's oldest mail may be for a Steward to take it as its own: a
-        /// signup's first mail can land a few minutes before the agent first looks.</summary>
-        private const int MailboxClaimGraceSeconds = 600;
 
-        /// <summary>The KliveMail addresses this Steward created or took as its own (RecordMailboxAvailable).</summary>
+        /// <summary>The KliveMail addresses this Steward set up itself. It limits nothing: every mailbox is
+        /// open to every Steward, for reading and as the sender. Lists mark these so an agent can tell its own.</summary>
         private HashSet<string> OwnedMailboxes()
         {
             var owned = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -4076,108 +4097,6 @@ namespace Omnipotent.Services.Demiurge
             return owned;
         }
 
-        /// <summary>
-        /// Null when this Steward may read <paramref name="mailbox"/>; otherwise the refusal. Changes
-        /// nothing: <see cref="ClaimMailbox"/> records ownership. KliveMail is one catch-all store for every
-        /// @klive.dev address, so a Steward reads mailboxes it owns, the inboxes of accounts in the shared
-        /// registry (every Steward is told to reuse those, and needs their login codes), an address with
-        /// no mail from before <paramref name="claimFloor"/> (a fresh signup address, not someone's inbox),
-        /// and an address whose mail begins with this Steward's own send from it.
-        /// </summary>
-        private async Task<string?> MailboxAccessRefusalAsync(Omnipotent.Services.KliveMail.Persistence.KliveMailRepository repo,
-            string mailbox, DateTime claimFloor, CancellationToken ct)
-        {
-            if (OwnedMailboxes().Contains(mailbox)) return null;
-            var accounts = Accounts?.List().Where(x => !string.IsNullOrWhiteSpace(x.Email)
-                && Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress(x.Email) == mailbox).ToList() ?? new();
-            if (accounts.Any(x => !string.Equals(x.CreatedBy, "steward:" + steward.StewardID, StringComparison.OrdinalIgnoreCase)))
-                return null;
-            // An account this Steward registered itself opens the inbox only if the inbox was new when it
-            // did: otherwise registering a made-up account would open any address.
-            var own = accounts.MinBy(x => x.CreatedAt);
-            if (own != null && own.CreatedAt.AddHours(-1) < claimFloor) claimFloor = own.CreatedAt.AddHours(-1);
-            if (!await HoldsMailFromBeforeAsync(repo, mailbox, claimFloor, ct)
-                || await BeganWithOwnSendAsync(repo, mailbox, ct)) return null;
-            return $"MAILBOX_NOT_OWNED: {mailbox} holds mail from before this Steward used it, so it belongs to Klives or another Steward. " +
-                   (own == null ? "" : $"The {own.ServiceKey} account {own.Username} this Steward registered at it does not change that, because the mail is older than the registration. ") +
-                   "Use the email of an account in account_list, or a fresh address from klivemail_create_mailbox.";
-        }
-
-        /// <summary>
-        /// Null when this Steward may send as <paramref name="from"/>: a mailbox it owns or may take, that
-        /// is, the inbox of a registered account or an address nobody has used or created yet. Without a
-        /// 'from' the relay's own sender is used, and KliveMail judges an address outside its domain.
-        /// </summary>
-        private async Task<string?> SenderRefusalAsync(string from, DateTime claimFloor, CancellationToken ct)
-        {
-            if (!Omnipotent.Services.KliveMail.KliveMailSender.IsValidAddress(from)) return null;
-            string address = Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress(from);
-            if (!address.EndsWith("@" + Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.MailDomain, StringComparison.OrdinalIgnoreCase)
-                || OwnedMailboxes().Contains(address)) return null;
-            if (GetKliveMailRepo(out string? unavailable) is not { } repo) return unavailable;
-            bool registered = Accounts?.List().Any(x => !string.IsNullOrWhiteSpace(x.Email)
-                && Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress(x.Email) == address) == true;
-            // An empty mailbox someone set up is theirs too, though no mail in it says so.
-            bool createdByOthers = !registered
-                && (await repo.ListMailboxesAsync(ct)).Any(m => string.Equals(m.Address, address, StringComparison.OrdinalIgnoreCase))
-                && !await BeganWithOwnSendAsync(repo, address, ct);
-            if (!createdByOthers && await MailboxAccessRefusalAsync(repo, address, claimFloor, ct) == null) return null;
-            return $"SENDER_NOT_OWNED: nothing was sent. {address} belongs to Klives or another Steward, so this Steward cannot send as it. " +
-                   "Leave 'from' out to send as the relay's own address, or use a mailbox of yours; klivemail_create_mailbox makes a fresh one.";
-        }
-
-        private static async Task<bool> HoldsMailFromBeforeAsync(Omnipotent.Services.KliveMail.Persistence.KliveMailRepository repo,
-            string mailbox, DateTime floor, CancellationToken ct)
-        {
-            const int pageSize = 100, maxPages = 50;
-            foreach (bool trash in new[] { false, true })
-                for (int page = 1; ; page++)
-                {
-                    var rows = await repo.ListMessagesAsync(mailbox, false, false, trash, page, pageSize, ct);
-                    if (rows.Any(m => m.ReceivedUtc < floor)) return true;
-                    if (rows.Count < pageSize) break;
-                    if (page == maxPages) return true;
-                }
-            return false;
-        }
-
-        /// <summary>
-        /// True when a mailbox's oldest mail dates from this Steward's own send from it: the address was
-        /// new when the Steward began using it, so what followed are its replies. Covers addresses sent
-        /// from before sends claimed them. The copy KliveMail files of a send names no Steward, so it
-        /// counts only when this Steward's own ledger records that send at that moment.
-        /// </summary>
-        private async Task<bool> BeganWithOwnSendAsync(Omnipotent.Services.KliveMail.Persistence.KliveMailRepository repo,
-            string mailbox, CancellationToken ct)
-        {
-            const int pageSize = 200, maxPages = 25;
-            var rows = new List<Omnipotent.Services.KliveMail.Models.MessageSummary>();
-            foreach (bool trash in new[] { false, true })
-                for (int page = 1; ; page++)
-                {
-                    var found = await repo.ListMessagesAsync(mailbox, false, false, trash, page, pageSize, ct);
-                    rows.AddRange(found);
-                    if (found.Count < pageSize) break;
-                    if (page == maxPages) return false;
-                }
-            if (rows.Count == 0) return false;
-            DateTime latest = rows.Min(m => m.ReceivedUtc).AddSeconds(MailboxClaimGraceSeconds);
-            var copies = rows.Where(m => m.ReceivedUtc <= latest && m.FromName == "Sent by KliveMail"
-                && (m.Subject ?? "").StartsWith(SentCopyPrefix, StringComparison.Ordinal)
-                && Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress(m.FromAddress) == mailbox).ToList();
-            if (copies.Count == 0) return false;
-
-            // The ledger entry is written right after the copy is filed.
-            TimeSpan slack = TimeSpan.FromMinutes(2);
-            return eventLog.EnumerateForAnalytics(steward.StewardID,
-                    copies.Min(m => m.ReceivedUtc) - slack, copies.Max(m => m.ReceivedUtc) + slack)
-                .Where(e => e.Type == StewardEventTypes.ExternalAction && e.Text.StartsWith("email_sent", StringComparison.Ordinal))
-                .Any(e => copies.Any(m => (e.Timestamp.ToUniversalTime() - m.ReceivedUtc).Duration() <= slack
-                    && e.Text.Contains($"Subject: {Trunc(m.Subject![SentCopyPrefix.Length..], 120)} [evidence:", StringComparison.Ordinal)));
-        }
-
-        private const string SentCopyPrefix = "[sent] ";
-
         /// <summary>The address a send went out from: the one given, or the relay's default named in the
         /// outcome (KliveMailSender falls back to it when 'from' is missing or not an address).</summary>
         private static string SenderOf(string outcome, string from)
@@ -4187,65 +4106,16 @@ namespace Omnipotent.Services.Demiurge
             return match.Success ? match.Groups[1].Value : "";
         }
 
-        /// <summary>
-        /// After a send, takes the addresses its replies and bounces come back to, while they are still
-        /// new: the filed copy itself would otherwise make the address look like someone's old inbox ten
-        /// minutes later. Returns what to add to the result when the answers cannot be read; the mail has
-        /// gone, so nothing here may fail the send.
-        /// </summary>
-        private async Task<string> ClaimSendAddressesAsync(string sender, string replyTo, DateTime claimFloor, CancellationToken ct)
+        /// <summary>What to add to a send's result when its answers go outside KliveMail, where no klivemail tool sees them.</summary>
+        private static string OutsideReplyNote(string sender, string replyTo)
         {
-            const string remedy = " To read replies, use a fresh address from klivemail_create_mailbox as 'from' or 'replyTo'.";
-            var addresses = new[] { sender, replyTo }
-                .Where(Omnipotent.Services.KliveMail.KliveMailSender.IsValidAddress)
-                .Select(Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress).Distinct().ToList();
-            string note = "";
-            foreach (string address in addresses)
-            {
-                // The last one is where answers go: replyTo when there is one, else the sender.
-                string answers = address == addresses[^1] ? "Replies" : "Bounces";
-                if (!address.EndsWith("@" + Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.MailDomain, StringComparison.Ordinal))
-                {
-                    if (address == addresses[^1])
-                        note += $" Replies go to {address}, which is not a KliveMail address, so the klivemail tools will not see them.{remedy}";
-                    continue;
-                }
-                try
-                {
-                    if (GetKliveMailRepo(out string? unavailable) is not { } repo) throw new InvalidOperationException(unavailable);
-                    if (await MailboxAccessRefusalAsync(repo, address, claimFloor, ct) == null) ClaimMailbox(address);
-                    else note += $" {answers} to {address} cannot be read by this Steward: that mailbox holds mail from before this Steward used it.{remedy}";
-                }
-                catch (Exception ex)
-                {
-                    note += $" Whether this Steward can read mail to {address} could not be checked ({ex.Message}); list it with klivemail_list_messages now, while it is new.";
-                }
-            }
-            return note;
-        }
-
-        /// <summary>Takes the address an email hook watches while it is still new: by the time the mail it
-        /// waits for wakes the agent, that mail can be old enough to make the address look like someone else's.</summary>
-        private async Task ClaimHookMailboxAsync(JObject? spec, CancellationToken ct)
-        {
-            string address = Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress(
-                (spec?["mailbox"] ?? spec?["to"])?.ToString() ?? "");
-            if (address.IndexOf('@') <= 0
-                || !address.EndsWith("@" + Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.MailDomain, StringComparison.OrdinalIgnoreCase)
-                || GetKliveMailRepo(out _) is not { } repo) return;
-            try
-            {
-                if (await MailboxAccessRefusalAsync(repo, address, DateTime.UtcNow.AddSeconds(-MailboxClaimGraceSeconds), ct) == null)
-                    ClaimMailbox(address);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch { /* the hook works without it */ }
-        }
-
-        /// <summary>Makes a mailbox the agent named, and may read, this Steward's own from now on.</summary>
-        private void ClaimMailbox(string mailbox)
-        {
-            if (!OwnedMailboxes().Contains(mailbox)) RecordMailboxAvailable(mailbox);
+            // Answers go to replyTo when there is one, else to the sender.
+            string answers = Omnipotent.Services.KliveMail.KliveMailSender.IsValidAddress(replyTo) ? replyTo : sender;
+            if (!Omnipotent.Services.KliveMail.KliveMailSender.IsValidAddress(answers)) return "";
+            answers = Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.NormalizeAddress(answers);
+            return answers.EndsWith("@" + Omnipotent.Services.KliveMail.Persistence.KliveMailRepository.MailDomain, StringComparison.Ordinal)
+                ? ""
+                : $" Replies go to {answers}, which is not a KliveMail address, so the klivemail tools will not see them. To read replies, use a @klive.dev address as 'from' or 'replyTo'.";
         }
 
         /// <summary>senderContains is matched against the From address only: the subject is whatever the

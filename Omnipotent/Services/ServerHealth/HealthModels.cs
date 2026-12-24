@@ -184,6 +184,9 @@ namespace Omnipotent.Services.ServerHealth
         /// <summary>How long a request took over the five minutes, those still waiting included. Null when there were hardly any.</summary>
         public double? Wait5mMs;
         public double? Moved5mMBPerSec;
+        public double? Requests5mPerSec;
+        /// <summary>How much of the five minutes requests waited and next to none was finished.</summary>
+        public double? Silent5mPct;
         public double ReadMBPerSec;
         public double WriteMBPerSec;
         public double? ReadLatencyMs;
@@ -466,6 +469,8 @@ namespace Omnipotent.Services.ServerHealth
         /// <summary>From here on they are complete; before it only the most serious and the longest are among them. Null when
         /// nothing was left out.</summary>
         public long? IncidentsFromMs;
+        /// <summary>The file could not be read, so only those since the start are certain to be here.</summary>
+        public bool IncidentsUnread;
     }
 
     /// <summary>Who used the processor over the range.</summary>

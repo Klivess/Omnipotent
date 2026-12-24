@@ -347,8 +347,10 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Contains("if cdp_up", script);
             Assert.Contains("pkill -x chromium", script);
             Assert.Contains("pkill -KILL -x chromium", script);
-            Assert.Contains("chromium_alive", script);
-            Assert.DoesNotContain("pgrep -x chromium", script); // counts a browser that has ended
+            // pgrep also finds a browser that has died and was never collected.
+            Assert.Contains("if alive chromium; then", script);
+            Assert.DoesNotContain("pgrep", script);
+            Assert.DoesNotContain("pgrep", ContainerDesktopManager.StopBrowsersScript);
             Assert.Contains("setsid nohup chromium", script); // its own process group: the script's limit cannot end it
             Assert.DoesNotContain(" nohup chromium", script.Replace("setsid nohup chromium", ""));
             Assert.Contains("flock -w 20", script);
@@ -356,7 +358,6 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Contains("singleton markers were not removed", script);
             Assert.DoesNotContain("9>&-", script);
             Assert.DoesNotContain("pkill -f", script);
-            Assert.DoesNotContain("pgrep -f", script);
             Assert.Contains("SingletonLock", script);
             Assert.Contains("/json/new?", script);
             Assert.Contains("single supervised launch", script);

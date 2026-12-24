@@ -5,9 +5,9 @@
 # polling for it, and on a host that could spare this computer a tenth of a processor the screen was
 # not up after 70 seconds. An agent can see, click and run commands before the panel has been drawn.
 #
-# x11vnc is the critical foreground process. XFCE components are supervised separately so a
-# panel or desktop crash cannot tear down the display. When VNC ends the computer stops, and it
-# is started again on its next use. The VNC port is bound to the Docker host's loopback
+# x11vnc is the critical process: this script waits for it at the end. XFCE components are supervised
+# separately so a panel or desktop crash cannot tear down the display. When VNC ends the computer
+# stops, and it is started again on its next use. The VNC port is bound to the Docker host's loopback
 # interface by ContainerOrchestrator, and needs the desktop's own password (see the end).
 set -uo pipefail
 
@@ -138,16 +138,19 @@ if [ -s /etc/klive-vnc.passwd ] && [ -r /etc/klive-vnc.passwd ]; then
     VNC_AUTH=(-passwdfile read:/etc/klive-vnc.passwd)
 fi
 
-# Bash stays process 1. It collects every process whose parent is gone; x11vnc in its place collected
-# none, so a browser that had exited stayed in the process table and looked alive until the computer
-# was stopped. The computer still ends with x11vnc, with its exit code, and a stop is passed on to it.
+# This script stays process 1 and does not become x11vnc. Every program whose parent has gone is handed to
+# process 1, which has to collect it once it ends. x11vnc never did, so a browser that had died stayed in
+# the process table for good, looked alive, and could not be started again before the computer restarted.
 x11vnc -display :1 -rfbport 5901 -shared -forever "${VNC_AUTH[@]}" -noxdamage \
     -wait 10 -defer 10 -xkb -repeat -ncache 0 -o /tmp/x11vnc.log &
 VNC_PID=$!
-trap 'interrupted=1; kill -TERM "$VNC_PID" 2>/dev/null' TERM INT
-while :; do
-    interrupted=""
+# Process 1 gets no default signal handling, so without this "docker stop" would wait out its grace period.
+trap 'kill -TERM "$VNC_PID" 2>/dev/null' TERM INT
+wait "$VNC_PID"
+code=$?
+# A signal ends that wait early, while x11vnc is still closing.
+while kill -0 "$VNC_PID" 2>/dev/null; do
     wait "$VNC_PID"
     code=$?
-    [ -n "$interrupted" ] || exit "$code"   # a signal ends the wait early, before x11vnc has ended
 done
+exit "$code"

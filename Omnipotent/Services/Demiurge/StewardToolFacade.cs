@@ -116,9 +116,10 @@ public static class StewardToolFacade
             }),
 
         ("klivemail",
-            "Built-in @klive.dev email, driven in-process against the live KliveMail service: no HTTP call, auth header, password, reflection or DNS diagnosis. It both receives (catch-all) and sends (op:send, through the registered relay).",
+            "Built-in @klive.dev email, driven in-process against the live KliveMail service: no HTTP call, auth header, password, reflection or DNS diagnosis. It both receives (catch-all) and sends (op:send, through the registered relay). Every existing mailbox is open to you, to read and to send as.",
             new[]
             {
+                ("list_mailboxes", "klivemail_list_mailboxes"),
                 ("create_mailbox", "klivemail_create_mailbox"),
                 ("list_messages", "klivemail_list_messages"),
                 ("get_message", "klivemail_get_message"),
@@ -216,6 +217,7 @@ public static class StewardToolFacade
             new[]
             {
                 ("ensure_ready", "ensure_desktop_ready"),
+                ("restart", "computer_restart"),
                 ("window_state", "computer_window_state"),
                 ("read_screen", "computer_read_screen"),
                 ("screenshot", "computer_screenshot"),

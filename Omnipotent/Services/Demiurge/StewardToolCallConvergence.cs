@@ -53,7 +53,7 @@ internal static class StewardToolCallConvergence
         "computer_browser_inspect", "browser_inspect", "computer_screenshot", "computer_read_screen",
         "computer_find_text", "desktop_read_screen", "desktop_screenshot", "desktop_find_text",
         "read_file", "list_files", "stat_file", "get_checkpoint", "query_events", "account_list",
-        "vault_list", "klivemail_list_messages", "klivemail_get_message", "search_knowledge",
+        "vault_list", "klivemail_list_mailboxes", "klivemail_list_messages", "klivemail_get_message", "search_knowledge",
         "read_knowledge_doc", "recall_memories", "list_agents", "get_plan",
     };
 
@@ -66,7 +66,7 @@ internal static class StewardToolCallConvergence
     private static readonly HashSet<string> WorldChangingTools = new(StringComparer.Ordinal)
     {
         "computer_browser_action", "computer_cdp", "http_request", "execute_csharp", "run_script",
-        "computer_clipboard_set", "computer_confirm_action", "ensure_desktop_ready",
+        "computer_clipboard_set", "computer_confirm_action", "ensure_desktop_ready", "computer_restart",
     };
 
     private static readonly string[] WorldChangingFragments =

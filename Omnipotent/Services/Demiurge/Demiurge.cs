@@ -2564,6 +2564,10 @@ namespace Omnipotent.Services.Demiurge
                 return await DispatchComputerConfirmationAsync(steward, actingAgentID, wakeID, toolName, argsJson, ct);
             if (toolName is "ensure_desktop_ready")
                 return await DispatchEnsureDesktopReadyAsync(steward, actingAgentID, ct);
+            if (toolName is "computer_restart")
+                return await DispatchComputerRestartAsync(steward, actingAgentID, argsJson, ct);
+            if (toolName == "request_user_approval" && RestartItYourself(steward.StewardID, argsJson) is { } unneeded)
+                return new CommanderToolResult(unneeded) { Succeeded = false };
             if (toolName.StartsWith("computer_", StringComparison.Ordinal))
                 return await DispatchComputerToolAsync(steward, actingAgentID, toolName, argsJson, ct);
             if (toolName == "record_money_spend" && PurchaseRecorder.Handle(steward.StewardID, actingAgentID, argsJson) is { } recordedPurchase)
@@ -3248,7 +3252,95 @@ namespace Omnipotent.Services.Demiurge
             }
             catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: failed to record desktop-ready fact"); }
 
-            return new CommanderToolResult(readiness.Summary) { Succeeded = readiness.Ok };
+            return new CommanderToolResult(readiness.Summary + (readiness.Ok ? TakeBackRestartCards(steward.StewardID, actingAgentID) : "")) { Succeeded = readiness.Ok };
+        }
+
+        /// <summary>When a Steward last restarted a computer itself, whether that worked or not.</summary>
+        private readonly ConcurrentDictionary<string, DateTime> computerRestartsTried = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// An agent restarts its own browser or computer. That needs nobody's approval: only its own work is in
+        /// it, and files and sign-ins stay. It used to be possible for Klives alone, so agents asked and waited.
+        /// </summary>
+        private async Task<CommanderToolResult> DispatchComputerRestartAsync(
+            Steward steward, string actingAgentID, string argsJson, CancellationToken ct)
+        {
+            var settings = Settings.Get(steward.StewardID);
+            if (!settings.ContainersEnabled || Desktops == null || !OperatingSystem.IsWindows())
+                return new CommanderToolResult("There is no computer to restart: agent computers are switched off for this Steward or on this server.") { Succeeded = false };
+            string what;
+            try { what = ((string?)JObject.Parse(string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson)["what"] ?? "browser").Trim().ToLowerInvariant(); }
+            catch (JsonException) { what = ""; }
+            if (what is not ("browser" or "computer"))
+                return new CommanderToolResult("'what' must be browser or computer.") { Succeeded = false };
+
+            computerRestartsTried[steward.StewardID] = DateTime.UtcNow;
+            try
+            {
+                if (await Desktops.PrepareAsync(steward, actingAgentID, settings.DesktopImage, ct) is { } notReady)
+                    return new CommanderToolResult($"The {what} was not restarted: {notReady} It is brought back without your help; go on with work that needs no computer and try again later.") { Succeeded = false };
+                var record = Desktops.Registry.ResolveForAgent(steward.StewardID, actingAgentID);
+                if (record == null)
+                    return new CommanderToolResult("You have no computer yet, so there is nothing to restart. Your next computer tool makes one.") { Succeeded = false };
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                limit.CancelAfter(TimeSpan.FromMinutes(6));
+                string outcome = await Desktops.RepairComputerAsync(record.ContainerID, "restart-" + what, limit.Token, by: actingAgentID);
+                EventLog.Append(new StewardEvent
+                {
+                    StewardID = steward.StewardID,
+                    AgentID = actingAgentID,
+                    Type = StewardEventTypes.Status,
+                    Author = "system",
+                    Text = $"The agent restarted its own {what}. {outcome}",
+                });
+                return new CommanderToolResult(outcome + " Look at it again (browser op=inspect or desktop op=read_screen) before your next action."
+                    + (what == "computer" ? TakeBackRestartCards(steward.StewardID, actingAgentID) : ""));
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                _ = ServiceLogError(ex, $"Demiurge: {actingAgentID} of {steward.StewardID} could not restart its {what}");
+                string problem = ex is OperationCanceledException ? "it took longer than six minutes" : ex.Message.TrimEnd('.');
+                return new CommanderToolResult($"Restarting the {what} did not work: {problem}."
+                    + (what == "browser" ? " Restart the whole computer next (what=computer); files and sign-ins stay." : " Desktop op=ensure_ready says what is missing."))
+                { Succeeded = false };
+            }
+            finally
+            {
+                if (what == "computer")
+                    try { RuntimeState.InvalidateVerifiedFact(steward.StewardID, DesktopReadyFactKey(actingAgentID), "The computer was restarted."); }
+                    catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: could not note a computer restart"); }
+            }
+        }
+
+        /// <summary>What a Commander is told instead of a card asking Klives to restart its computer; null when
+        /// the request may go to him, because it is about something else or restarting was tried this hour.</summary>
+        private string? RestartItYourself(string stewardID, string argsJson)
+        {
+            if (Desktops == null || !Settings.Get(stewardID).ContainersEnabled) return null;
+            if (computerRestartsTried.TryGetValue(stewardID, out var tried) && DateTime.UtcNow - tried < TimeSpan.FromHours(1)) return null;
+            string? title;
+            try { title = (string?)JObject.Parse(string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson)["title"]; }
+            catch (JsonException) { return null; }
+            return !StewardOwnComputer.AsksForRestart(title) ? null
+                : "NO_APPROVAL_NEEDED: Klives was not asked, because restarting your own computer is yours to do. Call desktop op=restart with " +
+                  "what=browser, or with what=computer when its screen is gone, and go on with your work. Files and sign-ins stay. If that " +
+                  "does not help, ask again and say what it answered.";
+        }
+
+        /// <summary>Takes back this agent's open requests to restart a computer that works, and says so in one
+        /// sentence each. Left open, they told Klives and every later wake that the work was still blocked.</summary>
+        private string TakeBackRestartCards(string stewardID, string agentID)
+        {
+            string said = "";
+            try
+            {
+                foreach (var gate in Gates.ListPending(stewardID).Where(g => StewardOwnComputer.IsRestartCard(g, agentID)))
+                    if (Gates.Withdraw(stewardID, gate.GateID, "The computer works again, so there is nothing left to decide."))
+                        said += $" Your request \"{gate.Title}\" was taken back: the computer works, so go on with what it held up.";
+            }
+            catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: could not take back a request about a computer that works"); }
+            return said;
         }
 
         /// <summary>
@@ -4747,10 +4839,10 @@ namespace Omnipotent.Services.Demiurge
         private async Task StreamContainerScreenAsync(WebSocket socket, NameValueCollection query)
         {
             string containerID = query["containerID"] ?? "";
-            var transport = Desktops?.GetTransportByContainerID(containerID);
-            if (transport == null)
+            string shortID = containerID.Length >= 12 ? containerID[..12] : containerID;
+            if (Desktops?.ScreenOf(containerID) is not { } screen)
             {
-                ServiceLog($"Demiurge: screen stream requested unknown or retired container {(containerID.Length > 12 ? containerID[..12] : containerID)}.");
+                ServiceLog($"Demiurge: screen stream requested unknown or retired container {shortID}.");
                 try { await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "unknown container", CancellationToken.None); } catch { }
                 return;
             }
@@ -4759,85 +4851,27 @@ namespace Omnipotent.Services.Demiurge
             // idle wall tiles (which keep the downscaled 1280px default).
             int quality = Math.Clamp(int.TryParse(query["quality"], out var q) ? q : 45, 10, 92);
             int maxWidth = Math.Clamp(int.TryParse(query["maxWidth"], out var mw) ? mw : 1280, 320, 3840);
-            int delayMs = Math.Max(33, 1000 / fps);
             // The overview wall streams every desktop at tile quality; only an interactive viewer
             // (Klives actually looking at one machine) keeps that desktop from idle suspension.
             bool interactiveViewer = quality > 45 || maxWidth > 1280;
-            string shortID = containerID.Length >= 12 ? containerID[..12] : containerID;
-            long lastVersion = -1;
-            byte[]? lastJpeg = null;
-            DateTime lastSentUtc = DateTime.MinValue;
-            bool sentFirstFrame = false;
-            string? lastCaptureError = null;
-            DateTime lastCaptureErrorLoggedUtc = DateTime.MinValue;
-            // A desktop that never produces a first frame (x11vnc still starting, or a container
-            // wedged in a restart loop) must not leave the viewer spinning on "Waiting for first
-            // frame…" forever. Give the first frame a bounded budget of retries; if it never
-            // arrives, close the socket so the client reconnects cleanly — a fresh connection
-            // re-resolves the container's live host port instead of holding a zombie stream open.
-            var firstFrameDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(90);
+            var opened = System.Diagnostics.Stopwatch.StartNew();
+            bool first = true;
             try
             {
-                while (socket.State == WebSocketState.Open)
+                await new ScreenStream(screen, fps, quality, maxWidth, msg => ServiceLog($"Demiurge: computer {shortID} {msg}"))
                 {
-                    byte[] jpeg;
-                    try
+                    Sent = () =>
                     {
-                        // Bound each capture so a stalled handshake (docker-proxy up but x11vnc
-                        // silent) can't wedge the loop; the loop below just retries on timeout.
-                        using var captureCts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-                        var (bgra, w, h, version) = await transport.CaptureFrameWithVersionAsync(captureCts.Token);
-                        if (lastCaptureError != null)
-                        {
-                            ServiceLog($"Demiurge: container {shortID} live-view capture recovered after: {lastCaptureError}");
-                            lastCaptureError = null;
-                        }
-                        bool heartbeatDue = DateTime.UtcNow - lastSentUtc >= TimeSpan.FromSeconds(2);
-                        if (version == lastVersion && lastJpeg != null && !heartbeatDue)
-                        {
-                            await Task.Delay(delayMs);
-                            continue;
-                        }
-                        jpeg = version == lastVersion && lastJpeg != null
-                            ? lastJpeg
-                            : VncFrameEncoder.EncodeJpeg(bgra, w, h, maxWidth, quality);
-                        lastVersion = version;
-                        lastJpeg = jpeg;
-                    }
-                    catch (Exception ex)
-                    {
-                        lastCaptureError = $"{ex.GetType().Name}: {ex.Message}";
-                        if (DateTime.UtcNow - lastCaptureErrorLoggedUtc >= TimeSpan.FromSeconds(10))
-                        {
-                            ServiceLog($"Demiurge: container {shortID} live-view capture failed: {lastCaptureError}");
-                            lastCaptureErrorLoggedUtc = DateTime.UtcNow;
-                        }
-                        if (!sentFirstFrame && DateTime.UtcNow > firstFrameDeadline)
-                        {
-                            ServiceLog($"Demiurge: container {shortID} produced no first frame within the live-view warm-up window — closing so the viewer reconnects.");
-                            break;
-                        }
-                        await Task.Delay(delayMs);
-                        continue;
-                    }
-                    await socket.SendAsync(new ArraySegment<byte>(jpeg), WebSocketMessageType.Binary, true, CancellationToken.None);
-                    if (interactiveViewer) Desktops?.MarkViewed(containerID);
-                    if (!sentFirstFrame)
-                    {
-                        sentFirstFrame = true;
-                        ServiceLog($"Demiurge: container {shortID} live view delivered its first frame.");
-                    }
-                    lastSentUtc = DateTime.UtcNow;
-                    await Task.Delay(delayMs);
-                }
+                        if (interactiveViewer) Desktops?.MarkViewed(containerID);
+                        // The stored picture is there at once; this is how long the live one took.
+                        if (first) ServiceLog($"Demiurge: computer {shortID} live view had its first live picture after {opened.Elapsed.TotalSeconds:0.0}s.");
+                        first = false;
+                    },
+                }.RunAsync(socket);
             }
             catch (Exception ex)
             {
-                ServiceLog($"Demiurge: container {shortID} live-view socket ended: {ex.GetType().Name}: {ex.Message}");
-            }
-            finally
-            {
-                try { if (socket.State == WebSocketState.Open) await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None); } catch { }
+                ServiceLog($"Demiurge: computer {shortID} live view ended: {ex.GetType().Name}: {ex.Message}");
             }
         }
 

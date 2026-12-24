@@ -415,17 +415,22 @@ namespace Omnipotent.Services.ServerHealth
         }
 
         /// <summary>What went on in the last days, newest first, open ones included.</summary>
-        public List<Incident> Recent(int days, int limit)
+        public List<Incident> Recent(int days, int limit) => LastDays(days, limit).Found;
+
+        /// <summary>The same, and why some may be missing.</summary>
+        public (List<Incident> Found, string? Unread) LastDays(int days, int limit)
         {
             long now = nowMs();
             return Between(now - Math.Clamp(days, 1, 730) * DayMs, now, Math.Clamp(limit, 1, Most));
         }
 
-        /// <summary>Every incident that was going on at any moment between the two times, newest first.</summary>
-        public List<Incident> Between(long fromMs, long toMs) => Between(fromMs, toMs, Most);
+        /// <summary>Every incident that was going on at any moment between the two times, newest first. When the file cannot be
+        /// read, those that memory has, and why.</summary>
+        public (List<Incident> Found, string? Unread) Between(long fromMs, long toMs) => Between(fromMs, toMs, Most);
 
-        private List<Incident> Between(long fromMs, long toMs, int limit)
+        private (List<Incident> Found, string? Unread) Between(long fromMs, long toMs, int limit)
         {
+            string? unread = null;
             List<Incident> known;
             lock (gate) known = withoutFile.Concat(open.Values.Concat(closed.Values).Concat(past).Select(live => live.Row.Incident)).DistinctBy(incident => incident.Id).Select(Copy).ToList();
             if (store != null)
@@ -435,11 +440,11 @@ namespace Omnipotent.Services.ServerHealth
                     // Memory has the newest word on what it knows; the file has the rest.
                     var ids = known.Select(incident => incident.Id).ToHashSet();
                     known.AddRange(store.ReadIncidents(fromMs, toMs, limit).Where(row => ids.Add(row.Incident.Id)).Select(row => Copy(row.Incident)));
-                    LastError = null;
                 }
-                catch (Exception ex) { LastError = ex.Message; }
+                catch (Exception ex) { unread = ex.Message; }
+                LastError = unread;
             }
-            return known.Where(incident => incident.StartedMs <= toMs && !(incident.EndedMs < fromMs)).OrderByDescending(incident => incident.StartedMs).ThenByDescending(incident => incident.Id).Take(limit).ToList();
+            return (known.Where(incident => incident.StartedMs <= toMs && !(incident.EndedMs < fromMs)).OrderByDescending(incident => incident.StartedMs).ThenByDescending(incident => incident.Id).Take(limit).ToList(), unread);
         }
 
         /// <summary>Over already, but recent enough to count in the verdict (see <see cref="HealthNow.Lately"/>), newest first.</summary>

@@ -22,9 +22,7 @@ namespace Omnipotent.Tests.Demiurge
         public async Task OnlyABrowserThatHasNotEndedCountsAsRunning(string states, bool runs)
         {
             string ps = $"ps() {{ printf '{states}'; }}\n";
-            string functions = string.Join('\n', ContainerOrchestrator.BrowserLaunchScriptForExec.Split('\n').Where(l => l.StartsWith("chromium_")));
-            Assert.Equal(runs ? 0 : 1, (await RunAsync(ps + ContainerOrchestrator.ChromiumAlive)).ExitCode);
-            Assert.Equal(runs ? 0 : 1, (await RunAsync(ps + functions + "\nchromium_alive")).ExitCode);
+            Assert.Equal(runs ? 0 : 1, (await RunAsync(ps + ContainerOrchestrator.AliveShellFunction + "alive chromium")).ExitCode);
         }
 
         // Every program the launch script starts, except those that decide the outcome here.

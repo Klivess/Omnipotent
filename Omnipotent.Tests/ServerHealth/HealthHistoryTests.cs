@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Microsoft.Data.Sqlite;
 using Omnipotent.Services.ServerHealth;
 using Xunit.Abstractions;
 
@@ -680,7 +681,7 @@ public sealed class HealthHistoryTests : IDisposable
             var hour = history.Read("1h");
             Assert.Equal(58, 60 - Nulls(hour.Usage.Series.Single(series => series.Name == "KliveAPI").CpuPct));
             Assert.Equal((48 * 30 + 10 * 60) / 58.0, hour.Usage.Totals.Single().CpuPct, 0);
-            Assert.Null(history.LastReadError);
+            Assert.Empty(history.ReadErrors);
 
             // The five minutes of the power cut are of both runs.
             var cut = store.ReadUsage(HealthStore.Usage5, down - Minute, down).Single();
@@ -714,7 +715,7 @@ public sealed class HealthHistoryTests : IDisposable
 
         var history = History(null);
         (long From, long To) asked = default;
-        history.IncidentsBetween = (from, to) => { asked = (from, to); return all; };
+        history.IncidentsBetween = (from, to) => { asked = (from, to); return (all, null); };
         var report = history.Read("1y");
         Assert.Equal((report.FromMs, report.ToMs), asked);
         Assert.Equal(300, report.Incidents.Count);
@@ -740,7 +741,7 @@ public sealed class HealthHistoryTests : IDisposable
     {
         var all = Enumerable.Range(1, 400).Select(i => Wrong(i, now - i * 20 * Hour, Hour, i % 8 == 0 ? HealthTone.Warn : HealthTone.Crit)).ToList();
         var history = History(null);
-        history.IncidentsBetween = (_, _) => all;
+        history.IncidentsBetween = (_, _) => (all, null);
         var report = history.Read("1y");
         Assert.Equal(all.Where(incident => incident.Severity == HealthTone.Crit).Take(300), report.Incidents);
         Assert.Equal(all[7].EndedMs, report.IncidentsFromMs);
@@ -753,7 +754,7 @@ public sealed class HealthHistoryTests : IDisposable
         var store = new HealthStore(DbPath);
         foreach (var history in new[] { History(null), History(store) })
         {
-            history.IncidentsBetween = (_, _) => [incident];
+            history.IncidentsBetween = (_, _) => ([incident], null);
             store.Dispose();
             foreach (string range in new[] { "1h", "24h", "1y" })
             {
@@ -972,9 +973,13 @@ public sealed class HealthHistoryTests : IDisposable
             file.Write(rubbish);
         }
         for (int i = 0; i < 24; i++) { now += 5 * Second; history.Add(Reading(now, 90), [Service("KliveAPI", 85)]); }
+        history.Read("1y");
+        Assert.NotEmpty(history.ReadErrors);
         history.Flush();
         Assert.Contains("damaged", history.LastError);
         Assert.True(File.Exists(store.SetAside));
+        // What could not be read of the old file says nothing about the new one.
+        Assert.Empty(history.ReadErrors);
         history.Flush();
         Assert.Null(history.LastError);
         Assert.NotEmpty(store.ReadMetrics(HealthStore.Minutes, 0, long.MaxValue));
@@ -1063,6 +1068,42 @@ public sealed class HealthHistoryTests : IDisposable
         return () => Put(good);
     }
 
+    [Fact]
+    public void IncidentsThatCannotBeRead_AreNotTakenForNone()
+    {
+        using var store = new HealthStore(DbPath);
+        var tracker = new IncidentTracker(store, () => now);
+        var history = History(store);
+        history.IncidentsBetween = tracker.Between;
+        using (var file = new SqliteConnection($"Data Source={DbPath};Pooling=False"))
+        {
+            file.Open();
+            using var command = file.CreateCommand();
+            command.CommandText = "ALTER TABLE incidents RENAME TO gone";
+            command.ExecuteNonQuery();
+        }
+        Assert.True(history.Read("1y").IncidentsUnread);
+        string error = Assert.Single(history.ReadErrors);
+        Assert.StartsWith("The list of what went wrong could not be read: SQLite Error", error);
+        Assert.NotNull(tracker.LastDays(30, 500).Unread);
+        // Saving goes well all the time, and a shorter range that can be read does not make it unsaid.
+        history.Flush();
+        history.NoteRead(HealthHistory.WhatWentWrong, "1h", null);
+        Assert.Equal((null, error), (history.LastError, Assert.Single(history.ReadErrors)));
+        history.NoteRead(HealthHistory.WhatWentWrong, "1y", null);
+        Assert.Empty(history.ReadErrors);
+        // For the log it is said once, however often it is met and although it can be read by now.
+        Assert.Equal([error], history.TakeNewReadErrors());
+        Assert.Empty(history.TakeNewReadErrors());
+        // A list nobody asks for again does not keep the next one from being logged.
+        foreach (string days in new[] { "730", "30", "30" }) history.NoteRead(HealthHistory.WhatWentWrong, days, "gone");
+        Assert.Single(history.TakeNewReadErrors());
+        history.NoteRead(HealthHistory.WhatWentWrong, "30", "gone");
+        Assert.Empty(history.TakeNewReadErrors());
+        history.NoteRead(HealthHistory.WhatWentWrong, "7", "gone");
+        Assert.Single(history.TakeNewReadErrors());
+    }
+
     [Theory]
     [InlineData(HealthStore.Hours, "The figures of each hour")]
     [InlineData(HealthStore.UsageHours, "Who used the server in each hour")]
@@ -1077,24 +1118,24 @@ public sealed class HealthHistoryTests : IDisposable
         void MinuteLater() { Run(history, now + Minute, _ => 60, _ => [Service("Service1", 20)]); history.Flush(); }
         MinuteLater();
         Assert.Equal(201, Known().Length);
-        Assert.Null(history.LastReadError);
+        Assert.Empty(history.ReadErrors);
 
         var repair = DamageTheMiddleOf(table);
         MinuteLater();
         var known = Known();
-        output.WriteLine($"{known.Length} days, {history.LastReadError}");
+        output.WriteLine($"{known.Length} days, {string.Join(" ", history.ReadErrors)}");
         Assert.InRange(known.Length, 80, 140);
         Assert.Equal(Enumerable.Range(351, 14), known.TakeLast(14));
         // Neither a good save nor a shorter range that can be read makes it unsaid.
         MinuteLater();
         history.Read("30d");
         Assert.Null(history.LastError);
-        Assert.Equal($"{what} could not be read: SQLite Error 11: 'database disk image is malformed'.", history.LastReadError);
+        Assert.Equal($"{what} could not be read: SQLite Error 11: 'database disk image is malformed'.", Assert.Single(history.ReadErrors));
 
         repair();
         MinuteLater();
         Assert.Equal(201, Known().Length);
-        Assert.Null(history.LastReadError);
+        Assert.Empty(history.ReadErrors);
     }
 
     [Fact]
