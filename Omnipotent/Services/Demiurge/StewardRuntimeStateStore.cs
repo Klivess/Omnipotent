@@ -1913,7 +1913,8 @@ namespace Omnipotent.Services.Demiurge
         {
             ArgumentNullException.ThrowIfNull(trigger);
             DateTime now = Utc(nowUtc);
-            return Mutate(stewardID, expectedRevision, state =>
+            bool full = false;
+            var result = Mutate(stewardID, expectedRevision, state =>
             {
                 var copy = Clone(trigger);
                 if (string.IsNullOrWhiteSpace(copy.TriggerID)) copy.TriggerID = Guid.NewGuid().ToString("N");
@@ -1927,11 +1928,26 @@ namespace Omnipotent.Services.Demiurge
                         string.Equals(x.CoalescingKey, copy.CoalescingKey, StringComparison.OrdinalIgnoreCase));
 
                 PurgeStaleLocked(state, now);
-                if (state.PendingTriggers.Count >= MaxPendingTriggersPerSteward)
+                if (full = state.PendingTriggers.Count >= MaxPendingTriggersPerSteward)
                     return new(false, false, $"Pending trigger cap reached ({MaxPendingTriggersPerSteward}).");
                 state.PendingTriggers.Add(copy);
                 return new(true, true);
             }, now);
+            if (full) NoteFullInbox(stewardID, trigger.Kind, now);
+            return result;
+        }
+
+        private readonly ConcurrentDictionary<string, DateTime> fullInboxNotedAt = new(StringComparer.Ordinal);
+
+        /// <summary>Most callers have nowhere to report a refused item to, so it is said here: once an hour for each
+        /// Steward, and never what the item said.</summary>
+        private void NoteFullInbox(string stewardID, StewardWakeTriggerKind kind, DateTime now)
+        {
+            bool known = fullInboxNotedAt.TryGetValue(stewardID, out DateTime last);
+            if (known && now - last < TimeSpan.FromHours(1)) return;
+            if (known ? !fullInboxNotedAt.TryUpdate(stewardID, now, last) : !fullInboxNotedAt.TryAdd(stewardID, now)) return;
+            log($"Demiurge: the inbox of Steward {stewardID} is full ({MaxPendingTriggersPerSteward} items), so a new item ({kind}) was not stored. " +
+                "Others may follow; this is reported once an hour.");
         }
 
         public List<StewardWakeTrigger> ListPendingTriggers(string stewardID, bool includeClaimed = true)

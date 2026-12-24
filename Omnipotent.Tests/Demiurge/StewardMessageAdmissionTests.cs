@@ -105,6 +105,28 @@ namespace Omnipotent.Tests.Demiurge
         }
 
         [Fact]
+        public void AFullInbox_SaysSoOnceAnHour_WithoutTheText()
+        {
+            var said = new List<string>();
+            var store = new StewardRuntimeStateStore(said.Add, Path.Combine(temp, "full"));
+            var now = DateTime.UtcNow;
+            StewardRuntimeMutationResult Add(string id, int i, DateTime at) =>
+                store.EnqueueTrigger(id, new StewardWakeTrigger { TriggerID = $"t{i}", Payload = "private words", Kind = StewardWakeTriggerKind.HumanMessage }, nowUtc: at);
+            for (int i = 0; i < StewardRuntimeStateStore.MaxPendingTriggersPerSteward; i++) Assert.True(Add("s1", i, now).Applied);
+            Assert.Empty(said);
+
+            Assert.False(Add("s1", 1000, now).Applied);
+            Assert.False(Add("s1", 1001, now.AddMinutes(59)).Applied);
+            Assert.True(Add("s1", 5, now).Applied); // already there: nothing was lost
+            string line = Assert.Single(said);
+            Assert.Contains("s1", line);
+            Assert.DoesNotContain("private words", line);
+
+            Assert.False(Add("s1", 1002, now.AddMinutes(61)).Applied);
+            Assert.Equal(2, said.Count);
+        }
+
+        [Fact]
         public void APreferredItem_IsClaimedOnlyWhileItCanRun()
         {
             Store("first in line", TimeSpan.FromHours(2));
