@@ -1,5 +1,6 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Omnipotent.Services.KliveLLM;
 using Omnipotent.Services.OmniscienceV3.Kernel.Jobs;
 using Omnipotent.Services.OmniscienceV3.Kernel.Tactics;
 using Omnipotent.Services.OmniscienceV3.Knowledge.Entities;
@@ -8,6 +9,7 @@ using Omnipotent.Services.OmniscienceV3.Knowledge.Store;
 using Omnipotent.Services.OmniscienceV3.Storage;
 using Omnipotent.Services.OmniscienceV3.Storage.Sqlite;
 using Omnipotent.Services.OmniscienceV3.Temporal;
+using LlmService = Omnipotent.Services.KliveLLM.KliveLLM;
 
 namespace Omnipotent.Tests.OmniscienceV3.Knowledge
 {
@@ -91,6 +93,47 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
             Assert.Contains(plans, p => p.Kind is "birthday" or "date");
             // The promise was for the day after it was made, over a year ago, and nothing says it was kept: overdue.
             Assert.Contains(plans, p => p.Kind == "promise" && p.Status == "overdue");
+        }
+
+        /// <summary>The detective and the value groupings were cut off at their ceilings on the server (17 to 23 Dec 2026), and what
+        /// they had found was thrown away: nothing was stored, and the same question went out again later with the same room.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ADetectiveOrValueAnswerThatNeedsMoreRoom_IsAskedOnceMore_AndKept(bool switchedOn)
+        {
+            await using var h = await KnowledgeHarness.StartAsync(Now);
+            WireBackground(h, await PlantedFactCorpus.WriteAsync(h.Stores, Now));
+            h.Llm.On("deduction.detective", _ => """{"inferences":[],"hypotheses":[{"statement":"Is thinking of moving again","derived_from":["F1"],"confirm_queries":["moving"]}]}""");
+            h.Llm.Switches = name => switchedOn || name != LlmService.LongerSessionAnswersSwitch;
+            h.Llm.Intercept = r => (r.MaxOutputTokens ?? int.MaxValue) >= (r.Purpose switch { "deduction.detective" => 9_000, "deduction.values" => 5_000, _ => 0 }) ? null
+                : new LlmResult(false, "", null, LlmErrorKind.Truncated, "cut off", "length", "fake-model", "fake", 9_000, 9_000, r.MaxOutputTokens ?? 0, 30_000, 1);
+
+            var failures = new List<string>();
+            for (int round = 0; round < 5; round++)
+            {
+                failures.AddRange(await TurnAsync(h));
+                h.Clock.Advance(TimeSpan.FromMinutes(2));
+            }
+
+            Assert.True(failures.Count == 0, string.Join("\n", failures));
+            foreach (var (purpose, room) in new[] { ("deduction.detective", 7_500), ("deduction.values", 3_500) })
+            {
+                var asked = h.Llm.Requests.Where(r => r.Purpose == purpose).ToList();
+                Assert.NotEmpty(asked);
+                if (!switchedOn) { Assert.All(asked, r => Assert.Equal(room, r.MaxOutputTokens)); continue; }
+                Assert.Equal(0, asked.Count % 2);
+                for (int i = 0; i < asked.Count; i += 2)
+                {
+                    Assert.Equal(room, asked[i].MaxOutputTokens);
+                    Assert.Equal(asked[i] with { MaxOutputTokens = 2 * room }, asked[i + 1]);
+                }
+            }
+            using var c = h.Stores.Intel.OpenRead();
+            Assert.Equal(switchedOn, c.Scalar<long>(null, "SELECT COUNT(*) FROM kn_hypotheses") > 0);
+            Assert.Equal(switchedOn, c.Scalar<long>(null, "SELECT COUNT(*) FROM kn_value_groups") > 0);
+            // Cut off or not, the detective has had its turn: it is not queued again at once.
+            Assert.True(c.Scalar<long>(null, "SELECT COUNT(*) FROM kn_person_state WHERE last_detective_ms IS NOT NULL") > 0);
         }
 
         [Fact]

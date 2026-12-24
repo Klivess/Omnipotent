@@ -44,6 +44,13 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
         public bool Uncached { get; set; }
         public int? AnswerTokensWithinCacheLife(AIRouterWorkClass workClass) => AnswerTokens;
 
+        /// <summary>What the provider counts in a request's prompt (null: a quarter of its characters).</summary>
+        public Func<LlmRequest, int>? CountTokens { get; set; }
+
+        /// <summary>KliveLLM's off switches, by name.</summary>
+        public Func<string, bool> Switches { get; set; } = _ => true;
+        public Task<bool> SwitchedOnAsync(string name) => Task.FromResult(Switches(name));
+
         public sealed record FakeCall(string Purpose, string SessionKey, string SystemPrompt, string Prompt, string Question, int Seed, int TurnInSession, AIRouterWorkClass WorkClass);
 
         /// <summary>Registers the JSON answer for a purpose (null = the model refuses).</summary>
@@ -115,7 +122,7 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
             }
             if (json == null) return Task.FromResult(new LlmResult(false, null, null, LlmErrorKind.Refused, "refused", "stop", "fake-model", "fake", 100, 0, 0, 10, 1));
             lock (history) history.Add(json);
-            int promptTokens = prompt.Length / 4;
+            int promptTokens = CountTokens?.Invoke(request) ?? prompt.Length / 4;
             bool again = !sent.TryAdd(request.SessionKey, true);
             if (Uncached) return Task.FromResult(new LlmResult(true, json, json, LlmErrorKind.None, null, "stop", "fake-model", "fake", promptTokens, 0, json.Length / 4, prompt.Length, 1));
             return Task.FromResult(new LlmResult(true, json, json, LlmErrorKind.None, null, "stop", "fake-model", "fake", promptTokens, again ? promptTokens : 0, json.Length / 4, prompt.Length, 1));

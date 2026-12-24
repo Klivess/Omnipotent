@@ -9,7 +9,8 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
     {
         public const string Ok = "ok";
         public const string Cancelled = "cancelled";
-        /// <summary>Refused before anything was sent: paused, over budget, spending not allowed, no usable router.</summary>
+        /// <summary>Refused before anything was sent: paused, over budget, spending not allowed, no usable router, or a
+        /// provider background calls are held for.</summary>
         public const string Blocked = "blocked";
         public const string RateLimited = "rate_limited";
         public const string Timeout = "timeout";
@@ -54,7 +55,8 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
             RemoteLLMFailureKind.ProviderUnavailable => Unavailable,
             RemoteLLMFailureKind.EmptyResponse => Empty,
             RemoteLLMFailureKind.Paused or RemoteLLMFailureKind.BudgetExceeded
-                or RemoteLLMFailureKind.SpendingNotAllowed or RemoteLLMFailureKind.RouterUnavailable => Blocked,
+                or RemoteLLMFailureKind.SpendingNotAllowed or RemoteLLMFailureKind.RouterUnavailable
+                or RemoteLLMFailureKind.ProviderHeld => Blocked,
             _ => Error,
         };
 

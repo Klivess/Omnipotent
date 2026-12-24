@@ -47,6 +47,8 @@ namespace Omnipotent.Services.KliveLLM
         SpendingNotAllowed,
         /// <summary>The router the service is assigned to does not exist, is switched off or cannot serve it.</summary>
         RouterUnavailable,
+        /// <summary>A background call not sent, because the provider refuses everything at the moment.</summary>
+        ProviderHeld,
     }
 
     /// <summary>
@@ -81,6 +83,10 @@ namespace Omnipotent.Services.KliveLLM
         public int? RequestedMaxTokens { get; }
         public int? AffordableMaxTokens { get; }
         public TimeSpan? RetryAfter { get; }
+        /// <summary>How long background calls to this model are held, when this refusal opened the hold or met it.</summary>
+        public TimeSpan? HeldFor { get; internal set; }
+        /// <summary>The KliveLLM router that refused the call, when the call got as far as one.</summary>
+        public string? RouterId { get; internal set; }
 
         public bool IsRetryable => Kind is RemoteLLMFailureKind.Network
             or RemoteLLMFailureKind.Timeout
@@ -1814,8 +1820,12 @@ namespace Omnipotent.Services.KliveLLM
         /// Off by default so every existing AIRouter caller keeps the provider's default reasoning;
         /// KliveAgent opts in, which is what makes its adaptive low/medium/high real on AIRouter.
         /// </param>
+        /// <param name="streamLongAnswer">
+        /// For a caller that takes its answer whole: when it may be long, receive it as a stream all the same
+        /// (<see cref="SendLongAnswerAsync"/>), so the five minutes one request may take do not cut it off.
+        /// </param>
         public async Task<KliveLLMResponse> QueryToolSessionAsync(string sessionId, List<HFWrapper.HFTool> tools, int? maxTokensOverride = null, string? modelOverride = null, CancellationToken cancellationToken = default, Action<string>? onToken = null, string? thinkingOverride = null, Action<HFWrapper.HFToolCall>? onToolCallComplete = null, IReadOnlyList<string>? modelRoutes = null, int? compactAboveTokensOverride = null, int? compactKeepRecentMessagesOverride = null, int? contextWindowTokensOverride = null, bool enableOpenRouterContextCompression = false, ModelSamplingParameters? samplingParameters = null, int compactProtectPrefixMessages = 0, AIRouterWorkClass? workClass = null, bool honourThinkingOnAIRouter = false, object? toolChoice = null, object? responseFormat = null,
-            LlmCaller? caller = null, [System.Runtime.CompilerServices.CallerFilePath] string callerFile = "")
+            LlmCaller? caller = null, [System.Runtime.CompilerServices.CallerFilePath] string callerFile = "", bool streamLongAnswer = false)
         {
             KliveLLMSession session;
             List<HFWrapper.HFMessage> snapshot;
@@ -1973,7 +1983,8 @@ namespace Omnipotent.Services.KliveLLM
                     toolChoice: toolChoice,
                     responseFormat: responseFormat,
                     plan: plan,
-                    lane: who);
+                    lane: who,
+                    streamLongAnswer: streamLongAnswer);
             }
             catch (Exception ex)
             {
@@ -2540,6 +2551,10 @@ namespace Omnipotent.Services.KliveLLM
             var trace = CurrentTrace;
             string laneKey = trace?.Caller.Key ?? lane.Key;
             string service = trace?.Caller.Service ?? lane.Service;
+            // With a fallback to go to, the circuit decides (see LlmCircuitBreaker).
+            bool holds = plan.Decision.Fallbacks.Count == 0 && trace?.WorkClass == nameof(AIRouterWorkClass.Background)
+                && await SwitchedOnAsync(ProviderHoldSwitch);
+            long revision = Routing.Peek.Revision;
             for (int i = 0; ; i++)
             {
                 var route = plan.Routes[i];
@@ -2551,9 +2566,14 @@ namespace Omnipotent.Services.KliveLLM
                     if (redirected) trace.Flags |= Telemetry.LlmCallFlags.Redirected;
                     if (route.Pin) trace.Flags |= Telemetry.LlmCallFlags.Pinned;
                 }
+                long probe = holds ? EnterProviderHold(route, model, revision) : 0;
                 try
                 {
-                    var response = await send(route, model);
+                    HFWrapper.HFLLMInferenceResponse response;
+                    try { response = await send(route, model); }
+                    catch (RemoteLLMException ex) { ex.RouterId = route.Router.Id; throw; }
+                    Gates.ClearProvider(route.Router.Id, model);
+                    probe = 0;
                     if (plan.Routes.Count > 1) Circuits.RecordSuccess(laneKey, route.Router.Id);
                     if (trace != null) trace.LastResponse = response;
                     return response;
@@ -2567,6 +2587,16 @@ namespace Omnipotent.Services.KliveLLM
                 {
                     Circuits.RecordFailure(laneKey, route.Router.Id, ex.Message);
                     throw;
+                }
+                catch (RemoteLLMException ex) when (holds && !cancellationToken.IsCancellationRequested && IsRefusingEverything(ex, route.Config!))
+                {
+                    await HoldProviderAsync(route, model, ex, revision, probe);
+                    probe = 0;
+                    throw;
+                }
+                finally
+                {
+                    if (probe != 0) Gates.EndProbe(route.Router.Id, model, probe);
                 }
             }
         }
@@ -2597,7 +2627,8 @@ namespace Omnipotent.Services.KliveLLM
             object? toolChoice = null,
             object? responseFormat = null,
             LlmCallPlan? plan = null,
-            LlmCaller? lane = null)
+            LlmCaller? lane = null,
+            bool streamLongAnswer = false)
         {
             var who = lane ?? LlmConsumerCatalog.Callers.Internal;
             plan ??= await PlanCallAsync(who, forceFreeModel, toolSession: true);
@@ -2614,14 +2645,19 @@ namespace Omnipotent.Services.KliveLLM
             return await SendWithFallbackAsync(plan, who, cancellationToken, requested, async (route, primaryModel) =>
             {
                 RemoteLLMProviderConfiguration remoteProvider = route.Config!;
+                // Added routers and OpenAI refuse an empty tools array ("omit the field entirely"): every call that offers no
+                // tools failed there. AIRouter and OpenRouter take one, and keep the bytes they have always been sent.
+                bool omitTools = tools is { Count: 0 }
+                    && remoteProvider.Provider is LLMProvider.CustomOpenAI or LLMProvider.OpenAI
+                    && await SwitchedOnAsync(OmitEmptyToolsSwitch);
                 HFWrapper.HFLLMInferenceRequest payload = new HFWrapper.HFLLMInferenceRequest()
                 {
                     model = primaryModel,
                     stream = false,
                     max_tokens = maxTokensOverride,
-                    // Sent as given, an empty list included: no caller's request bytes change here. A caller
-                    // that must not send an empty array passes none (the gateway does), and the key is left out.
-                    tools = tools,
+                    // Otherwise sent as given, an empty list included. A caller that must never send an empty
+                    // array passes none (the gateway does), and the key is left out.
+                    tools = omitTools ? null : tools,
                     tool_choice = toolChoice,
                     response_format = responseFormat,
                 };
@@ -2646,7 +2682,7 @@ namespace Omnipotent.Services.KliveLLM
                 var stopwatch = System.Diagnostics.Stopwatch.StartNew();
                 var response = await SendInferencePayloadAsync(
                     remoteProvider, payload, cancellationToken, onToken, onToolCallComplete,
-                    cachePrefixHint, workClass);
+                    cachePrefixHint, workClass, streamLongAnswer);
                 stopwatch.Stop();
                 response.request_provider = remoteProvider.Provider.ToString();
                 response.request_duration_ms = stopwatch.ElapsedMilliseconds;
@@ -3083,10 +3119,14 @@ namespace Omnipotent.Services.KliveLLM
             Action<string>? onToken,
             Action<HFWrapper.HFToolCall>? onToolCallComplete = null,
             string? cachePrefixHint = null,
-            AIRouterWorkClass? workClass = null)
+            AIRouterWorkClass? workClass = null,
+            bool streamLongAnswer = false)
         {
             if (remoteProvider.Provider == LLMProvider.Anthropic)
                 return await SendAnthropicPayloadAsync(remoteProvider, payload, cancellationToken, onToken, onToolCallComplete);
+            if (onToken == null && streamLongAnswer && workClass == AIRouterWorkClass.Background
+                && payload.max_tokens >= LongAnswerTokens && await SwitchedOnAsync(StreamLongAnswersSwitch + remoteProvider.RouterId))
+                return await SendLongAnswerAsync(remoteProvider, payload, cancellationToken, onToolCallComplete, cachePrefixHint, workClass);
             if (onToken == null)
                 return await SendPayloadWithRetryAsync(remoteProvider, payload, cancellationToken,
                     cachePrefixHint, workClass);
@@ -3154,7 +3194,9 @@ namespace Omnipotent.Services.KliveLLM
             CancellationToken cancellationToken,
             Action<HFWrapper.HFToolCall>? onToolCallComplete = null,
             string? cachePrefixHint = null,
-            AIRouterWorkClass? workClass = null)
+            AIRouterWorkClass? workClass = null,
+            AIRouterSlotIntent intent = AIRouterSlotIntent.Turn,
+            LongAnswerLimits? limits = null)
         {
             payload.stream = true;
             payload.stream_options = new { include_usage = true };
@@ -3167,17 +3209,19 @@ namespace Omnipotent.Services.KliveLLM
             // request/response round-trip, so the lease is method-scoped: it is released when the SSE
             // body ends. Non-flat-fee providers get null and pass straight through.
             using AIRouterFairUseLease? fairUse = await AcquireFairUseAsync(remoteProvider, payload,
-                cancellationToken, cachePrefixHint, workClass, AIRouterSlotIntent.Turn);
+                cancellationToken, cachePrefixHint, workClass, intent);
             using var routerGate = await EnterRouterGateAsync(remoteProvider, trace, cancellationToken);
             long attemptQueueMs = fairUse?.QueueDurationMs ?? 0;
             trace?.AddQueue(attemptQueueMs);
             trace?.NoteParked(fairUse?.ParkedMs);
             trace?.SetState(Telemetry.LlmCallState.AwaitingProvider);
             var providerStopwatch = System.Diagnostics.Stopwatch.StartNew();
-            // Only an observing caller opts into the idle bound; everyone else keeps the historical
-            // unbounded read. The pulse is legitimate only because every wait it covers is bounded:
+            // Only an observing caller or a long answer (see SendLongAnswerAsync) has an idle bound; everyone
+            // else keeps the historical unbounded read. The pulse is legitimate only because every wait it covers is bounded:
             // headers by the HttpClient timeout, each silent read by the idle limit.
-            TimeSpan? idleLimit = CurrentActivityScope?.StreamIdleTimeout;
+            TimeSpan? idleLimit = CurrentActivityScope?.StreamIdleTimeout ?? limits?.Silence;
+            using var ceiling = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            if (limits != null) ceiling.CancelAfter(limits.Ceiling);
             string providerName = remoteProvider.DisplayName;
             using var pulse = StartActivityPulse(KliveLLMActivityKind.AwaitingProvider,
                 () => $"waiting for {providerName} to start answering");
@@ -3198,12 +3242,23 @@ namespace Omnipotent.Services.KliveLLM
             catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
             {
                 trace?.NoteAttempt(Telemetry.LlmOutcome.Of(ex), null, attemptQueueMs, providerStopwatch.ElapsedMilliseconds);
-                throw;
+                // Left as it is, a failure to connect lets a long answer go on to the buffered path. A provider that took
+                // the request and kept it for minutes may be writing the answer: that one is not sent again from here.
+                if (limits == null || (ex is not OperationCanceledException && providerStopwatch.Elapsed < limits.QuickFailure)) throw;
+                throw new RemoteLLMException(ex is OperationCanceledException ? RemoteLLMFailureKind.Timeout : RemoteLLMFailureKind.Network,
+                    $"{remoteProvider.DisplayName} did not start answering: {ex.Message}", remoteProvider.DisplayName,
+                    payload.model ?? remoteProvider.Model, requestedMaxTokens: payload.max_tokens, innerException: ex);
             }
             using var response = sent;
             if (!response.IsSuccessStatusCode)
             {
-                string body = await response.Content.ReadAsStringAsync(cancellationToken);
+                string body;
+                using (var bodyLimit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                {
+                    if (limits != null) bodyLimit.CancelAfter(limits.Silence);
+                    try { body = await response.Content.ReadAsStringAsync(bodyLimit.Token); }
+                    catch (Exception) when (limits != null && !cancellationToken.IsCancellationRequested) { body = ""; } // the status says enough
+                }
                 trace?.NoteAttempt(Telemetry.LlmOutcome.OfStatus(response.StatusCode, body), (int)response.StatusCode,
                     attemptQueueMs, providerStopwatch.ElapsedMilliseconds, GetProviderRetryAfter(response));
                 // The caller falls back to the buffered path on any streaming failure. If this was a
@@ -3220,11 +3275,11 @@ namespace Omnipotent.Services.KliveLLM
                             payload.model, response.StatusCode, retryAfter: coolOff);
                 }
                 var failureKind = ClassifyRemoteFailure(response.StatusCode, body);
-                if (failureKind is RemoteLLMFailureKind.Authentication or RemoteLLMFailureKind.ModelUnavailable)
+                if (limits != null || failureKind is RemoteLLMFailureKind.Authentication or RemoteLLMFailureKind.ModelUnavailable)
                     throw new RemoteLLMException(failureKind,
                         $"{remoteProvider.DisplayName} streaming request failed with status {(int)response.StatusCode} ({response.ReasonPhrase}). Body: {body}",
                         remoteProvider.DisplayName, payload.model ?? remoteProvider.Model,
-                        response.StatusCode, payload.max_tokens, retryAfter: GetProviderRetryAfter(response));
+                        response.StatusCode, payload.max_tokens, limits == null ? null : ParseAffordableMaxTokens(body), GetProviderRetryAfter(response));
                 throw new HttpRequestException(
                     $"{remoteProvider.DisplayName} streaming request failed with status {(int)response.StatusCode} ({response.ReasonPhrase}). Body: {body}");
             }
@@ -3237,6 +3292,8 @@ namespace Omnipotent.Services.KliveLLM
             bool sawDone = false;
             string streamError = null;
             Exception streamDrop = null;
+            bool sawData = false;
+            StringBuilder plainReply = null; // a long answer from a router that ignored stream=true: one ordinary JSON reply
             // The generation id and the model that actually served the request (which may be an
             // OpenRouter fallback, not the one we asked for). Callers meter cost and pin routes on
             // these, so a streamed response must report them exactly as the buffered path does.
@@ -3269,7 +3326,7 @@ namespace Omnipotent.Services.KliveLLM
             {
                 await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
                 using var reader = new StreamReader(stream, Encoding.UTF8);
-                using var idle = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                using var idle = CancellationTokenSource.CreateLinkedTokenSource(ceiling.Token);
                 if (idleLimit is { } firstLimit) idle.CancelAfter(firstLimit);
                 long reasoningChars = 0;
 
@@ -3282,17 +3339,31 @@ namespace Omnipotent.Services.KliveLLM
                     }
                     catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && idleLimit.HasValue)
                     {
+                        if (limits != null && finishReason != null) break; // the answer is whole; only the end of the stream is missing
                         trace?.NoteAttempt(Telemetry.LlmOutcome.Stalled, (int)response.StatusCode, attemptQueueMs, providerStopwatch.ElapsedMilliseconds);
+                        // The timeout this was on the buffered path: nobody has seen any of the answer, so a lane's
+                        // fallback router may still take the call.
+                        if (limits != null)
+                            throw new RemoteLLMException(RemoteLLMFailureKind.Timeout, ceiling.IsCancellationRequested
+                                    ? $"{remoteProvider.DisplayName} was still answering after {limits.Ceiling.TotalMinutes:0.#} minutes."
+                                    : $"{remoteProvider.DisplayName} stopped sending data for {idleLimit.Value.TotalSeconds:0}s.",
+                                remoteProvider.DisplayName, payload.model ?? remoteProvider.Model, requestedMaxTokens: payload.max_tokens);
                         throw new KliveLLMStreamStalledException(idleLimit.Value,
                             contentSb.Length > 0 || toolCallsByIndex.Count > 0);
                     }
                     if (line == null) break;
                     // Any line — data, keep-alive comment or blank separator — proves the connection
                     // is alive, so each one restarts the silence clock.
-                    if (idleLimit is { } limit) idle.CancelAfter(limit);
+                    if (idleLimit is { } limit && (limits == null || finishReason == null)) idle.CancelAfter(limit);
                     cancellationToken.ThrowIfCancellationRequested();
                     if (line.Length == 0) continue;
+                    if (limits != null && !sawData && (plainReply != null || line.TrimStart().StartsWith('{')))
+                    {
+                        (plainReply ??= new StringBuilder()).Append(line).Append('\n');
+                        continue;
+                    }
                     if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+                    sawData = true;
 
                     var data = line.Substring(5).Trim();
                     if (data == "[DONE]") { sawDone = true; break; }
@@ -3312,6 +3383,7 @@ namespace Omnipotent.Services.KliveLLM
                     if (streamError != null) break;
                     if (choice == null) continue;
                     if (!string.IsNullOrEmpty(choice.finish_reason)) finishReason = choice.finish_reason;
+                    if (limits != null && finishReason != null) idle.CancelAfter(limits.AfterFinish);
 
                     var delta = choice.delta;
                     if (delta == null) continue;
@@ -3361,15 +3433,35 @@ namespace Omnipotent.Services.KliveLLM
                     // A tool_call becomes dispatchable as soon as a later index starts streaming.
                     FireCompletedToolCalls(all: false);
                 }
+
+                // Read as the buffered path reads it. Half a reply does not parse, and is a dropped stream below.
+                if (plainReply != null && JsonConvert.DeserializeObject<HFWrapper.HFLLMInferenceResponse>(plainReply.ToString()) is { } whole)
+                {
+                    sawDone = true;
+                    (generationId, servedModel, usage, openRouterMetadata) = (whole.id, whole.model, whole.usage, whole.openrouter_metadata);
+                    var choice = whole.choices?.FirstOrDefault();
+                    finishReason = choice?.finish_reason;
+                    if (DescribeReplyError(null, finishReason) != null)
+                    {
+                        var body = JObject.Parse(plainReply.ToString());
+                        streamError = DescribeReplyError(body.SelectToken("choices[0].error") ?? body["error"], finishReason);
+                    }
+                    contentSb.Append(HFWrapper.ContentToText(choice?.message?.content));
+                    foreach (var call in choice?.message?.tool_calls?.Where(c => c?.function != null) ?? Enumerable.Empty<HFWrapper.HFToolCall>())
+                    {
+                        argsByIndex[toolCallsByIndex.Count] = new StringBuilder(call.function.arguments);
+                        toolCallsByIndex[toolCallsByIndex.Count] = call;
+                    }
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 throw;
             }
-            catch (Exception ex) when (ex is not KliveLLMStreamStalledException
-                && (contentSb.Length > 0 || toolCallsByIndex.Count > 0))
+            catch (Exception ex) when (ex is not (KliveLLMStreamStalledException or RemoteLLMException)
+                && (limits != null || contentSb.Length > 0 || toolCallsByIndex.Count > 0))
             {
-                // Mid-stream drop after output had started; judged below.
+                // Mid-stream drop after output had started (in a long answer, after the headers); judged below.
                 streamDrop = ex;
             }
 
@@ -3389,6 +3481,14 @@ namespace Omnipotent.Services.KliveLLM
                         : $"{remoteProvider.DisplayName} stream dropped before the reply finished ({streamDrop?.Message ?? "the body ended early"}).",
                     remoteProvider.DisplayName, payload.model ?? remoteProvider.Model,
                     requestedMaxTokens: payload.max_tokens, innerException: streamDrop);
+            }
+
+            // A stream that ended in good order without ever holding an answer is the buffered path's empty completion.
+            if (limits != null && finishReason == null && contentSb.Length == 0 && toolCallsByIndex.Count == 0)
+            {
+                trace?.NoteAttempt(Telemetry.LlmOutcome.Empty, (int)response.StatusCode, attemptQueueMs, providerStopwatch.ElapsedMilliseconds);
+                throw new RemoteLLMException(RemoteLLMFailureKind.EmptyResponse, $"{remoteProvider.DisplayName} returned an empty completion payload.",
+                    remoteProvider.DisplayName, payload.model ?? remoteProvider.Model, requestedMaxTokens: payload.max_tokens);
             }
 
             // Stream finished — every remaining tool_call is now complete.
@@ -3470,6 +3570,7 @@ namespace Omnipotent.Services.KliveLLM
                 HttpResponseMessage response;
                 string responseContent;
                 string? responseCacheStatus = null;
+                TimeSpan? coolOffSet = null; // the shared AIRouter pause, once this attempt has set it
                 // Every ATTEMPT is another request against the per-minute windows, so admission is
                 // re-acquired per attempt rather than once per call. The lease holds the parallel slot
                 // only for the HTTP exchange; its window entry outlives disposal for the full minute.
@@ -3512,6 +3613,15 @@ namespace Omnipotent.Services.KliveLLM
                         responseContent = await response.Content.ReadAsStringAsync(cancellationToken);
                     }
                     responseCacheStatus = ReadHeader(response, "X-OpenRouter-Cache-Status");
+                    // The pause is set while this call still holds its slot. Handing the slot back dispatches the next
+                    // caller at once, and set after that, the pause let one more request leave to be refused as well.
+                    if (remoteProvider.Provider == LLMProvider.AIRouter && !response.IsSuccessStatusCode
+                        && ((int)response.StatusCode == 429 || IsUpstreamRateLimitBody(responseContent))
+                        && await SwitchedOnAsync(PauseBeforeReleaseSwitch))
+                    {
+                        coolOffSet = ResolveAIRouterCoolOff(GetProviderRetryAfter(response));
+                        FairUse.Penalize(coolOffSet.Value);
+                    }
                 }
                 // A deliberate cancellation (manual Stop / stall watchdog) surfaces as an
                 // OperationCanceledException tied to our token — it is NOT a transient blip, so
@@ -3575,8 +3685,8 @@ namespace Omnipotent.Services.KliveLLM
                         // the original retry time. Public per-minute limits do not bound every 429.
                         if (rateLimited && remoteProvider.Provider == LLMProvider.AIRouter)
                         {
-                            var coolOff = ResolveAIRouterCoolOff(GetProviderRetryAfter(response));
-                            FairUse.Penalize(coolOff);
+                            var coolOff = coolOffSet ?? ResolveAIRouterCoolOff(GetProviderRetryAfter(response));
+                            if (coolOffSet == null) FairUse.Penalize(coolOff);
                             maxAttempts = Math.Max(maxAttempts, AIRouterRateLimitMaxAttempts);
                             if (attempt < maxAttempts && coolOff <= AIRouterMaxCoolOff)
                             {
@@ -3760,9 +3870,11 @@ namespace Omnipotent.Services.KliveLLM
         }
 
         /// <summary>Returns the sole safe 402 retry size, or null when downshifting cannot help.</summary>
-        internal static int? CalculateAffordableRetryMaxTokens(string? responseContent, int? requestedMaxTokens)
+        internal static int? CalculateAffordableRetryMaxTokens(string? responseContent, int? requestedMaxTokens) =>
+            AffordableRetryMaxTokens(ParseAffordableMaxTokens(responseContent), requestedMaxTokens);
+
+        private static int? AffordableRetryMaxTokens(int? affordable, int? requestedMaxTokens)
         {
-            int? affordable = ParseAffordableMaxTokens(responseContent);
             if (!affordable.HasValue) return null;
 
             long withSafetyMargin = (long)Math.Floor(affordable.Value * AffordableTokenSafetyFraction);
@@ -3861,10 +3973,13 @@ namespace Omnipotent.Services.KliveLLM
             || ex is System.IO.IOException
             || ex is System.Net.Sockets.SocketException;
 
-        private static async Task DelayBeforeRetryAsync(int attempt, HttpResponseMessage? response, CancellationToken cancellationToken = default, bool rateLimited = false)
+        private static Task DelayBeforeRetryAsync(int attempt, HttpResponseMessage? response, CancellationToken cancellationToken = default, bool rateLimited = false) =>
+            WaitBeforeRetryAsync(attempt, GetProviderRetryAfter(response), cancellationToken, rateLimited);
+
+        private static async Task WaitBeforeRetryAsync(int attempt, TimeSpan? providerRetryAfter, CancellationToken cancellationToken, bool rateLimited)
         {
             TimeSpan delay;
-            if (GetBoundedRetryAfter(response) is TimeSpan retryAfter && retryAfter > TimeSpan.Zero)
+            if (providerRetryAfter is { } requested && BoundProviderRetryAfter(requested) is var retryAfter && retryAfter > TimeSpan.Zero)
             {
                 delay = retryAfter; // honour provider's Retry-After, bounded to the in-wake policy
             }
@@ -3892,8 +4007,6 @@ namespace Omnipotent.Services.KliveLLM
             return requested;
         }
 
-        private static TimeSpan? GetBoundedRetryAfter(HttpResponseMessage? response) =>
-            GetProviderRetryAfter(response) is TimeSpan requested ? BoundProviderRetryAfter(requested) : null;
 
         internal static TimeSpan BoundProviderRetryAfter(TimeSpan requested)
         {
@@ -4156,6 +4269,8 @@ namespace Omnipotent.Services.KliveLLM
             public long CallId { get; set; }
             /// <summary>The KliveLLM router that served the call (openrouter, airouter, an added router's id…).</summary>
             public string? RouterId { get; set; }
+            /// <summary>The model the request named; <see cref="Model"/> is the one the answer names.</summary>
+            public string? ModelSent { get; set; }
             public string? RouterName { get; set; }
             /// <summary>per_token, flat or free.</summary>
             public string? Billing { get; set; }

@@ -27,6 +27,10 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
         /// Not for calls that shrink their input instead (extraction splits its slice).
         /// </summary>
         public bool LongerWhenCutOff { get; init; }
+        /// <summary>The call is a question over a session's opening, which can fill the window: the longer try is made only where
+        /// the opening and the longer answer fit together, and one that fails for a reason of its own leaves the cut-off
+        /// answer standing, so a job goes on as it did without it.</summary>
+        internal bool OverAnOpening { get; init; }
     }
 
     /// <summary>
@@ -53,6 +57,19 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
 
         public TokenEstimator Estimator { get; }
 
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TokenEstimator> refusedEstimators = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// The estimate to plan prompts of one purpose with: <see cref="Estimator"/>, until the provider has refused one of them
+        /// as too long. From then on (until a restart) they have an estimate of their own, begun at what the refusal counted:
+        /// every other service's lighter text pulls the shared one down again within minutes, and the next reading would be
+        /// planned as large as the one refused.
+        /// </summary>
+        public TokenEstimator EstimatorFor(string purpose) => refusedEstimators.TryGetValue(purpose, out var own) ? own : Estimator;
+
+        /// <summary>Whether refusals for size are learned from (KliveLLM's switch).</summary>
+        internal Task<bool> LearnsFromRefusalsAsync() => client.SwitchedOnAsync(KliveLLM.KliveLLM.LearnFromRefusalsSwitch);
+
         public bool CircuitOpen => clock.NowMs < Interlocked.Read(ref circuitOpenUntilMs);
 
         private sealed record Hold(string? Reason, long SinceMs, long? CheckedMs);
@@ -63,7 +80,8 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
 
         /// <summary>
         /// Why KliveLLM refuses background model calls right now (paused from the KliveLLM page, over budget, not allowed to
-        /// spend), or null. While it is set the background lane takes no job (<see cref="LlmBackgroundGate"/>), and a job
+        /// spend, or a provider that refuses everything), or null.
+        /// While it is set the background lane takes no job (<see cref="LlmBackgroundGate"/>), and a job
         /// whose call was refused goes back to wait without the attempt being counted. Until 1 Dec 2026 a pause failed every
         /// call as an ordinary error, each job was retried until it was dead, and 25,937 background jobs died during one
         /// pause; nothing of it would have resumed when the pause was lifted.
@@ -72,6 +90,13 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
 
         /// <summary>Since when background calls have been refused (0 when they are not).</summary>
         public long HeldSinceMs => hold.Reason == null ? 0 : hold.SinceMs;
+
+        /// <summary>Whether a job may have been put back to wait for longer than the refusal it met now lasts. True at the start:
+        /// a hold does not outlive a restart, and the waits given out under it do.</summary>
+        private volatile bool jobsPutBack = true;
+
+        /// <summary>What the reason of a job put back to wait begins with.</summary>
+        private const string PutBack = "Waiting: ";
 
         /// <summary>Asks KliveLLM again whether background calls are refused, when the last answer is older than
         /// <paramref name="maxAge"/>. A failure to ask leaves the answer as it was.</summary>
@@ -85,6 +110,19 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception) { return seen.Reason; }
             NoteHold(reason, now);
+            if (reason != null) jobsPutBack = true;
+            else if (jobsPutBack)
+            {
+                // The refusal ended early (the route changed, or someone waiting was answered): a provider can ask for a day, and
+                // its jobs would wait it out. They still come after the jobs that met nothing, so one of those tries it first.
+                jobsPutBack = false;
+                try { await JobQueue.EndWaitsAsync(intel, PutBack, now + (long)HeldRetry.TotalMilliseconds, ct).ConfigureAwait(false); }
+                catch (Exception ex)
+                {
+                    jobsPutBack = true; // tried again at the next look
+                    if (ex is OperationCanceledException && ct.IsCancellationRequested) throw;
+                }
+            }
             return reason;
         }
 
@@ -116,7 +154,7 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
         {
             string effort = (request.ReasoningEffort ?? (request.MaxOutputTokens is int cap && cap <= ShortAnswerTokens ? "off" : DefaultReasoningEffort))
                 .Trim().ToLowerInvariant();
-            int headroom = effort switch { "off" => 256, "low" => 1_500, "medium" => 4_000, _ => 8_000 };
+            int headroom = Headroom(effort);
             return request with
             {
                 ReasoningEffort = effort,
@@ -125,6 +163,9 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
                 Turns = WellFormed(request.Turns),
             };
         }
+
+        /// <summary>The tokens <see cref="Shape"/> adds to a call's ceiling for the model's thinking.</summary>
+        internal static int Headroom(string effort) => effort.Trim().ToLowerInvariant() switch { "off" => 256, "low" => 1_500, "medium" => 4_000, _ => 8_000 };
 
         /// <summary>The turns with any half surrogate pair replaced (chat text is not always well-formed, and a request body
         /// that is not valid Unicode is refused or mangled on the way). The same list when nothing needed replacing.</summary>
@@ -144,40 +185,56 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
         public async Task<LlmResult> CallAsync(LlmCall call, CancellationToken ct)
         {
             var request = Shape(call.Request);
-            LlmResult result = await client.QueryAsync(request, ct).ConfigureAwait(false);
-            await LogAsync(call, request, result, ct).ConfigureAwait(false);
+            LlmResult result = await SendAsync(call, request, ct).ConfigureAwait(false);
 
             if (!result.Success && call.Repack != null && result.ErrorKind is LlmErrorKind.ContextOverflow or LlmErrorKind.RequestTooLarge)
             {
                 double shrink = result.ErrorKind == LlmErrorKind.ContextOverflow ? 0.85 : 0.7;
                 request = Shape(call.Repack(shrink));
-                result = await client.QueryAsync(request, ct).ConfigureAwait(false);
-                await LogAsync(call, request, result, ct).ConfigureAwait(false);
+                result = await SendAsync(call, request, ct).ConfigureAwait(false);
             }
 
-            if (!result.Success && call.LongerWhenCutOff && request.MaxOutputTokens is int sent && CutOff(result, sent))
+            if (!result.Success && call.LongerWhenCutOff && request.MaxOutputTokens is int sent && CutOff(result, sent)
+                && (!call.OverAnOpening || await client.SwitchedOnAsync(KliveLLM.KliveLLM.LongerSessionAnswersSwitch).ConfigureAwait(false)))
             {
                 var info = await client.GetContextAsync(null, ct).ConfigureAwait(false);
                 int longer = Math.Min(sent * 2, Math.Max(sent, info.MaxOutputTokens));
-                if (longer > sent)
+                long prompt = result.PromptTokens > 0 ? result.PromptTokens : Estimator.Estimate(PromptText(request));
+                if (longer > sent && (!call.OverAnOpening || prompt + longer <= info.ContextWindowTokens))
                 {
+                    var cutOff = result;
                     request = request with { MaxOutputTokens = longer };
-                    result = await client.QueryAsync(request, ct).ConfigureAwait(false);
-                    await LogAsync(call, request, result, ct).ConfigureAwait(false);
+                    result = await SendAsync(call, request, ct).ConfigureAwait(false);
+                    if (call.OverAnOpening && !result.Success && result.ErrorKind != LlmErrorKind.Cancelled) result = cutOff;
                 }
             }
 
             if (result.Success)
             {
-                if (HoldsItsWholePrompt(request)) Estimator.Calibrate(PromptText(request), result.PromptTokens);
+                if (HoldsItsWholePrompt(request))
+                {
+                    string text = PromptText(request);
+                    Estimator.Calibrate(text, result.PromptTokens);
+                    if (refusedEstimators.TryGetValue(call.Purpose, out var own)) own.Calibrate(text, result.PromptTokens);
+                }
                 return result;
+            }
+
+            // The provider refuses everything: this job opened KliveLLM's hold on it, or met it. The job waits well past the
+            // end of the hold (longer than the lane takes to notice it), so the call that tries the provider again is another
+            // job's: were this one refused for its own size, it would keep every smaller one waiting.
+            if (result.HeldFor is { } providerHeld && request.WorkClass != AIRouterWorkClass.Interactive)
+            {
+                string why = await RefreshHoldAsync(TimeSpan.Zero, ct).ConfigureAwait(false) ?? result.ErrorMessage ?? "the provider refuses these calls";
+                jobsPutBack = true;
+                throw new JobFailureException(ErrorClass.Transient, PutBack + why) { DeferFor = providerHeld + HeldRetry };
             }
 
             // Refused by KliveLLM's own policy before anything was sent: background work waits for it to be lifted.
             // Interactive calls fail as they did: someone is waiting for them and is told why.
             if (result.ErrorKind is LlmErrorKind.Other && request.WorkClass != AIRouterWorkClass.Interactive && result.PromptTokens == 0
                 && await RefreshHoldAsync(TimeSpan.Zero, ct).ConfigureAwait(false) is { } held)
-                throw new JobFailureException(ErrorClass.Transient, $"Waiting: KliveLLM refuses background model calls ({held}).") { DeferFor = HeldRetry };
+                throw new JobFailureException(ErrorClass.Transient, $"{PutBack}KliveLLM refuses background model calls ({held}).") { DeferFor = HeldRetry };
 
             switch (result.ErrorKind)
             {
@@ -194,6 +251,20 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
                     // returned to the caller, which records the outcome honestly (e.g. "refused", never "no facts").
                     return result;
             }
+        }
+
+        /// <summary>Sends one request, logs it, and learns how dense its text is when it was refused as too long.</summary>
+        private async Task<LlmResult> SendAsync(LlmCall call, LlmRequest request, CancellationToken ct)
+        {
+            var result = await client.QueryAsync(request, ct).ConfigureAwait(false);
+            await LogAsync(call, request, result, ct).ConfigureAwait(false);
+            if (result.StatedPromptTokens is { } counted && HoldsItsWholePrompt(request))
+            {
+                string text = PromptText(request);
+                Estimator.Calibrate(text, counted);
+                refusedEstimators.GetOrAdd(call.Purpose, _ => new TokenEstimator()).CalibrateRefused(text, counted);
+            }
+            return result;
         }
 
         /// <summary>
@@ -382,9 +453,11 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
         /// <param name="purpose">What this question is, when it is not what the session is for (a value-grouping question asked
         /// over a reading's evidence is logged as "deduction.values"); null: the session's purpose.</param>
         /// <param name="promptVersion">The version of this question's prompt; null: the session's.</param>
+        /// <param name="longerWhenCutOff">See <see cref="LlmCall.LongerWhenCutOff"/>. Background sessions only: their long answers
+        /// are received as a stream, where one somebody waits for has to be whole within five minutes.</param>
         public Task<LlmResult> AskAsync(string question, LlmOutputSchema? schema, int? maxOutputTokens, ModelSamplingParameters? sampling, CancellationToken ct,
-            string? purpose = null, string? promptVersion = null) =>
-            SendAsync(question, schema, maxOutputTokens, sampling, followUp: false, ct, purpose, promptVersion);
+            string? purpose = null, string? promptVersion = null, bool longerWhenCutOff = false) =>
+            SendAsync(question, schema, maxOutputTokens, sampling, followUp: false, ct, purpose, promptVersion, longerWhenCutOff);
 
         /// <summary>
         /// A question about the answers so far (a step of a research loop, "now argue the opposite"): the model sees the
@@ -396,7 +469,7 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
             SendAsync(question, schema, maxOutputTokens, sampling, followUp: true, ct, purpose, promptVersion);
 
         private async Task<LlmResult> SendAsync(string question, LlmOutputSchema? schema, int? maxOutputTokens, ModelSamplingParameters? sampling, bool followUp, CancellationToken ct,
-            string? questionPurpose, string? questionPromptVersion)
+            string? questionPurpose, string? questionPromptVersion, bool longerWhenCutOff = false)
         {
             ObjectDisposedException.ThrowIf(disposed, this);
             // Only a follow-up to an answered question travels alone. Everything else carries the prefix and takes the
@@ -423,6 +496,8 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
                 PromptVersion = questionPromptVersion ?? promptVersion,
                 JobId = jobId,
                 PriorPromptTokens = priorPromptTokens,
+                LongerWhenCutOff = longerWhenCutOff && workClass == AIRouterWorkClass.Background,
+                OverAnOpening = true,
                 Request = new LlmRequest
                 {
                     Purpose = questionPurpose ?? purpose,

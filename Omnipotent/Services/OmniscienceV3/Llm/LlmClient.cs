@@ -11,8 +11,8 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
 
         /// <summary>
         /// Why KliveLLM would refuse calls of this work class before sending them (paused from the KliveLLM page, over
-        /// budget, not allowed to spend), or null when it would send them. Not an answer about the provider: only about
-        /// KliveLLM's own policy, which lasts until Klives changes it.
+        /// budget, not allowed to spend), or null when it would send them. That lasts until Klives changes it. Background
+        /// calls are also refused, for minutes at a time, while the provider refuses everything it is sent.
         /// </summary>
         Task<string?> RefusalAsync(AIRouterWorkClass workClass, CancellationToken ct) => Task.FromResult<string?>(null);
 
@@ -22,6 +22,9 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
         /// prefix a minute or two after reading it drops it while a long answer is being written.
         /// </summary>
         int? AnswerTokensWithinCacheLife(AIRouterWorkClass workClass) => null;
+
+        /// <summary>Whether one of KliveLLM's off switches is on, which it is unless Klives switched it off.</summary>
+        Task<bool> SwitchedOnAsync(string name) => Task.FromResult(true);
     }
 
     /// <summary>Adapter over the live KliveLLM service (resolved lazily: it may start after Omniscience).</summary>
@@ -66,10 +69,13 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
         {
             var llm = await Llm().ConfigureAwait(false);
             var (ok, reason) = await llm.CheckRouteAsync(CallerFor(workClass)).ConfigureAwait(false);
-            return ok ? null : reason ?? "KliveLLM refuses these calls.";
+            if (!ok) return reason ?? "KliveLLM refuses these calls.";
+            return workClass == AIRouterWorkClass.Background ? await llm.ProviderHoldAsync(CallerFor(workClass), ct).ConfigureAwait(false) : null;
         }
 
         public int? AnswerTokensWithinCacheLife(AIRouterWorkClass workClass) => resolved?.AnswerTokensWithinPrefixLife(CallerFor(workClass));
+
+        public async Task<bool> SwitchedOnAsync(string name) => await (await Llm().ConfigureAwait(false)).SwitchedOnAsync(name).ConfigureAwait(false);
 
         /// <summary>Ends a kept session. A session can only exist once a query resolved the service.</summary>
         public void EndSession(string sessionKey) => resolved?.EndGatewaySession(sessionKey);

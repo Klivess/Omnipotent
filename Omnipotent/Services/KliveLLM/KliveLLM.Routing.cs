@@ -19,7 +19,7 @@ public partial class KliveLLM
     internal LlmLedgerStandby? Standby { get; set; }
     internal LlmQueryEngine? Queries { get; set; }
     internal LlmCircuitBreaker Circuits { get; } = new();
-    internal LlmGates Gates { get; } = new();
+    internal LlmGates Gates { get; init; } = new();
 
     private static readonly AsyncLocal<LlmCallTrace?> currentTrace = new();
 
@@ -404,6 +404,7 @@ public partial class KliveLLM
     {
         response.CallId = record?.Id ?? trace.Id;
         response.RouterId = trace.Router;
+        response.ModelSent = trace.Model;
         response.RouterName = trace.RouterName;
         response.Billing = trace.Billing;
         response.FlatFee = trace.Billing != "per_token";

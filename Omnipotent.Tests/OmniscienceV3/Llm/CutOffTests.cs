@@ -33,6 +33,9 @@ namespace Omnipotent.Tests.OmniscienceV3.Llm
             public readonly ConcurrentQueue<LlmRequest> Requests = new();
             public Func<LlmRequest, int, LlmResult> Respond { get; set; } = (_, _) => Ok();
             public int ModelMaxOutput { get; set; } = 16_384;
+            public int Window { get; set; } = 260_000;
+            public bool SwitchedOn { get; set; } = true;
+            public Task<bool> SwitchedOnAsync(string name) => Task.FromResult(SwitchedOn);
             private int n;
 
             public static LlmResult Ok() => new(true, null, "{}", LlmErrorKind.None, null, "stop", "Qwen3.8", "AIRouter", 1000, 0, 50, 4000, 10);
@@ -47,7 +50,7 @@ namespace Omnipotent.Tests.OmniscienceV3.Llm
             }
 
             public Task<ModelContextInfo> GetContextAsync(string? model, CancellationToken ct) =>
-                Task.FromResult(new ModelContextInfo("AIRouter", "Qwen3.8", 260_000, ModelMaxOutput, "operator-stated", null, 0, null));
+                Task.FromResult(new ModelContextInfo("AIRouter", "Qwen3.8", Window, ModelMaxOutput, "operator-stated", null, 0, null));
 
             public void EndSession(string sessionKey) { }
         }
@@ -120,6 +123,66 @@ namespace Omnipotent.Tests.OmniscienceV3.Llm
             var plain = new FakeClient { Respond = (r, _) => FakeClient.Failed(LlmErrorKind.Truncated, "length", r.MaxOutputTokens!.Value) };
             await new OmniLlm(plain, stores.Intel, clock, new TokenEstimator()).CallAsync(Call(1_770, longer: false), CancellationToken.None);
             Assert.Single(plain.Requests);
+        }
+
+        // ── a question over a session's opening ──
+
+        private static readonly LlmOutputSchema Groups = new("emit_groups", "Groups.", Newtonsoft.Json.Linq.JObject.Parse("{\"type\":\"object\"}"));
+
+        private async Task<LlmResult> AskAsync(FakeClient fake, bool longer = true, AIRouterWorkClass workClass = AIRouterWorkClass.Background)
+        {
+            var llm = new OmniLlm(fake, stores.Intel, clock, new TokenEstimator());
+            using var s = llm.OpenSession("m", "deduction.values", "omniscience-bg-values", "SYSTEM", "EVIDENCE", workClass, reasoningEffort: "high");
+            return await s.AskAsync("Group the values.", Groups, 2_000, new ModelSamplingParameters(Temperature: 0.0, Seed: 1), CancellationToken.None, longerWhenCutOff: longer);
+        }
+
+        private static LlmResult CutAt(LlmRequest r) => FakeClient.Failed(LlmErrorKind.Truncated, "length", r.MaxOutputTokens!.Value);
+
+        [Fact]
+        public async Task ASessionsQuestion_IsAskedOnceMore_AndOnlyItsRoomDiffers()
+        {
+            var fake = new FakeClient { Respond = (r, _) => r.MaxOutputTokens >= 12_000 ? FakeClient.Ok() : CutAt(r) };
+            Assert.True((await AskAsync(fake)).Success);
+            var sent = fake.Requests.ToArray();
+            Assert.Equal(new int?[] { 10_000, 16_384 }, sent.Select(r => r.MaxOutputTokens).ToArray());
+            Assert.Equal(sent[0] with { MaxOutputTokens = sent[1].MaxOutputTokens }, sent[1]);
+
+            // A longer answer that is cut off as well is not asked for a third time.
+            var endless = new FakeClient { Respond = (r, _) => CutAt(r) };
+            Assert.Equal(LlmErrorKind.Truncated, (await AskAsync(endless)).ErrorKind);
+            Assert.Equal(2, endless.Requests.Count);
+        }
+
+        [Fact]
+        public async Task ASessionsQuestion_IsLeftCutOff_WhereALongerAnswerWouldNotFit_OrWasNotAskedFor()
+        {
+            FakeClient Cutting(int window = 260_000, bool on = true) => new() { Window = window, SwitchedOn = on, Respond = (r, _) => CutAt(r) };
+            foreach (var (fake, longer, workClass) in new[]
+                     {
+                         (Cutting(window: 16_177 + 16_383), true, AIRouterWorkClass.Background), // the prompt was counted at 16,177
+                         (Cutting(on: false), true, AIRouterWorkClass.Background),
+                         (Cutting(), false, AIRouterWorkClass.Background),
+                         (Cutting(), true, AIRouterWorkClass.Interactive),
+                     })
+            {
+                Assert.Equal(LlmErrorKind.Truncated, (await AskAsync(fake, longer, workClass)).ErrorKind);
+                Assert.Single(fake.Requests);
+            }
+            var justFits = Cutting(window: 16_177 + 16_384);
+            await AskAsync(justFits);
+            Assert.Equal(2, justFits.Requests.Count);
+        }
+
+        [Theory]
+        [InlineData(LlmErrorKind.RateLimited)]
+        [InlineData(LlmErrorKind.Other)]
+        [InlineData(LlmErrorKind.ContextOverflow)]
+        public async Task ALongerTryThatFails_LeavesTheCutOffAnswer_AndTheJobGoesOn(LlmErrorKind failure)
+        {
+            var fake = new FakeClient { Respond = (r, i) => i == 1 ? CutAt(r) : FakeClient.Failed(failure, null, 0) };
+            var result = await AskAsync(fake);
+            Assert.Equal((LlmErrorKind.Truncated, 10_000), (result.ErrorKind, result.CompletionTokens));
+            Assert.Equal(2, fake.Requests.Count);
         }
     }
 }

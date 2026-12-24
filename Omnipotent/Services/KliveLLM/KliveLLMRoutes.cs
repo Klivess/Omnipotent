@@ -378,6 +378,7 @@ namespace Omnipotent.Services.KliveLLM
             {
                 var body = Body(req);
                 llm.Circuits.Reset(body.Value<string?>("lane"), body.Value<string?>("router"));
+                if (body.Value<string?>("lane") == null) llm.Gates.ClearProviders(body.Value<string?>("router"));
                 await Ok(req, new { ok = true, circuits = llm.Circuits.Describe() });
             }, KliveLLMPerms.RoutingManage);
 

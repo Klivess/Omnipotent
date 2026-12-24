@@ -39,13 +39,16 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Prompting
         /// the default, for a question that stands on its own over the prefix.</param>
         /// <param name="purpose">What the question is, when it is not what the session is for; null: the session's purpose.</param>
         /// <param name="promptVersion">The version of the question's prompt; null: the session's.</param>
+        /// <param name="longerWhenCutOff">Ask the question once more with twice the room when its answer is cut off (not a
+        /// follow-up, and not the retry with the validation error). For a question that cannot be asked in smaller parts.</param>
         public static async Task<StructuredAnswer<T>> AskAsync<T>(CacheShapedSession session, string question, LlmOutputSchema schema, int? maxOutputTokens,
-            ModelSamplingParameters? sampling, Func<T, string?> validate, CancellationToken ct, bool followUp = false, string? purpose = null, string? promptVersion = null) where T : class
+            ModelSamplingParameters? sampling, Func<T, string?> validate, CancellationToken ct, bool followUp = false, string? purpose = null, string? promptVersion = null,
+            bool longerWhenCutOff = false) where T : class
         {
-            Task<LlmResult> Send(string text) => followUp
+            Task<LlmResult> Send(string text, bool longer = false) => followUp
                 ? session.FollowUpAsync(text, schema, maxOutputTokens, sampling, ct, purpose, promptVersion)
-                : session.AskAsync(text, schema, maxOutputTokens, sampling, ct, purpose, promptVersion);
-            var first = await Send(question).ConfigureAwait(false);
+                : session.AskAsync(text, schema, maxOutputTokens, sampling, ct, purpose, promptVersion, longer);
+            var first = await Send(question, longerWhenCutOff).ConfigureAwait(false);
             var (value, outcome, problem) = Interpret(first, validate);
             if (outcome is not (StructuredOutcome.Invalid)) return new StructuredAnswer<T>(value, outcome, first, problem, 1);
             // One retry with the exact validation problem. The request itself is said again: a question of its own is

@@ -394,6 +394,27 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel.Jobs
                 WHERE job_id=$id AND state='leased' AND lease_owner=$o
                 """, ("$nb", clock.NowMs + (long)delay.TotalMilliseconds), ("$why", Truncate(reason)), ("$id", jobId), ("$o", owner)) == 1, ct);
 
+        /// <summary>Lets the jobs put back to wait (<see cref="DeferAsync"/>) for a reason that begins with
+        /// <paramref name="reason"/> start from <paramref name="soonestMs"/> on, where they were to wait longer. They are looked
+        /// for outside the writer and through an index: hundreds of thousands of jobs can be queued.</summary>
+        internal static async Task EndWaitsAsync(SqliteStore intel, string reason, long soonestMs, CancellationToken ct)
+        {
+            var ids = new List<long>();
+            using (var c = intel.OpenRead())
+                foreach (string lane in Enum.GetNames<Lane>())
+                    ids.AddRange(c.Query(null, """
+                        SELECT job_id FROM jobs INDEXED BY ix_jobs_fair
+                        WHERE lane=$l AND state='queued' AND not_before_ms > $soonest AND substr(error_message, 1, $n) = $why
+                        """, r => r.GetInt64(0), ("$l", lane), ("$soonest", soonestMs), ("$n", reason.Length), ("$why", reason)));
+            if (ids.Count == 0) return;
+            await intel.WriteAsync((c, tx) =>
+            {
+                foreach (long id in ids)
+                    c.Exec(tx, "UPDATE jobs SET not_before_ms=$soonest WHERE job_id=$id AND state='queued' AND not_before_ms > $soonest",
+                        ("$soonest", soonestMs), ("$id", id));
+            }, ct).ConfigureAwait(false);
+        }
+
         /// <summary>
         /// Requeues (or dead-letters, when out of attempts) every lease that expired: the crash-recovery path. Returns the
         /// number reclaimed.

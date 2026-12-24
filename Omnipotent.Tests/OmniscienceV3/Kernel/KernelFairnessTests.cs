@@ -263,6 +263,8 @@ namespace Omnipotent.Tests.OmniscienceV3.Kernel
             Assert.Equal(2, lanes.Single(l => l.Lane == Lane.Cpu).Concurrency); // was 1: Math.Max(1, Math.Min(4, 4 - 4))
             Assert.Equal(4, KernelOptions.DefaultLanes(16).Single(l => l.Lane == Lane.Cpu).Concurrency);
             Assert.All(lanes, l => Assert.True(l.StallAfter > TimeSpan.Zero));
+            // A call may wait 45 minutes for a slot and be written for 30: neither is a hang.
+            Assert.True(lanes.Single(l => l.Lane == Lane.LlmBackground).StallAfter > TimeSpan.FromMinutes(75));
             Assert.Equal(1, lanes.Single(l => l.Lane == Lane.Cpu).ModuleLimit);
             Assert.Equal(3, lanes.Single(l => l.Lane == Lane.Io).ModuleLimit);
             // What Klives started and watches: four workers, of which one module may hold three. With two, which one module

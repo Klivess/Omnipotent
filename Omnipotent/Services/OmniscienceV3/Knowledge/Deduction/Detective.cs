@@ -141,7 +141,8 @@ Answer only with JSON matching the schema.
                        System, prefix, AIRouterWorkClass.Background, Version, job.Job.JobId))
             {
                 answer = await StructuredLlm.AskAsync<DetectiveAnswer>(s, "Propose inferences and hypotheses from these facts.", Schema, 6_000,
-                    new ModelSamplingParameters(Temperature: 0.3, Seed: 7), a => a.Inferences == null || a.Hypotheses == null ? "Both arrays are required." : null, ct).ConfigureAwait(false);
+                    new ModelSamplingParameters(Temperature: 0.3, Seed: 7), a => a.Inferences == null || a.Hypotheses == null ? "Both arrays are required." : null, ct,
+                    longerWhenCutOff: true).ConfigureAwait(false);
             }
             if (answer.Value == null) return new DetectiveResult(0, 0, 0, answer.Outcome.ToString());
 

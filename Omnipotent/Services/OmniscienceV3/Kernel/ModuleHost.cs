@@ -29,7 +29,9 @@ namespace Omnipotent.Services.OmniscienceV3.Kernel
             // (LaneOptions.Express): the long jobs of a lane can then never be what the health check waits for.
             new LaneOptions(Lane.Cpu, Math.Clamp(processors / 2, 2, 4), TimeSpan.FromMinutes(2), TimeSpan.FromSeconds(2), StallAfter: TimeSpan.FromHours(2)) { Express = 1 },
             new LaneOptions(Lane.Io, 4, TimeSpan.FromMinutes(2), TimeSpan.FromSeconds(2), StallAfter: TimeSpan.FromMinutes(30)) { Express = 1 },
-            new LaneOptions(Lane.LlmBackground, 1, TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(5), StallAfter: TimeSpan.FromMinutes(60)),
+            // One call can wait three quarters of an hour for its slot and then be written for half an hour (KliveLLM.LongAnswers),
+            // and a question whose answer is cut off is asked twice: an hour without a sign is not yet a hang here.
+            new LaneOptions(Lane.LlmBackground, 1, TimeSpan.FromMinutes(5), TimeSpan.FromSeconds(5), StallAfter: TimeSpan.FromHours(2)),
             // Klives started these himself and watches them, so several of one module may run side by side. With two
             // workers that one module could hold both, two inquiries that went wrong held them for an hour each, and the
             // runs asked for meanwhile waited 55 and 92 minutes to begin (22 Nov 2026). Four, of which one module may
