@@ -214,6 +214,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
 
         private async Task RunLoopAsync(CancellationToken ct)
         {
+            SessionManager.NameWork(Config, Strategy);
             // Two concurrent feeds keep the strategy advancing even if one source stalls: the websocket
             // (closed candles) and a REST poll fallback (in case the socket is blocked). The live
             // forming candle for the chart is served generically from market data by the ticks endpoint.

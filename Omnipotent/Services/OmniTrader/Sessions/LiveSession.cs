@@ -313,6 +313,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
 
         private async Task RunLoopAsync(CancellationToken ct)
         {
+            SessionManager.NameWork(Config, Strategy);
             try
             {
                 await foreach (var candle in marketData.StreamCandlesAsync(Config.Symbol, Config.Interval, ct))

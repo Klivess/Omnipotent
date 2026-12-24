@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Threading.Channels;
 using Newtonsoft.Json;
 using Omnipotent.Data_Handling;
+using Omnipotent.Service_Manager;
 
 namespace Omnipotent.Services.Demiurge.Stimulus
 {
@@ -294,6 +295,8 @@ namespace Omnipotent.Services.Demiurge.Stimulus
 
         private async Task ReaderLoopAsync(string stewardID, string agentID, Channel<StimulusEnvelope> ch)
         {
+            // Else everything delivered here is counted as the work of whoever sent the first one.
+            WorkMeter.Enter(WorkMeter.TagFor(nameof(Demiurge)));
             await foreach (var env in ch.Reader.ReadAllAsync())
             {
                 if (stopped)

@@ -338,6 +338,8 @@ namespace Omnipotent.Service_Manager
                     var previousContext = SynchronizationContext.Current;
                     var serviceExceptionContext = new ServiceExceptionSynchronizationContext(ex => HandleUnhandledServiceException(ex, generation));
                     SynchronizationContext.SetSynchronizationContext(serviceExceptionContext);
+                    // Everything this service goes on to do, on any thread, is counted as its own.
+                    WorkMeter.Enter(WorkMeter.TagFor(name));
                     try
                     {
                         try

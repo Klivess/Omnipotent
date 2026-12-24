@@ -156,6 +156,10 @@ KliveAgent's scripts to reach any live module without a pre-registered tool list
 
 ## Monitoring
 
+[Server Health](server-health.md) is the place to look when the machine is slow: it charges every service, route and
+job for its own processor time and memory, keeps two years of history, and says what is wrong and who is behind it.
+What follows is the older, simpler status that the Admin page's tiles are drawn from.
+
 [`OmniServiceMonitor`](../Omnipotent/Service%20Manager/OmniServiceMonitor.cs) samples continuously:
 
 - **Per-thread CPU and memory** for every monitored module.

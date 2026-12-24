@@ -1,3 +1,4 @@
+using Omnipotent.Service_Manager;
 using Omnipotent.Services.KliveAPI.Caching;
 using Omnipotent.Services.OmniTrader.Contracts;
 using Omnipotent.Services.OmniTrader.Data;
@@ -414,6 +415,8 @@ namespace Omnipotent.Services.OmniTrader.MarketData
 
             private async Task ProducerLoop(CancellationToken ct)
             {
+                // One feed for all its subscribers, not the work of the first.
+                WorkMeter.Enter(WorkMeter.TagFor(nameof(OmniTrader), "Market data"));
                 try
                 {
                     await foreach (var candle in producer(ct).WithCancellation(ct))

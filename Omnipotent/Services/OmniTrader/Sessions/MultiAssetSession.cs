@@ -339,6 +339,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
 
         private async Task RunLoopAsync(CancellationToken ct)
         {
+            SessionManager.NameWork(Config, Strategy);
             int barSeconds = (int)Config.Interval * 60;
             var step = TimeSpan.FromSeconds(Math.Clamp(barSeconds / 6.0, 20, 600));
             var tickTask = Task.Run(() => TickLoopAsync(ct), ct);

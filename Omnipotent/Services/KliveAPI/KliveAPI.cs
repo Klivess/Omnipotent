@@ -126,6 +126,8 @@ namespace Omnipotent.Services.KliveAPI
             public string normalizedMethod;
             public RequestBodyMode requestBodyMode;
             public long? maxBodyBytes;
+            /// <summary>Who the time spent answering is charged to: the service that registered the route.</summary>
+            public Omnipotent.Service_Manager.WorkTag work;
         }
         public struct WebSocketRouteInfo
         {
@@ -134,6 +136,7 @@ namespace Omnipotent.Services.KliveAPI
             /// <summary>On a Public route: what a caller who came in with a profile must keep holding.</summary>
             public PermissionDef? profilePermission;
             public bool agentAuth;
+            public Omnipotent.Service_Manager.WorkTag work;
         }
 
         // Largest clock buckets a cached answer may use while one of the caller's grants (or a
@@ -1396,6 +1399,7 @@ namespace Omnipotent.Services.KliveAPI
 
                 var itemStopwatch = Stopwatch.StartNew();
                 DependencyScope? scope = cacheable ? CacheDeps.OpenScope() : null;
+                WorkMeter.Enter(routeInfo.work);
                 try
                 {
                     await routeInfo.action(sub);
@@ -1793,7 +1797,8 @@ namespace Omnipotent.Services.KliveAPI
                 method = method,
                 normalizedMethod = NormalizeMethod(method.Method),
                 requestBodyMode = requestBodyMode,
-                maxBodyBytes = maxBodyBytes
+                maxBodyBytes = maxBodyBytes,
+                work = RouteWork(NormalizeMethod(method.Method), route)
             };
             string bodyMode = requestBodyMode == RequestBodyMode.Streaming ? "streaming" : "buffered";
             string limit = maxBodyBytes.HasValue ? $", max body {maxBodyBytes.Value} bytes" : string.Empty;
@@ -1824,6 +1829,10 @@ namespace Omnipotent.Services.KliveAPI
             }
             return Task.CompletedTask;
         }
+
+        /// <summary>A route belongs to the service whose code registers it, which is the one running here.</summary>
+        private WorkTag RouteWork(string method, string route)
+            => WorkMeter.TagFor(WorkMeter.Current?.Service ?? GetName(), $"{method} {route}");
 
         private readonly ConcurrentQueue<string> routeCollisions = new();
         /// <summary>Registrations ignored because another handler already owned the path and method.</summary>
@@ -1905,7 +1914,8 @@ namespace Omnipotent.Services.KliveAPI
                 handler = handler,
                 permission = permission,
                 profilePermission = profilePermission,
-                agentAuth = false
+                agentAuth = false,
+                work = RouteWork("Socket", route)
             };
             if (WebSocketRouteLookup.TryAdd(route, info))
             {
@@ -1924,7 +1934,8 @@ namespace Omnipotent.Services.KliveAPI
             {
                 handler = handler,
                 permission = Perms.Public,
-                agentAuth = true
+                agentAuth = true,
+                work = RouteWork("Socket", route)
             };
             if (WebSocketRouteLookup.TryAdd(route, info))
             {
@@ -2912,6 +2923,7 @@ namespace Omnipotent.Services.KliveAPI
         private async Task DispatchRouteAsync(RouteInfo routeData, UserRequest request, string route)
         {
             RequestTrace? trace = request.trace;
+            WorkMeter.Enter(routeData.work);
             if (!cacheEnabled
                 || IsSensitiveSettingsRoute(route)
                 || NormalizeMethod(request.req.HttpMethod) != "GET"
@@ -3314,7 +3326,7 @@ namespace Omnipotent.Services.KliveAPI
                     if (wsRouteData.agentAuth)
                     {
                         var agentContext = await context.AcceptWebSocketAsync(subProtocol: null);
-                        await wsRouteData.handler(context, agentContext.WebSocket, nameValueCollection, preResolvedUser);
+                        await WorkMeter.RunAsync(wsRouteData.work, () => wsRouteData.handler(context, agentContext.WebSocket, nameValueCollection, preResolvedUser));
                         return;
                     }
 
@@ -3325,7 +3337,7 @@ namespace Omnipotent.Services.KliveAPI
                     {
                         var wsContext = await context.AcceptWebSocketAsync(subProtocol: null);
                         using var accessWatch = WatchSocketAccess(wsContext.WebSocket, credential, defenceIp, wsRouteData, preResolvedUser, preResolvedSession, route);
-                        await wsRouteData.handler(context, wsContext.WebSocket, nameValueCollection, preResolvedUser);
+                        await WorkMeter.RunAsync(wsRouteData.work, () => wsRouteData.handler(context, wsContext.WebSocket, nameValueCollection, preResolvedUser));
                     }
                     else if (preResolvedUser == null && credential != null && !authNotReady)
                     {

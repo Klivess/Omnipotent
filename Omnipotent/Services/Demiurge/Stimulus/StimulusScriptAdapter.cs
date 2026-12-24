@@ -69,6 +69,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
 
         private async Task RunAsync(string scriptBody, int pollSeconds, CancellationToken ct)
         {
+            Service_Manager.WorkMeter.Enter(StimulusAdapterManager.WatchWork);
             ScriptRunner<object>? compiled = null;
             try
             {

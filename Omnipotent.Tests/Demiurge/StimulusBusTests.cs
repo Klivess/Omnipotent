@@ -1,4 +1,5 @@
 using Omnipotent.Data_Handling;
+using Omnipotent.Service_Manager;
 using Omnipotent.Services.Demiurge;
 using Omnipotent.Services.Demiurge.Stimulus;
 
@@ -400,6 +401,46 @@ namespace Omnipotent.Tests.Demiurge
             mgr.ArmAll();
             Assert.Equal(HookArmState.Passive, mgr.GetArmInfo(h.HookID)!.State);
             mgr.Dispose();
+        }
+
+        [Theory]
+        [InlineData("timer")]
+        [InlineData("process-exit")]
+        public async Task WatchingForChanges_IsCountedAsThat_NotAsTheRequestThatSwitchedItOn(string kind)
+        {
+            using var watched = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("ping", "-n 3 127.0.0.1") { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true })!;
+            string marker = "criterion-" + Guid.NewGuid().ToString("N");
+            var ranAs = new TaskCompletionSource<WorkTag?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var log = new StewardEventLogStore(_ => { });
+            var hooks = new StimulusHookStore(log);
+            var stewards = new StewardStore(_ => { });
+            var triage = new StimulusAgent((_, prompt) => { if (prompt.Contains(marker)) ranAs.TrySetResult(WorkMeter.Current); return Task.FromResult<string?>("IGNORE: x"); }, _ => { });
+            var mgr = new StimulusAdapterManager(new StimulusBus(hooks, new StimulusQueue(_ => { }), triage, log, stewards, _ => { }), hooks, _ => { });
+            var hook = hooks.Create(new StimulusHookRecord
+            {
+                StewardID = stewards.CreateSteward("watching", "test", 100, 100, 10, 5).StewardID, SourceKind = kind, RecognitionCriterion = marker,
+                SourceSpecJson = kind == "timer" ? $"{{\"intervalSeconds\":60,\"firstRunUtc\":\"{DateTime.UtcNow.AddSeconds(1):O}\"}}" : $"{{\"pid\":{watched.Id},\"pollSeconds\":2}}",
+            });
+            try
+            {
+                await WorkMeter.RunAsync(WorkMeter.TagFor("Demiurge", "POST /demiurge/hooks/create"), () => { mgr.ArmAll(); return Task.CompletedTask; });
+                Assert.Equal("Watching for changes", (await ranAs.Task.WaitAsync(TimeSpan.FromSeconds(30)))?.Activity);
+            }
+            finally { mgr.Dispose(); hooks.Delete(hook.StewardID, hook.HookID); }
+        }
+
+        [Fact]
+        public async Task AScriptThatWatches_IsCountedAsThat()
+        {
+            var ranAs = new TaskCompletionSource<WorkTag?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            StimulusScriptAdapter? script = null;
+            await WorkMeter.RunAsync(WorkMeter.TagFor("Demiurge", "POST /demiurge/hooks/create"), () =>
+            {
+                script = new StimulusScriptAdapter(new StimulusHookRecord { HookID = "h" }, "await Emit(\"x\");", 60, _ => { ranAs.TrySetResult(WorkMeter.Current); return Task.CompletedTask; }, _ => { });
+                return Task.CompletedTask;
+            });
+            try { Assert.Equal("Watching for changes", (await ranAs.Task.WaitAsync(TimeSpan.FromSeconds(60)))?.Activity); }
+            finally { script!.Dispose(); }
         }
 
         [Fact]

@@ -1,4 +1,5 @@
-﻿using Omnipotent.Services.KliveLLM;
+﻿using Omnipotent.Service_Manager;
+using Omnipotent.Services.KliveLLM;
 using Omnipotent.Services.ComputerControl;
 using System.Collections.Concurrent;
 using Newtonsoft.Json;
@@ -607,6 +608,8 @@ namespace Omnipotent.Services.Demiurge
             string? claimedTriggerID, bool fromKlives, bool urgent = false, StewardTimingRun? start = null)
         {
             StewardToolCallWatch.LeaveCall();
+            // Named with its service: a mail or a Discord message starts this from within KliveMail's or KliveBot's work.
+            WorkMeter.Enter(WorkMeter.TagFor(parent.GetName(), $"Steward {steward.Name}"));
             string stewardID = steward.StewardID;
             long wakeStartSeq = 0;
             string outcome = StewardEventTypes.WakeCompleted;

@@ -119,6 +119,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
 
         private async Task LoopAsync(CancellationToken ct)
         {
+            Service_Manager.WorkMeter.Enter(StimulusAdapterManager.WatchWork);
             string? agentID = settings.AgentID;
             int interval = settings.IntervalSeconds;
             double threshold = settings.Threshold;

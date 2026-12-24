@@ -89,7 +89,9 @@ namespace Omnipotent.Services.Demiurge
         {
             Task<T> work;
             // Nothing ambient (request trace, response-cache scope) may follow the work past the response.
-            using (ExecutionContext.SuppressFlow()) work = Task.Run(action);
+            // Only who the work is counted against goes with it.
+            var carried = Omnipotent.Service_Manager.WorkMeter.Carry(action);
+            using (ExecutionContext.SuppressFlow()) work = Task.Run(carried);
             var finished = await Task.WhenAny(work, Task.Delay(wait));
             if (finished == work)
             {
@@ -140,11 +142,11 @@ namespace Omnipotent.Services.Demiurge
                     return Task.CompletedTask;
                 lastContainerRefreshStartUtc = DateTime.UtcNow;
                 // Nothing ambient (request trace, response-cache scope) may follow the background reconcile.
-                using (ExecutionContext.SuppressFlow())
-                    containerRefresh = Task.Run(async () =>
-                    {
-                        if (await reconcile()) containerRegistryRefreshed = true;
-                    });
+                var refresh = Omnipotent.Service_Manager.WorkMeter.Carry(async () =>
+                {
+                    if (await reconcile()) containerRegistryRefreshed = true;
+                });
+                using (ExecutionContext.SuppressFlow()) containerRefresh = Task.Run(refresh);
                 return containerRefresh;
             }
         }
