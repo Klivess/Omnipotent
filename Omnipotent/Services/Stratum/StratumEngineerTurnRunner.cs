@@ -143,9 +143,13 @@ namespace Omnipotent.Services.Stratum
                             $"TOOL BUDGET EXHAUSTED ({StratumEngineerTurnContext.MaxToolCallsPerTurn} calls). Stop calling tools NOW and reply with a concise status of completed/remaining work.");
                     }
 
-                    var resp = await llm.QueryToolSessionAsync(sessionId, tools, modelOverride: engineerModel);
+                    var resp = await llm.QueryToolSessionAsync(sessionId, tools, modelOverride: engineerModel, cancellationToken: ctx.Cancellation);
                     if (!resp.Success)
+                    {
+                        // A cancelled call can come back as a failed one; the turn was cancelled, it did not fail.
+                        ctx.Cancellation.ThrowIfCancellationRequested();
                         throw new Exception($"LLM query failed: {resp.ErrorMessage}");
+                    }
 
                     bool overBudget = sw.Elapsed > MaxTurnWallClock || tc.ToolCallsThisTurn >= StratumEngineerTurnContext.MaxToolCallsPerTurn;
 
