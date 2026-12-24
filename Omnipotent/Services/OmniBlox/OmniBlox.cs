@@ -81,7 +81,10 @@ namespace Omnipotent.Services.OmniBlox
                 var analytics = new AnalyticsSync(cloud, store, clock);
                 string ffmpeg = Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.FFMpegDirectory), "ffmpeg.exe");
                 var marketing = new MarketingStudio(ffmpeg);
-                var harvester = new AssetHarvester(library, publicApi, cloud, new AssetLabeler(llm), llm, store, clock, message => _ = ServiceLog(message, false));
+                var harvester = new AssetHarvester(library, publicApi, cloud, new AssetLabeler(llm), llm, store, clock, message => _ = ServiceLog(message, false))
+                {
+                    LabellerChecksOwnLane = () => settings.LabellerChecksOwnLane,
+                };
 
                 var ctx = new StudioContext
                 {
@@ -162,6 +165,7 @@ namespace Omnipotent.Services.OmniBlox
                 RequireBuildSignoff = await GetBoolOmniSetting("OmniBlox_RequireBuildSignoff", defaultValue: true),
                 MaxGamesInProduction = Math.Clamp(await GetIntOmniSetting("OmniBlox_MaxGamesInProduction", 1), 1, 3),
                 HarvesterEnabled = await GetBoolOmniSetting("OmniBlox_HarvesterEnabled", defaultValue: false),
+                LabellerChecksOwnLane = await GetBoolOmniSetting("OmniBlox_LabellerChecksOwnLane", defaultValue: true),
                 TelemetryBaseUrl = (await GetStringOmniSetting("OmniBlox_TelemetryBaseUrl", "https://klive.dev")).Trim(),
                 DevExRate = double.TryParse(await GetStringOmniSetting("OmniBlox_DevExRate", "0.0038"), NumberStyles.Float, CultureInfo.InvariantCulture, out double rate) ? rate : 0.0038,
                 MaintenanceIntervalDays = Math.Clamp(await GetIntOmniSetting("OmniBlox_MaintenanceIntervalDays", 7), 1, 60),
@@ -189,6 +193,7 @@ namespace Omnipotent.Services.OmniBlox
             t.RequireBuildSignoff = s.RequireBuildSignoff;
             t.MaxGamesInProduction = s.MaxGamesInProduction;
             t.HarvesterEnabled = s.HarvesterEnabled;
+            t.LabellerChecksOwnLane = s.LabellerChecksOwnLane;
             t.TelemetryBaseUrl = string.IsNullOrWhiteSpace(s.TelemetryBaseUrl) ? "https://klive.dev" : s.TelemetryBaseUrl;
             t.DevExRate = s.DevExRate;
             t.MaintenanceIntervalDays = s.MaintenanceIntervalDays;

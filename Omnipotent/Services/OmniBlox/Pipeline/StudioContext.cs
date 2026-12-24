@@ -27,6 +27,8 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         public bool RequireBuildSignoff { get; set; } = true;
         public int MaxGamesInProduction { get; set; } = 1;
         public bool HarvesterEnabled { get; set; } = true;
+        /// <summary>The asset labeller waits for its own KliveLLM lane, not the studio agents'.</summary>
+        public bool LabellerChecksOwnLane { get; set; } = true;
         public string TelemetryBaseUrl { get; set; } = "https://klive.dev";
         /// <summary>US dollars paid per Robux by the Developer Exchange (shown as an estimate only).</summary>
         public double DevExRate { get; set; } = 0.0038;

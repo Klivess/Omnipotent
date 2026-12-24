@@ -80,6 +80,12 @@ namespace Omnipotent.Services.OmniBlox.Assets
         public int DownloadsPerStep { get; set; } = 4;
 
         /// <summary>
+        /// The OmniSetting OmniBlox_LabellerChecksOwnLane: labelling starts when the labeller's own lane on the KliveLLM page
+        /// may make calls. Off, the studio agents' lane is asked instead, though the labeller's calls never use it.
+        /// </summary>
+        public Func<bool> LabellerChecksOwnLane { get; set; } = () => true;
+
+        /// <summary>
         /// Labels per step at most, back to back for as long as AIRouter stays idle. A burst reuses the
         /// labeller's shared prompt head while the provider still has it cached; the same labels spread one
         /// or two per step would mostly start cold.
@@ -336,7 +342,7 @@ namespace Omnipotent.Services.OmniBlox.Assets
 
         private async Task LabelAsync(HarvestStepReport report, CancellationToken ct)
         {
-            var (ok, reason) = await llm.CheckAvailableAsync(ct);
+            var (ok, reason) = await llm.CheckAvailableAsync(ct, LabellerChecksOwnLane() ? Omnipotent.Services.KliveLLM.LlmConsumerCatalog.Callers.OmniBloxLabeller : null);
             if (!ok) { report.Notes.Add("labelling paused: " + reason); return; }
             var now = clock();
             var held = labelCallFailures.Where(kv => kv.Value.Count >= HoldModelAfterFailures && now - kv.Value.LastUtc < ModelHold)

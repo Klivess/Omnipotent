@@ -42,6 +42,7 @@ namespace Omnipotent.Services.OmniTumblr
         internal bool PublishingEnabled { get; private set; } = true;
         internal bool TagResearchEnabled { get; private set; } = true;
         internal bool ReblogsEnabled { get; private set; } = true;
+        internal bool StopWhenModelRefused { get; private set; } = true;
         internal TimeSpan FleetSpacing { get; private set; } = OmniTumblrPublisher.DefaultFleetSpacing;
 
         /// <summary>Least gap between two Tumblr calls unless OmniTumblr_CallSpacingSeconds says otherwise (see TumblrApiClient.CallSpacing).</summary>
@@ -82,7 +83,7 @@ namespace Omnipotent.Services.OmniTumblr
                 MediaTools = new OmniTumblrMediaTools(OmniPaths.GetPath(OmniPaths.GlobalPaths.FFMpegDirectory));
                 ContentSources = new OmniTumblrContentSources(new MemeScraperReelCatalog(FindService<MemeScraper.MemeScraper>), MediaTools, store.LibraryDirectory);
                 var languageModel = new KliveLlmCaptionModel(FindService<KliveLLM.KliveLLM>);
-                Captioner = new OmniTumblrCaptioner(languageModel);
+                Captioner = new OmniTumblrCaptioner(languageModel) { StopWhenRefused = () => StopWhenModelRefused };
                 Auth = new OmniTumblrAuth(store, TumblrApi, clock);
                 Fingerprints = new OmniTumblrFingerprints(store, MediaTools, clock);
                 TagResearch = new OmniTumblrTagResearch(store, TumblrApi, Auth, clock, ApiBudget, EdgeGate, message => _ = ServiceLog(message, false))
@@ -100,6 +101,7 @@ namespace Omnipotent.Services.OmniTumblr
                 Curator = new OmniTumblrCurator(store, TumblrApi, Auth, languageModel, MediaTools, clock, ApiBudget, EdgeGate, message => _ = ServiceLog(message, false))
                 {
                     Enabled = () => ReblogsEnabled,
+                    StopWhenRefused = () => StopWhenModelRefused,
                 };
                 Engine = new OmniTumblrEngine(store, Planner, Publisher, Sync, clock, (ex, message) => _ = ServiceLogError(ex, message), Curator);
                 var planner = Planner;
@@ -153,6 +155,7 @@ namespace Omnipotent.Services.OmniTumblr
             PublishingEnabled = await GetBoolOmniSetting("OmniTumblrV2_PublishingEnabled", defaultValue: true);
             TagResearchEnabled = await GetBoolOmniSetting("OmniTumblr_TagResearchEnabled", defaultValue: true);
             ReblogsEnabled = await GetBoolOmniSetting("OmniTumblr_ReblogsEnabled", defaultValue: true);
+            StopWhenModelRefused = await GetBoolOmniSetting("OmniTumblr_StopWhenModelRefused", defaultValue: true);
             int spacing = await GetIntOmniSetting("OmniTumblr_FleetSpacingMinutes", (int)OmniTumblrPublisher.DefaultFleetSpacing.TotalMinutes);
             FleetSpacing = TimeSpan.FromMinutes(Math.Clamp(spacing, 0, 6 * 60));
             int callSpacing = await GetIntOmniSetting("OmniTumblr_CallSpacingSeconds", (int)DefaultCallSpacing.TotalSeconds);

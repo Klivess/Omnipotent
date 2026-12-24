@@ -46,7 +46,7 @@ Work happens in **cycles**. A cycle is one KliveLLM tool session with:
 
 ### AIRouter rules
 
-- The model gate (`KliveLlmBridge.CheckAvailableAsync`) refuses to run any model work unless KliveLLM is up and `KliveLLM.IsFlatFeeProviderAsync()` is true.
+- The model gate (`KliveLlmBridge.CheckAvailableAsync`) refuses to run any model work unless KliveLLM is up and `KliveLLM.IsFlatFeeProviderAsync()` is true. The asset labeller asks it about its own lane, everything else about the agents'.
 - Pipeline cycles use `AIRouterWorkClass.Agent`; one-shot calls (asset descriptions, compliance reviews) use `OneShot`. Interactive work always outranks both.
 - The asset labeler only dispatches when the shared AIRouter queue is idle (nobody waiting, at most one request in flight).
 - Prompts follow `KliveLLM/PromptPrefixStability.cs`: stable text first, volatile text last, history append-only within a cycle.
@@ -283,6 +283,7 @@ The game page's **Manage on Roblox** card (`Pipeline/GameActions.cs`, `studio.ma
 |---|---|---|
 | `OmniBlox_Enabled` | `false` | Master switch for the production pipeline (research through maintenance) |
 | `OmniBlox_HarvesterEnabled` | `false` | Background asset harvesting; independent of the master switch so the library can fill before the first game |
+| `OmniBlox_LabellerChecksOwnLane` | `true` | The asset labeller starts when its own lane on the KliveLLM page may make calls, before reading any picture. `false` asks about the studio agents' lane, as before |
 | `OmniBlox_RobloxApiKey` | — | Open Cloud API key (sensitive) |
 | `OmniBlox_RobloxSessionCookie` | — | The owner's `.ROBLOSECURITY` cookie, for the icon, store thumbnails and maturity questionnaire (sensitive; Roblox's rotations are saved back here) |
 | `OmniBlox_CreatorUserId` / `OmniBlox_CreatorGroupId` | — | Who owns uploaded assets |

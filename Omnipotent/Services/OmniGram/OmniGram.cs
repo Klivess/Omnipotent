@@ -44,6 +44,7 @@ namespace Omnipotent.Services.OmniGram
         internal Task Ready => ready.Task;
         internal bool Enabled { get; private set; } = true;
         internal bool PublishingEnabled { get; private set; } = true;
+        internal bool StopWhenModelRefused { get; private set; } = true;
         internal DateTime StartedUtc { get; private set; }
         internal string StartupState { get; private set; } = "starting";
         internal string V1Root => OmniPaths.GetPath(OmniPaths.GlobalPaths.OmniGramDirectory);
@@ -81,7 +82,7 @@ namespace Omnipotent.Services.OmniGram
                 MediaTools = new OmniGramMediaTools(OmniPaths.GetPath(OmniPaths.GlobalPaths.FFMpegDirectory));
                 MediaHost = new OmniGramMediaHost(store, clock);
                 ContentSources = new OmniGramContentSources(new MemeScraperReelCatalog(FindService<MemeScraper.MemeScraper>), MediaTools, store.LibraryDirectory);
-                Captioner = new OmniGramCaptioner(new KliveLlmCaptionModel(FindService<KliveLLM.KliveLLM>));
+                Captioner = new OmniGramCaptioner(new KliveLlmCaptionModel(FindService<KliveLLM.KliveLLM>)) { StopWhenRefused = () => StopWhenModelRefused };
                 Auth = new OmniGramAuth(store, InstagramApi, clock);
                 Planner = new OmniGramPlanner(store, ContentSources, Captioner, MediaTools, clock);
                 Publisher = new OmniGramPublisher(store, InstagramApi, Auth, MediaHost, clock, AlertAsync) { PublishingEnabled = () => PublishingEnabled };
@@ -151,6 +152,7 @@ namespace Omnipotent.Services.OmniGram
         {
             Enabled = await GetBoolOmniSetting("OmniGram_Enabled", defaultValue: true);
             PublishingEnabled = await GetBoolOmniSetting("OmniGramV2_PublishingEnabled", defaultValue: true);
+            StopWhenModelRefused = await GetBoolOmniSetting("OmniGram_StopWhenModelRefused", defaultValue: true);
 
             string baseUrl = (await GetStringOmniSetting("OmniGram_PublicBaseUrl", "https://klive.dev") ?? "").Trim().TrimEnd('/');
             if (MediaHost != null && baseUrl.Length > 0 && baseUrl != MediaHost.BaseUrl)

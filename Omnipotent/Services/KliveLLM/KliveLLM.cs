@@ -93,6 +93,18 @@ namespace Omnipotent.Services.KliveLLM
             or RemoteLLMFailureKind.RateLimited
             or RemoteLLMFailureKind.ProviderUnavailable
             or RemoteLLMFailureKind.EmptyResponse;
+
+        /// <summary>
+        /// KliveLLM's own routing refused the call before it was sent (paused, over budget, not allowed to spend, no router),
+        /// so asking again a moment later gets the same answer. Looks through wrapping exceptions; never at message text.
+        /// </summary>
+        public static bool IsRefusal(Exception? ex)
+        {
+            for (; ex != null; ex = ex.InnerException)
+                if (ex is RemoteLLMException { Kind: RemoteLLMFailureKind.Paused or RemoteLLMFailureKind.BudgetExceeded
+                    or RemoteLLMFailureKind.SpendingNotAllowed or RemoteLLMFailureKind.RouterUnavailable }) return true;
+            return false;
+        }
     }
 
     /// <summary>

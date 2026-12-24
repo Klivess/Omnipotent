@@ -602,6 +602,7 @@ namespace Omnipotent.Services.OmniGram.Engine
                     case CaptionMode.AI:
                         try
                         {
+                            if (await captioner.RefusalAsync(ct) is string refused) throw new CaptionGenerationException(refused);
                             var frames = await FramesForAsync(post, account.Strategy.Ai.UseVision, ct);
                             ai = await captioner.GenerateAiAsync(new CaptionRequest
                             {

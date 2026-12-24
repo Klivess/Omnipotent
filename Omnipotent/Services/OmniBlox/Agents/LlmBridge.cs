@@ -60,7 +60,8 @@ namespace Omnipotent.Services.OmniBlox.Agents
     public interface IOmniBloxLlm
     {
         /// <summary>False (with the reason) unless KliveLLM is up AND the active provider is flat-fee AIRouter.</summary>
-        Task<(bool Ok, string? Reason)> CheckAvailableAsync(CancellationToken ct);
+        /// <param name="lane">Whose route to ask about; the studio's agents when left out.</param>
+        Task<(bool Ok, string? Reason)> CheckAvailableAsync(CancellationToken ct, LlmCaller? lane = null);
 
         /// <summary>True when the shared AIRouter queue is idle enough for background work (the asset labeller).</summary>
         bool HasSpareCapacity();
@@ -97,15 +98,15 @@ namespace Omnipotent.Services.OmniBlox.Agents
 
         public KliveLlmBridge(Func<KliveLlmService?> resolve) => this.resolve = resolve;
 
-        public async Task<(bool Ok, string? Reason)> CheckAvailableAsync(CancellationToken ct)
+        public async Task<(bool Ok, string? Reason)> CheckAvailableAsync(CancellationToken ct, LlmCaller? lane = null)
         {
             var llm = resolve();
             if (llm == null || !llm.IsServiceActive()) return (false, "KliveLLM is not running.");
-            // OmniBlox's lane decides now: by default it may never spend per token, so a per-token
+            // The lane decides now: by default it may never spend per token, so a per-token
             // route (or a paused or over-budget lane) stops work before it starts, with the reason.
             try
             {
-                var (ok, reason) = await llm.CheckRouteAsync(LlmConsumerCatalog.Callers.OmniBloxAgents);
+                var (ok, reason) = await llm.CheckRouteAsync(lane ?? LlmConsumerCatalog.Callers.OmniBloxAgents, toolSession: lane != null);
                 if (!ok)
                     return (false, reason ?? "OmniBlox only runs on a free or flat-fee router (AIRouter), and its route bills per token.");
             }

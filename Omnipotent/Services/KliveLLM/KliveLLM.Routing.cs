@@ -103,6 +103,28 @@ public partial class KliveLLM
                 decision.Primary?.Name ?? "KliveLLM", decision.Model ?? "", retryAfter: decision.BlockRetryAfter);
 
         var plan = new LlmCallPlan { Decision = decision };
+        if (await AddUsableRoutesAsync(plan, toolSession) is { } error) throw error;
+
+        // Skip routers that just failed this lane, as long as something else is left to try.
+        if (plan.Routes.Count > 1)
+        {
+            var open = plan.Routes.Where(r => Circuits.IsOpen(caller.Key, r.Router.Id)).ToList();
+            if (open.Count > 0 && open.Count < plan.Routes.Count)
+            {
+                foreach (var skipped in open)
+                {
+                    plan.Routes.Remove(skipped);
+                    decision.Chain.Add($"{skipped.Router.Name} failed {caller.Service} recently: skipped until it is tried again.");
+                }
+            }
+        }
+        return plan;
+    }
+
+    /// <summary>Adds every router the decision allows that can be configured. Returns why the call cannot be made when there is none.</summary>
+    private async Task<Exception?> AddUsableRoutesAsync(LlmCallPlan plan, bool toolSession)
+    {
+        var decision = plan.Decision;
         var wanted = new List<(LlmRouterDefinition Router, string? Model, bool Pin, bool Fallback)> { (decision.Primary!, decision.Model, decision.Pin, false) };
         wanted.AddRange(decision.Fallbacks.Select(f => (f.Router, f.Model, f.Model != null, true)));
         Exception? firstError = null;
@@ -148,24 +170,9 @@ public partial class KliveLLM
                 decision.Chain.Add($"{router.Name} cannot be used: {ex.Message}");
             }
         }
-        if (plan.Routes.Count == 0)
-            throw firstError ?? new RemoteLLMException(RemoteLLMFailureKind.RouterUnavailable,
-                $"No router {caller.Service} may use is available.", "KliveLLM", decision.Model ?? "");
-
-        // Skip routers that just failed this lane, as long as something else is left to try.
-        if (plan.Routes.Count > 1)
-        {
-            var open = plan.Routes.Where(r => Circuits.IsOpen(caller.Key, r.Router.Id)).ToList();
-            if (open.Count > 0 && open.Count < plan.Routes.Count)
-            {
-                foreach (var skipped in open)
-                {
-                    plan.Routes.Remove(skipped);
-                    decision.Chain.Add($"{skipped.Router.Name} failed {caller.Service} recently: skipped until it is tried again.");
-                }
-            }
-        }
-        return plan;
+        if (plan.Routes.Count > 0) return null;
+        return firstError ?? new RemoteLLMException(RemoteLLMFailureKind.RouterUnavailable,
+            $"No router {decision.Caller.Service} may use is available.", "KliveLLM", decision.Model ?? "");
     }
 
     /// <summary>
@@ -451,16 +458,35 @@ public partial class KliveLLM
     /// Can <paramref name="caller"/> make model calls right now, and if not, why? Used by services that
     /// refuse to start work they could not finish (OmniBlox never spends per token).
     /// </summary>
-    public async Task<(bool Ok, string? Reason)> CheckRouteAsync(LlmCaller caller)
+    /// <param name="toolSession">Answer for a tool-session call from the same list of routers <see cref="PlanCallAsync"/> makes:
+    /// fallbacks and the stand-in for a switched-off free model count, the local model does not. The circuits are not
+    /// asked, because asking takes the one test call an open circuit lets through.</param>
+    public async Task<(bool Ok, string? Reason)> CheckRouteAsync(LlmCaller caller, bool toolSession = false)
     {
         var decision = await ResolveRouteAsync(caller);
         if (decision.IsBlocked) return (false, decision.BlockReason);
+        if (toolSession)
+        {
+            var error = await AddUsableRoutesAsync(new LlmCallPlan { Decision = decision }, toolSession: true);
+            return (error == null, error?.Message);
+        }
         try
         {
             if (decision.Primary is { IsLocal: false } router) await BuildRouterConfigurationAsync(router, decision);
         }
         catch (InvalidOperationException ex) { return (false, ex.Message); }
         return (true, null);
+    }
+
+    /// <summary>
+    /// Why the routing itself refuses every call from <paramref name="caller"/> now (paused, over budget, not allowed to
+    /// spend, no such router), or null. A router without a key is no refusal here: a setting can read as empty for a
+    /// moment, so the call is left to find out, and to try again.
+    /// </summary>
+    public async Task<string?> RouteRefusalAsync(LlmCaller caller)
+    {
+        var decision = await ResolveRouteAsync(caller);
+        return decision.IsBlocked ? decision.BlockReason ?? "Refused by the KliveLLM routing policy." : null;
     }
 
     /// <summary>The router a caller's calls go to now (for display and per-service decisions).</summary>
