@@ -400,12 +400,18 @@ namespace Omnipotent.Services.Demiurge
                 parent.RuntimeState.CloseCircuit(steward.StewardID, halfOpen: true);
             }
 
+            // A message of his that could not start a wake when it arrived is tried again by callers that do not know
+            // it is his. It keeps the exemption it had then, for admission alone: a back-off or an open circuit, both
+            // decided above, still hold.
+            var hisMessage = klivesWaiting ? null : RecentMessageFromKlives(steward.StewardID, runtime, DateTime.UtcNow);
+
             // Wake-boundary admission. Three AIRouter slots keep only so many conversations inside
             // the provider's prefix lifetime; starting one more past that point does not add
             // throughput, it takes every live conversation cold. The trigger stays in the durable
             // inbox and the gate starts this Commander as soon as a permit frees.
             if (!parent.WakeAdmission.TryAdmit(steward.StewardID, StewardWakeAdmission.CommanderAgentID,
-                    triggerDescription, out string capacity, out bool tookPlace, mustAdmit: klivesWaiting))
+                    triggerDescription, out string capacity, out bool tookPlace,
+                    mustAdmit: klivesWaiting || hisMessage != null))
             {
                 if (queueIfBusy) HoldTrigger(steward.StewardID, triggerDescription, fromKlives);
                 parent.NoteWakeWaiting(steward.StewardID, "commander", "capacity",
@@ -425,7 +431,9 @@ namespace Omnipotent.Services.Demiurge
             // Claim (rather than remove) one durable inbox item for this wake.  A trigger must
             // survive a provider failure/cancellation so it can be replayed; the old exact-match
             // removal acknowledged it before the model had even seen it.
-            var claimed = parent.RuntimeState.TryClaimNextTrigger(steward.StewardID, wakeID, acquired.Lease.Generation);
+            // A wake let in for his message carries that one, so that its failures count against it.
+            var claimed = parent.RuntimeState.TryClaimNextTrigger(steward.StewardID, wakeID, acquired.Lease.Generation,
+                preferTriggerID: hisMessage?.TriggerID);
             string effectiveTrigger = claimed.Claimed && claimed.Trigger != null
                 ? claimed.Trigger.Payload
                 : triggerDescription;
@@ -488,6 +496,35 @@ namespace Omnipotent.Services.Demiurge
             _ = Task.Run(() => ExecuteWakeAsync(steward, wakeID, acquired.Lease.Generation, effectiveTrigger, claimedTriggerID,
                 klivesTrigger, urgent, start));
             return wakeID;
+        }
+
+        /// <summary>A message from Klives counts as him waiting this long after he sent it. An older one waits its turn,
+        /// like the hundreds left in some inboxes by the fleet halts.</summary>
+        internal static readonly TimeSpan MessageStaysUrgentFor = TimeSpan.FromHours(24);
+        /// <summary>And for this many wakes that ended without success, or every keepalive would let it in again.</summary>
+        internal const int MessageUrgentAttempts = 3;
+
+        /// <summary>The oldest message from Klives in the inbox for which he is still waiting: recent, unclaimed, able
+        /// to run now, and its instruction still open.</summary>
+        private StewardWakeTrigger? RecentMessageFromKlives(string stewardID, StewardRuntimeState runtime, DateTime now) =>
+            runtime.PendingTriggers
+                .Where(t => t.Kind == StewardWakeTriggerKind.HumanMessage && t.ClaimedByWakeID == null
+                    && t.AttemptCount < MessageUrgentAttempts && now - t.CreatedAt <= MessageStaysUrgentFor
+                    && StewardRuntimeStateStore.EvaluateApplicability(t, runtime, now) == StewardWakeTriggerApplicability.Applicable)
+                .OrderBy(t => t.CreatedAt)
+                .FirstOrDefault(t => InstructionIsRecentAndOpen(stewardID, t.Payload, now));
+
+        /// <summary>False only when the instruction a message carries is known to be done with or old. An inbox item can
+        /// be younger than its message: a restart and a resume deliver every open instruction again.</summary>
+        private bool InstructionIsRecentAndOpen(string stewardID, string payload, DateTime now)
+        {
+            try
+            {
+                return StewardDirectiveStore.TryExtractDirectiveID(payload) is not { } directiveID
+                    || parent.Directives?.Get(stewardID, directiveID) is not { } directive
+                    || directive.IsOpen && now - directive.CreatedAt <= MessageStaysUrgentFor;
+            }
+            catch { return true; }
         }
 
         /// <summary>Gives the admission permit back from inside the wake gate. The wakes that frees start on

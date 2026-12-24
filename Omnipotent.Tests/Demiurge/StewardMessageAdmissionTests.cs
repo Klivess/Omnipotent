@@ -1,0 +1,117 @@
+using Omnipotent.Services.Demiurge;
+using DemiurgeService = Omnipotent.Services.Demiurge.Demiurge;
+
+namespace Omnipotent.Tests.Demiurge
+{
+    /// <summary>A message from Klives that could not start a wake when it arrived is still his when the keepalive tries
+    /// again: it does not queue behind the fleet's background wakes. An old one does, and nothing else is overridden.</summary>
+    [Collection("DemiurgeSerial")]
+    public sealed class StewardMessageAdmissionTests : IDisposable
+    {
+        private const string Keepalive = "Periodic keepalive: resume the next unfinished step.";
+        private readonly string temp = Path.Combine(Path.GetTempPath(), "steward-message-admission", Guid.NewGuid().ToString("N"));
+        private readonly DemiurgeService svc = new();
+        private readonly Steward steward;
+        private string Pid => steward.StewardID;
+
+        public StewardMessageAdmissionTests()
+        {
+            Directory.CreateDirectory(temp);
+            void Set(string name, object value) => typeof(DemiurgeService).GetProperty(name)!.SetValue(svc, value);
+            Set(nameof(DemiurgeService.Store), new StewardStore(_ => { }));
+            Set(nameof(DemiurgeService.EventLog), new StewardEventLogStore(_ => { }));
+            Set(nameof(DemiurgeService.Digests), new StewardDigestStore(_ => { }));
+            Set(nameof(DemiurgeService.RuntimeState), new StewardRuntimeStateStore(_ => { }, Path.Combine(temp, "runtime")));
+            Set(nameof(DemiurgeService.Settings), new StewardSettingsStore());
+            Set(nameof(DemiurgeService.Activity), new StewardAgentActivityTracker());
+            Set(nameof(DemiurgeService.Gates), new StewardGateManager(svc.EventLog, _ => { }));
+            Set(nameof(DemiurgeService.Directives), new StewardDirectiveStore(_ => { }, Path.Combine(temp, "directives")));
+            Set(nameof(DemiurgeService.SubAgents), new StewardSubAgentManager(svc.Store, svc.EventLog));
+            Set(nameof(DemiurgeService.CacheHealth), new StewardCacheHealthMonitor(Path.Combine(temp, "health")));
+            Set(nameof(DemiurgeService.WakeAdmission), new StewardWakeAdmission(() => 1));
+            Set(nameof(DemiurgeService.CommanderRunner), new StewardCommanderRunner(svc));
+            Set(nameof(DemiurgeService.SubAgentRunner), new StewardSubAgentRunner(svc));
+            steward = svc.Store.CreateSteward("t", "goal", 100, 100, 10, 5);
+            steward.Status = StewardStatus.Active;
+            svc.Store.SaveSteward(steward);
+            Assert.True(svc.WakeAdmission.TryAdmit("another", "commander", "busy", out _)); // the only place is taken
+        }
+
+        public void Dispose()
+        {
+            svc.CommanderRunner.CancelAllActiveWakes("test over");
+            SpinWait.SpinUntil(() => svc.RuntimeState.Get(Pid).ActiveWakeLease == null, TimeSpan.FromSeconds(20));
+            try { Directory.Delete(temp, recursive: true); } catch { }
+        }
+
+        private void Store(string payload, TimeSpan age, StewardWakeTriggerKind kind = StewardWakeTriggerKind.HumanMessage, int attempts = 0) =>
+            Assert.True(svc.RuntimeState.EnqueueTrigger(Pid, new StewardWakeTrigger
+            {
+                TriggerID = payload, Kind = kind, Payload = payload, Priority = 100, AttemptCount = attempts, CreatedAt = DateTime.UtcNow - age,
+            }).Applied);
+
+        private bool TheKeepaliveStartsAWake() => svc.CommanderRunner.Wake(steward, Keepalive, queueIfBusy: false) != null;
+
+        private string TriggerOfTheWake() => svc.EventLog.ReadTail(Pid, 200).First(e => e.Type == StewardEventTypes.CommanderWake).Text;
+
+        [Fact]
+        public void ARecentMessage_IsLetIn_AndIsTheOneTheWakeCarries()
+        {
+            Store("an old message", TimeSpan.FromDays(60));
+            Store("a new message", TimeSpan.FromMinutes(10));
+
+            Assert.True(TheKeepaliveStartsAWake());
+
+            Assert.Contains("a new message", TriggerOfTheWake());
+        }
+
+        [Theory]
+        [InlineData(60 * 24, StewardWakeTriggerKind.HumanMessage, 0)]
+        [InlineData(0, StewardWakeTriggerKind.HumanMessage, StewardCommanderRunner.MessageUrgentAttempts)] // it keeps failing
+        [InlineData(0, StewardWakeTriggerKind.Recovery, 0)]
+        public void AnythingElse_WaitsForAPlace(int ageHours, StewardWakeTriggerKind kind, int attempts)
+        {
+            Store("stored", TimeSpan.FromHours(ageHours), kind, attempts);
+            Assert.False(TheKeepaliveStartsAWake());
+            Assert.True(svc.WakeAdmission.IsDeferred(Pid, StewardWakeAdmission.CommanderAgentID));
+        }
+
+        [Theory]
+        [InlineData(false, true)]
+        [InlineData(true, false)]
+        public void AnInstructionThatIsDone_NoLongerHurries(bool done, bool letIn)
+        {
+            var directive = svc.Directives.Create(Pid, "look at this", StewardDirectiveKind.Task, StewardDirectiveScope.Commander);
+            if (done) Assert.NotNull(svc.Directives.Revoke(Pid, directive.DirectiveID));
+            Store($"Message from Klives: [directive:{directive.DirectiveID}] look at this", TimeSpan.FromMinutes(1));
+            Assert.Equal(letIn, TheKeepaliveStartsAWake());
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void ABackOffOrAnOpenCircuit_StillHoldsIt(bool circuit)
+        {
+            Store("a new message", TimeSpan.FromMinutes(1));
+            DateTime retryAt = DateTime.UtcNow.AddMinutes(10);
+            if (circuit) svc.RuntimeState.RecordExecutionFailure(Pid, new StewardExecutionFailure { Code = "x", Summary = "x", Retryable = true, RetryAt = retryAt }, openCircuit: true, circuitRetryAt: retryAt);
+            else svc.RuntimeState.DeferProviderAdmission(Pid, "commander", retryAt);
+
+            Assert.False(TheKeepaliveStartsAWake());
+
+            var runtime = svc.RuntimeState.Get(Pid);
+            if (circuit) Assert.Equal(StewardCircuitStatus.Open, runtime.Health.Circuit.Status);
+            else Assert.NotNull(StewardWakeRecovery.BlockedUntil(runtime, "commander", DateTime.UtcNow));
+        }
+
+        [Fact]
+        public void APreferredItem_IsClaimedOnlyWhileItCanRun()
+        {
+            Store("first in line", TimeSpan.FromHours(2));
+            Assert.True(svc.RuntimeState.EnqueueTrigger(Pid, new StewardWakeTrigger
+                { TriggerID = "later", Payload = "later", NotBefore = DateTime.UtcNow.AddHours(1) }).Applied);
+            var lease = svc.RuntimeState.TryAcquireWakeLease(Pid, "w").Lease!;
+            Assert.Equal("first in line", svc.RuntimeState.TryClaimNextTrigger(Pid, "w", lease.Generation, preferTriggerID: "later").Trigger!.Payload);
+        }
+    }
+}

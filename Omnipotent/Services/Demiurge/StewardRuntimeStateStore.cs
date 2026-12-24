@@ -1942,8 +1942,9 @@ namespace Omnipotent.Services.Demiurge
                 .ToList();
         }
 
+        /// <param name="preferTriggerID">Claimed ahead of everything else while it is unclaimed and applicable.</param>
         public StewardWakeTriggerClaimResult TryClaimNextTrigger(string stewardID, string wakeID, long leaseGeneration,
-            long? expectedRevision = null, DateTime? nowUtc = null)
+            long? expectedRevision = null, DateTime? nowUtc = null, string? preferTriggerID = null)
         {
             if (string.IsNullOrWhiteSpace(wakeID)) throw new ArgumentException("wakeID required", nameof(wakeID));
             DateTime now = Utc(nowUtc);
@@ -1958,7 +1959,8 @@ namespace Omnipotent.Services.Demiurge
                 bool purged = PurgeStaleLocked(state, now);
                 var trigger = state.PendingTriggers
                     .Where(t => t.ClaimedByWakeID == null && EvaluateApplicability(t, state, now) == StewardWakeTriggerApplicability.Applicable)
-                    .OrderByDescending(t => t.Priority).ThenBy(t => t.CreatedAt).FirstOrDefault();
+                    .OrderByDescending(t => preferTriggerID != null && t.TriggerID == preferTriggerID)
+                    .ThenByDescending(t => t.Priority).ThenBy(t => t.CreatedAt).FirstOrDefault();
                 if (trigger == null)
                 {
                     if (purged) CommitLocked(state, now);
