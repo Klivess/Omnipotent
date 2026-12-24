@@ -2178,8 +2178,7 @@ namespace Omnipotent.Services.Demiurge
                     .Where(x => !string.IsNullOrWhiteSpace(x)).Distinct(StringComparer.Ordinal).TakeLast(128).ToList();
             }
             PruneRetiredActors(state.Checkpoint);
-            // Mailbox facts are the only record of which addresses are this Steward's, so none is ever dropped:
-            // without one it could no longer send from or read its own mailbox.
+            // Mailbox facts are the only record of which mailboxes this Steward set up, so none is ever dropped.
             static bool IsMailbox(StewardVerifiedFact? f) =>
                 f?.Key?.StartsWith(StewardCommanderTools.MailboxFactPrefix, StringComparison.OrdinalIgnoreCase) == true;
             if (state.Checkpoint.VerifiedFacts.Count(f => !IsMailbox(f)) > MaxVerifiedFacts)

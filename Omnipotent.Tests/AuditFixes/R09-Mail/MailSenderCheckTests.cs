@@ -464,8 +464,6 @@ namespace Omnipotent.Tests.AuditFixes.R09_Mail
         public async Task StewardWaitForCode_AfterAResend_ReturnsTheNewCode(string to)
         {
             var tools = StewardTools();
-            // The near-miss address is only searched when this Steward may read it.
-            await tools.DispatchAsync("klivemail_create_mailbox", JsonConvert.SerializeObject(new { address = to }), CancellationToken.None);
             await MailAsync("no-reply@site.test", "pass", 120, "111222", to);
             string resent = await MailAsync("no-reply@site.test", null, 0, "333444", to);
             var waiting = tools.DispatchAsync("klivemail_wait_for_code",

@@ -57,7 +57,7 @@ namespace Omnipotent.Services.Demiurge
         /// </summary>
         private static readonly HashSet<string> RepeatableTools = new(StringComparer.OrdinalIgnoreCase)
         {
-            "klivemail_wait_for_code", "klivemail_list_messages", "klivemail_get_message",
+            "klivemail_wait_for_code", "klivemail_list_mailboxes", "klivemail_list_messages", "klivemail_get_message",
             "computer_screenshot", "computer_read_screen", "computer_window_state", "computer_wait",
             "computer_browser_inspect", "ensure_desktop_ready",
             "query_events", "cross_steward_search", "get_checkpoint", "get_grand_plan",

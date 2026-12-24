@@ -33,7 +33,7 @@ namespace Omnipotent.Services.Demiurge
             "select_primary_result", "update_story", "showcase_result",
             "update_checkpoint", "get_checkpoint",
             "account_register", "account_list", "account_update", "record_external_action",
-            "klivemail_create_mailbox", "klivemail_list_messages", "klivemail_get_message", "klivemail_wait_for_code", "klivemail_send",
+            "klivemail_list_mailboxes", "klivemail_create_mailbox", "klivemail_list_messages", "klivemail_get_message", "klivemail_wait_for_code", "klivemail_send",
             "recall_memories", "recall_memories_by_tag", "save_memory", "save_shortcut", "get_shortcuts", "delete_memory",
             "search_knowledge", "read_knowledge_doc", "web_search", "web_fetch",
             "query_events", "cross_steward_search",
