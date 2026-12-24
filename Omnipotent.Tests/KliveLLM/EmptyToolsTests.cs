@@ -15,7 +15,7 @@ namespace Omnipotent.Tests.KliveLLM
             ? LlmSendingKit.Json("{\"error\":{\"message\":\"tools array cannot be empty; omit the field entirely to disable tool use\",\"code\":400}}", HttpStatusCode.BadRequest)
             : LlmSendingKit.Ok());
 
-        private static async Task<KliveLLMResponse> Ask(LlmService service, LlmCaller caller, List<HFWrapper.HFTool> tools)
+        private static async Task<LlmService.KliveLLMResponse> Ask(LlmService service, LlmCaller caller, List<HFWrapper.HFTool> tools)
         {
             string session = "empty-tools-" + caller.Key;
             service.StartToolSession(session, "SYSTEM", caller);

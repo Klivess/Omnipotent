@@ -80,5 +80,11 @@ public static class Registry
         () => new AssetLibraryCountsBenchmark(),
         () => new AssetLibraryWriteDuringCountsBenchmark(),
         () => new EventSocketConnectBenchmark(),
+        () => new AIRouterQueueSimulationBenchmark(300),
+        () => new AIRouterQueueSimulationBenchmark(60),
+        () => new LlmGatewaySendBenchmark(),
+        () => new OmniLlmQuestionBenchmark(),
+        () => new RefusedCaptionBenchmark(),
+        () => new RefusedLabellerBenchmark(),
     ];
 }
