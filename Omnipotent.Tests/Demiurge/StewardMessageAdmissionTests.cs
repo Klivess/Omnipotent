@@ -52,6 +52,8 @@ namespace Omnipotent.Tests.Demiurge
 
         private bool TheKeepaliveStartsAWake() => svc.CommanderRunner.Wake(steward, Keepalive, queueIfBusy: false) != null;
 
+        private string[] Inbox() => svc.RuntimeState.ListPendingTriggers(Pid).Select(t => t.Payload).ToArray();
+
         private string TriggerOfTheWake() => svc.EventLog.ReadTail(Pid, 200).First(e => e.Type == StewardEventTypes.CommanderWake).Text;
 
         [Fact]
@@ -63,6 +65,61 @@ namespace Omnipotent.Tests.Demiurge
             Assert.True(TheKeepaliveStartsAWake());
 
             Assert.Contains("a new message", TriggerOfTheWake());
+        }
+
+        [Fact]
+        public void WhatTheWakeWasCalledWith_IsKept_WhenItCarriesHisMessage()
+        {
+            Store("a new message", TimeSpan.FromMinutes(10));
+
+            Assert.NotNull(svc.CommanderRunner.Wake(steward, "a worker is stuck")); // no wake completes here, so nothing is taken out
+
+            Assert.Contains("a new message", TriggerOfTheWake());
+            Assert.Contains("a new message", Inbox());
+            Assert.Contains("a worker is stuck", Inbox());
+        }
+
+        [Fact]
+        public void AKeepalive_IsNotKept()
+        {
+            Store("a new message", TimeSpan.FromMinutes(10));
+            Assert.True(TheKeepaliveStartsAWake());
+            Assert.DoesNotContain(Keepalive, Inbox());
+        }
+
+        // Nothing could start for 59 of the hours since the message was written.
+        [Theory]
+        [InlineData(true, 80, true)]
+        [InlineData(false, 80, true)]
+        [InlineData(true, 100, false)] // it had waited over a day besides
+        [InlineData(false, 100, false)]
+        public void TimeInAHaltOrAProviderPause_DoesNotAgeAMessage(bool halt, int ageHours, bool letIn)
+        {
+            DateTime from = DateTime.UtcNow.AddHours(-60), until = DateTime.UtcNow.AddHours(-1);
+            if (halt)
+            {
+                string folder = Path.Combine(temp, "past-halt");
+                Directory.CreateDirectory(folder);
+                File.WriteAllText(Path.Combine(folder, "cache-halt.json"), Newtonsoft.Json.JsonConvert.SerializeObject(
+                    new StewardCacheHaltState { Engaged = false, EngagedAt = from, ClearedAt = until }));
+                typeof(DemiurgeService).GetProperty(nameof(DemiurgeService.CacheHealth))!.SetValue(svc, new StewardCacheHealthMonitor(folder));
+            }
+            else svc.RuntimeState.DeferProviderAdmission(Pid, "commander", until, nowUtc: from);
+            Store("a message", TimeSpan.FromHours(ageHours));
+
+            Assert.Equal(letIn, TheKeepaliveStartsAWake());
+        }
+
+        [Fact]
+        public void PausesThatOverlap_AreCountedOnce()
+        {
+            var now = new DateTime(2026, 12, 24, 12, 0, 0, DateTimeKind.Utc);
+            DateTime Ago(int hours) => now.AddHours(-hours);
+            TimeSpan Waited(params (DateTime, DateTime)[] pauses) => StewardCommanderRunner.WaitedFor(Ago(10), now, pauses);
+            Assert.Equal(TimeSpan.FromHours(10), Waited());
+            Assert.Equal(TimeSpan.FromHours(10), Waited((Ago(30), Ago(20)))); // over before the message
+            Assert.Equal(TimeSpan.FromHours(4), Waited((Ago(6), Ago(2)), (Ago(8), Ago(4)), (Ago(5), Ago(3))));
+            Assert.Equal(TimeSpan.Zero, Waited((Ago(20), DateTime.MaxValue))); // still in force
         }
 
         [Theory]
@@ -85,6 +142,16 @@ namespace Omnipotent.Tests.Demiurge
             if (done) Assert.NotNull(svc.Directives.Revoke(Pid, directive.DirectiveID));
             Store($"Message from Klives: [directive:{directive.DirectiveID}] look at this", TimeSpan.FromMinutes(1));
             Assert.Equal(letIn, TheKeepaliveStartsAWake());
+        }
+
+        [Fact]
+        public void AnInstructionHeReplaced_NoLongerHurries()
+        {
+            StewardDirective Said(string text) => svc.Directives.Create(Pid, text, StewardDirectiveKind.Task, StewardDirectiveScope.Commander);
+            var old = Said("look at this");
+            Assert.NotNull(svc.Directives.Supersede(Pid, old.DirectiveID, Said("look at that").DirectiveID));
+            Store($"Message from Klives: [directive:{old.DirectiveID}] look at this", TimeSpan.FromMinutes(1));
+            Assert.False(TheKeepaliveStartsAWake());
         }
 
         [Theory]

@@ -163,6 +163,25 @@ namespace Omnipotent.Tests.AuditFixes.P061_Demiurge
             Assert.Empty(svc.WakeAdmission.Describe().LiveKeys);
         }
 
+        // The wake that ended leaves its place to the next one, whose lease it sees; the next one then fails to start.
+        [Fact]
+        public async Task AWakeThatFailsToStartOnThePlaceOfAnEndedOne_GivesItBack()
+        {
+            var (svc, steward) = NewService(halted: false);
+            string pid = steward.StewardID;
+            svc.Digests.Update(pid, _ => { });
+            Assert.True(svc.WakeAdmission.TryAdmit(pid, StewardWakeAdmission.CommanderAgentID, "the ended wake", out _));
+            string digestFile = Path.Combine(Omnipotent.Data_Handling.OmniPaths.GetPath(
+                Omnipotent.Data_Handling.OmniPaths.GlobalPaths.DemiurgeDigestsDirectory), pid + ".digest.json");
+            using (new FileStream(digestFile, FileMode.Open, FileAccess.Read, FileShare.Read))
+                Assert.ThrowsAny<Exception>(() => svc.CommanderRunner.Wake(steward, "start"));
+
+            for (int i = 0; i < 100 && svc.WakeAdmission.Describe().Live > 0; i++) await Task.Delay(100);
+
+            Assert.Empty(svc.WakeAdmission.Describe().LiveKeys);
+            Assert.Null(svc.RuntimeState.Get(pid).ActiveWakeLease);
+        }
+
         [Fact]
         public void AnEndedWakeWhoseLeaseCouldNotBeReleasedYet_StillGivesItsPlaceBack()
         {

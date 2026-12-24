@@ -444,6 +444,9 @@ namespace Omnipotent.Services.Demiurge
                 ? claimed.Trigger.Payload
                 : triggerDescription;
             string? claimedTriggerID = claimed.Claimed ? claimed.Trigger?.TriggerID : null;
+            // Let in for his message, the wake does not carry what it was called with. A refusal would have kept that.
+            if (hisMessage != null && queueIfBusy && !string.Equals(effectiveTrigger, triggerDescription, StringComparison.Ordinal))
+                HoldTrigger(steward.StewardID, triggerDescription, fromKlives);
             // Its in-memory twin is still there if the wake it was queued behind made no model call. Left in, it
             // would start another wake after this one.
             if (claimedTriggerID != null && pendingTriggers.TryGetValue(steward.StewardID, out var twins))
@@ -483,8 +486,15 @@ namespace Omnipotent.Services.Demiurge
                     catch { }
                 }
                 if (tookPlace) ReleasePermitLocked(steward.StewardID);
-                _ = CleanUpWithRetryAsync(steward.StewardID, wakeID, "release the wake lease", () =>
+                var leaseReleased = CleanUpWithRetryAsync(steward.StewardID, wakeID, "release the wake lease", () =>
                     parent.RuntimeState.ReleaseWakeLease(steward.StewardID, wakeID, acquired.Lease.Generation));
+                // The place was an ending wake's. That wake may have seen this one's lease meanwhile and left the
+                // place to it. On the pool: it takes this gate, and those of the Stewards it lets in.
+                if (!tookPlace) _ = Task.Run(async () =>
+                {
+                    await leaseReleased;
+                    ReleasePermitOfEndedWake(steward.StewardID, wakeID);
+                });
                 _ = CleanUpWithRetryAsync(steward.StewardID, wakeID, "clear the active-wake marker", () =>
                     parent.Digests.Update(steward.StewardID, d => { if (d.ActiveWakeID == wakeID) d.ActiveWakeID = null; }));
                 throw;
@@ -504,31 +514,66 @@ namespace Omnipotent.Services.Demiurge
             return wakeID;
         }
 
-        /// <summary>A message from Klives counts as him waiting this long after he sent it. An older one waits its turn,
-        /// like the hundreds left in some inboxes by the fleet halts.</summary>
+        /// <summary>A message from Klives counts as him waiting this long after he sent it, without the time in which
+        /// nothing could start (see <see cref="WaitedFor"/>). An older one waits its turn, like the hundreds left in
+        /// some inboxes in autumn.</summary>
         internal static readonly TimeSpan MessageStaysUrgentFor = TimeSpan.FromHours(24);
         /// <summary>And for this many wakes that ended without success, or every keepalive would let it in again.</summary>
         internal const int MessageUrgentAttempts = 3;
 
         /// <summary>The oldest message from Klives in the inbox for which he is still waiting: recent, unclaimed, able
         /// to run now, and its instruction still open.</summary>
-        private StewardWakeTrigger? RecentMessageFromKlives(string stewardID, StewardRuntimeState runtime, DateTime now) =>
-            runtime.PendingTriggers
+        private StewardWakeTrigger? RecentMessageFromKlives(string stewardID, StewardRuntimeState runtime, DateTime now)
+        {
+            var waiting = runtime.PendingTriggers
                 .Where(t => t.Kind == StewardWakeTriggerKind.HumanMessage && t.ClaimedByWakeID == null
-                    && t.AttemptCount < MessageUrgentAttempts && now - t.CreatedAt <= MessageStaysUrgentFor
+                    && t.AttemptCount < MessageUrgentAttempts).ToList();
+            if (waiting.Count == 0) return null;
+            var pauses = PausesOf(runtime);
+            return waiting
+                .Where(t => WaitedFor(t.CreatedAt, now, pauses) <= MessageStaysUrgentFor
                     && StewardRuntimeStateStore.EvaluateApplicability(t, runtime, now) == StewardWakeTriggerApplicability.Applicable)
                 .OrderBy(t => t.CreatedAt)
-                .FirstOrDefault(t => InstructionIsRecentAndOpen(stewardID, t.Payload, now));
+                .FirstOrDefault(t => InstructionIsRecentAndOpen(stewardID, t.Payload, now, pauses));
+        }
 
-        /// <summary>False only when the instruction a message carries is known to be done with or old. An inbox item can
+        /// <summary>The last fleet halt, and the provider pause of this Commander that has just run out.</summary>
+        private List<(DateTime From, DateTime Until)> PausesOf(StewardRuntimeState runtime)
+        {
+            var pauses = new List<(DateTime From, DateTime Until)>();
+            if (parent.CacheHealth?.LastHalt() is { } halt) pauses.Add(halt);
+            var circuit = runtime.Health.Circuit;
+            if (circuit.OpenedAt is { } opened && circuit.RetryAt is { } probeAt) pauses.Add((opened, probeAt));
+            if (runtime.Health.Dependencies.GetValueOrDefault(StewardWakeRecovery.DependencyKey(StewardWakeAdmission.CommanderAgentID))
+                is { Healthy: false, RetryAt: { } retryAt } provider) pauses.Add((provider.CheckedAt, retryAt));
+            return pauses;
+        }
+
+        /// <summary>The time from <paramref name="since"/> to <paramref name="now"/> outside the pauses, which may overlap.</summary>
+        internal static TimeSpan WaitedFor(DateTime since, DateTime now, IEnumerable<(DateTime From, DateTime Until)> pauses)
+        {
+            var waited = now - since;
+            foreach (var (from, until) in pauses.OrderBy(p => p.From))
+            {
+                DateTime begin = from > since ? from : since, end = until < now ? until : now;
+                if (end <= begin) continue;
+                waited -= end - begin;
+                since = end; // counted up to here
+            }
+            return waited;
+        }
+
+        /// <summary>False only when the instruction a message carries is known to be done with, replaced or old. An inbox item can
         /// be younger than its message: a restart and a resume deliver every open instruction again.</summary>
-        private bool InstructionIsRecentAndOpen(string stewardID, string payload, DateTime now)
+        private bool InstructionIsRecentAndOpen(string stewardID, string payload, DateTime now,
+            List<(DateTime From, DateTime Until)> pauses)
         {
             try
             {
                 return StewardDirectiveStore.TryExtractDirectiveID(payload) is not { } directiveID
                     || parent.Directives?.Get(stewardID, directiveID) is not { } directive
-                    || directive.IsOpen && now - directive.CreatedAt <= MessageStaysUrgentFor;
+                    || directive.IsOpen && directive.SupersededBy == null
+                        && WaitedFor(directive.CreatedAt, now, pauses) <= MessageStaysUrgentFor;
             }
             catch { return true; }
         }

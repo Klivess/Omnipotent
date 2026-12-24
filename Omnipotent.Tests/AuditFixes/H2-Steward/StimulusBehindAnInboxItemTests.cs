@@ -553,6 +553,55 @@ namespace Omnipotent.Tests.AuditFixes.H2_Steward
             Assert.Collection(Wakes(), w => Assert.Contains("Continue.", w.Text), w => Assert.Contains("approval was given", w.Text));
         }
 
+        // Between giving back its lease and its place, an ending wake tells the stimulus queue. It is held there while
+        // another caller starts the next wake.
+        [Fact]
+        public void TheNextWakeKeepsThePlace_WhenTheOneBeforeItEndsLast()
+        {
+            string place = StewardWakeAdmission.Key(steward.StewardID, StewardWakeAdmission.CommanderAgentID);
+            StartCommanderWake("Continue.", afterAResponse: false);
+            object claims = typeof(StimulusQueue).GetField("ClaimGate", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+            lock (claims)
+            {
+                answers.SetResult();
+                Assert.True(SpinWait.SpinUntil(() => svc.RuntimeState.Get(steward.StewardID).ActiveWakeLease == null, TimeSpan.FromSeconds(60)), Log());
+                answers = new(TaskCreationOptions.RunContinuationsAsynchronously); // the next wake stays in its first call
+                Assert.NotNull(svc.CommanderRunner.Wake(steward, "The next one.", queueIfBusy: false));
+            }
+
+            Assert.False(SpinWait.SpinUntil(() => !svc.WakeAdmission.Describe().LiveKeys.Contains(place), TimeSpan.FromSeconds(3)), Log());
+        }
+
+        [Fact]
+        public void HisMessageRaisesTheWaitingCall_AndTheNextTurnLowersIt()
+        {
+            StartCommanderWake("Continue.", afterAResponse: false);
+            svc.Settings.Update(steward.StewardID, s => s.InstantRepliesEnabled = false);
+            Set(nameof(DemiurgeService.FrontDesk), new StewardFrontDesk(svc));
+            object queue = typeof(LlmService).GetField("sharedAIRouterFairUse", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
+            var raised = (HashSet<string>)queue.GetType().GetField("raisedSessions", Private)!.GetValue(queue)!;
+            string session = "demiurge-commander-" + steward.StewardID;
+            try
+            {
+                Assert.False(raised.Contains(session));
+                Assert.True(svc.MessageStewardWithReceipt(steward.StewardID, "How far are you?").Accepted);
+                Assert.True(raised.Contains(session));
+
+                callsATool = true;
+                var first = answers;
+                answers = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                first.SetResult();
+                Assert.True(SpinWait.SpinUntil(() => Asked() == 2, TimeSpan.FromSeconds(60)), Log());
+                lock (asked) Assert.Contains("How far are you?", asked[1]);
+                Assert.False(raised.Contains(session)); // while that call still waits
+            }
+            finally
+            {
+                LlmService.AIRouterLowerSession(session);
+                LlmService.AIRouterReleaseInteractiveReserve($"demiurge-chat:{steward.StewardID}");
+            }
+        }
+
         [Fact]
         public void OnlyTheHeadersAgeIsIgnored()
         {

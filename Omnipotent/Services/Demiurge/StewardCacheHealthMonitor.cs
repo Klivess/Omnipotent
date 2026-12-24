@@ -268,6 +268,18 @@ public sealed class StewardCacheHealthMonitor
         get { lock (sync) return state.Engaged; }
     }
 
+    /// <summary>When the last halt began and ended; one still in force has no end yet. Null when there was none.</summary>
+    internal (DateTime From, DateTime Until)? LastHalt()
+    {
+        lock (sync)
+        {
+            if (state.EngagedAt is not { } engagedAt) return null;
+            if (state.Engaged) return (engagedAt, DateTime.MaxValue);
+            if (state.ClearedAt is not { } clearedAt) return null;
+            return (engagedAt, clearedAt);
+        }
+    }
+
     /// <summary>
     /// The reason every LLM turn is being refused, or null when the fleet may run. Read on the
     /// admission path of every model call, so it is a plain field read behind the same lock rather
