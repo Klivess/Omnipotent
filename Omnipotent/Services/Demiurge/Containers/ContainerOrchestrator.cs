@@ -128,10 +128,12 @@ namespace Omnipotent.Services.Demiurge.Containers
 
         /// <summary>
         /// Budget for one desktop-control exec (launch/focus a window). Generous against commands
-        /// that finish in milliseconds, because Chromium's first launch on a cold profile is the
-        /// slow one — but finite, which is the entire point.
+        /// that finish in milliseconds — but finite, which is the entire point.
         /// </summary>
         private static readonly TimeSpan DesktopControlTimeout = TimeSpan.FromSeconds(60);
+        /// <summary>The same for opening the browser, which took 37 to 50 seconds on the loaded server.
+        /// <see cref="BrowserLaunchScript"/> ends by itself a quarter of a minute before it.</summary>
+        internal static readonly TimeSpan BrowserLaunchTimeout = TimeSpan.FromSeconds(120);
 
         private async Task<DockerClient> GetClientAsync(CancellationToken ct = default)
         {
@@ -332,6 +334,8 @@ namespace Omnipotent.Services.Demiurge.Containers
                 _ => throw new InvalidOperationException("Invalid isolated desktop-control command."),
             };
 
+            TimeSpan limit = command == ContainerDesktopControlCommand.LaunchBrowser ? BrowserLaunchTimeout : DesktopControlTimeout;
+
             // The in-container daemon first: no Docker daemon on the path of a browser launch, which
             // every navigation, physical click and challenge solve performs. The browser supervisor and
             // the focus commands are idempotent, so any daemon failure may fall through to docker exec;
@@ -341,7 +345,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 or ContainerDesktopControlCommand.FocusBrowser or ContainerDesktopControlCommand.FocusTerminal
                 or ContainerDesktopControlCommand.FocusWindow;
             var served = await TryDaemonExecAsync(containerID, null, cmd.ToArray(), "/home/agent",
-                (int)DesktopControlTimeout.TotalSeconds, idempotentControl, ct);
+                (int)limit.TotalSeconds, idempotentControl, ct);
             if (served != null)
             {
                 if (served.ExitCode != 0)
@@ -373,7 +377,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                     throw new InvalidOperationException($"Desktop control command failed (exit {inspected.ExitCode}): {(stderr + stdout).Trim()}");
                 NoteLaunch(stdout);
                 return true;
-            }, DesktopControlTimeout, $"desktop control '{command}'", ct);
+            }, limit, $"desktop control '{command}'", ct);
             }
             catch (Exception ex) when (browserGate != null && !ct.IsCancellationRequested)
             {
@@ -425,7 +429,38 @@ namespace Omnipotent.Services.Demiurge.Containers
             if [ -r /tmp/desktop-session.env ]; then . /tmp/desktop-session.env; fi
             url="${1:-}"
             cdp_up() { python3 -c 'import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open("http://127.0.0.1:9222/json/version", timeout=1).read()' >/dev/null 2>&1; }
-            wait_cdp() { for i in $(seq 1 60); do cdp_up && return 0; sleep 0.25; done; return 1; }
+            # Waits for the debugger for at most $1 seconds, and only while a Chromium lives, or the process $2
+            # that is about to become one. One program does all the looking: a new Python for every look competed
+            # with the starting browser for the processor. After 40 seconds a visible window ends the wait too:
+            # such a browser can be used by eye, and its debugger may never answer.
+            wait_cdp() {
+              python3 - "$1" "${2:-}" <<'WAIT'
+            import glob, http.client, subprocess, sys, time
+            limit, launched = float(sys.argv[1]), sys.argv[2]
+            def look(path):
+                try:
+                    with open(path, errors='replace') as handle: stat = handle.read()
+                except OSError: return '', 'Z'
+                return stat[stat.find('(') + 1:stat.rfind(')')], stat[stat.rfind(')') + 2:][:1]
+            def alive():
+                if launched and look('/proc/%s/stat' % launched)[1] != 'Z': return True
+                return any(name == 'chromium' and state != 'Z' for name, state in map(look, glob.glob('/proc/[0-9]*/stat')))
+            def visible():
+                try: return 'chromium' in subprocess.run(['wmctrl', '-lx'], capture_output=True, text=True, timeout=5).stdout.lower()
+                except Exception: return False
+            began = time.monotonic()
+            while True:
+                debugger = http.client.HTTPConnection('127.0.0.1', 9222, timeout=2)
+                try:
+                    debugger.request('GET', '/json/version')
+                    if debugger.getresponse().status == 200: sys.exit(0)
+                except (OSError, http.client.HTTPException): pass
+                finally: debugger.close()
+                waited = time.monotonic() - began
+                if waited >= limit or not alive() or waited >= 40 and visible(): sys.exit(1)
+                time.sleep(0.25 if waited < 10 else 1)
+            WAIT
+            }
             # Reuse the tab that is already in front instead of stacking a new one per navigation.
             # Chromium's only HTTP navigation endpoint (/json/new) always creates a tab, which is how
             # a desktop ended up with 15+ of them and agents started acting on stale pages. The
@@ -447,7 +482,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             browser_visible() { wmctrl -lx 2>/dev/null | grep -qi 'chromium'; }
             if cdp_up; then open_url; focus_browser; exit 0; fi
             if chromium_alive; then
-              if wait_cdp; then open_url; focus_browser; exit 0; fi
+              if wait_cdp 45; then open_url; focus_browser; exit 0; fi
             fi
             # A browser left by an older launcher may not have CDP enabled but can still own this
             # profile. There is exactly one browser per desktop container, so stop every local
@@ -541,12 +576,14 @@ namespace Omnipotent.Services.Demiurge.Containers
               "--lang=${OMNIPOTENT_BROWSER_LANG:-en-US}" --start-maximized \
               --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 "--remote-allow-origins=*" \
               --user-data-dir="$OMNIPOTENT_BROWSER_PROFILE")
+            # In a session of its own, so that the limit on this script cannot end the browser with it.
             if [ -n "$url" ]; then
-              nohup chromium "${common_args[@]}" "${fp_args[@]}" "$url" >/tmp/chromium.log 2>&1 </dev/null &
+              setsid nohup chromium "${common_args[@]}" "${fp_args[@]}" "$url" >/tmp/chromium.log 2>&1 </dev/null &
             else
-              nohup chromium "${common_args[@]}" "${fp_args[@]}" >/tmp/chromium.log 2>&1 </dev/null &
+              setsid nohup chromium "${common_args[@]}" "${fp_args[@]}" >/tmp/chromium.log 2>&1 </dev/null &
             fi
-            if wait_cdp; then focus_browser; echo browser-started; exit 0; fi
+            # Whatever went before, the wait ends 105 seconds after this script began, inside its limit of 120.
+            if wait_cdp "$((105 - SECONDS))" "$!"; then focus_browser; echo browser-started; exit 0; fi
             if browser_visible; then
               echo 'Chromium is visible but its optional CDP endpoint is unavailable; visual control remains usable.' >>/tmp/chromium.log
               focus_browser; echo browser-started

@@ -314,6 +314,8 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Contains("pkill -KILL -x chromium", script);
             Assert.Contains("chromium_alive", script);
             Assert.DoesNotContain("pgrep -x chromium", script); // counts a browser that has ended
+            Assert.Contains("setsid nohup chromium", script); // its own process group: the script's limit cannot end it
+            Assert.DoesNotContain(" nohup chromium", script.Replace("setsid nohup chromium", ""));
             Assert.Contains("flock -w 20", script);
             Assert.Contains("Chromium inherits fd 9", script);
             Assert.Contains("singleton markers were not removed", script);

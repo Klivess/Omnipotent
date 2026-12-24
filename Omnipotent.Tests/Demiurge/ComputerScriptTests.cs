@@ -33,8 +33,8 @@ namespace Omnipotent.Tests.Demiurge
             trap 'rm -rf "$OMNIPOTENT_BROWSER_PROFILE"' EXIT
             mkdir() { :; }; sleep() { :; }; pkill() { :; }; flock() { :; }; tail() { :; }
             wmctrl() { [ "$1" = -lx ] && echo "$WINDOW"; }
-            python3() { return 1; }
-            nohup() { echo "started $1"; }
+            python3() { [ $# = 3 ] && echo "waits $2 s for process $3" >&2; return 1; }
+            setsid() { :; }
             WINDOW='0x1 0 chromium.Chromium host page'
 
             """;
@@ -47,8 +47,22 @@ namespace Omnipotent.Tests.Demiurge
         {
             var (exit, output) = await RunAsync(Computer + $"ps() {{ echo {state}; }}\n" + ContainerOrchestrator.BrowserLaunchScriptForExec);
             Assert.Equal(opens ? 0 : 1, exit);
-            if (opens) Assert.Contains("browser-started", output);
+            if (opens)
+            {
+                Assert.Contains("browser-started", output); // its debugger never answers, but its window is there
+                Assert.Matches(@"waits (10[0-5]|9\d) s for process \d+", output);
+            }
             else Assert.Contains($"still owns the profile after TERM/KILL (process state: {state}); singleton markers were not removed", output);
+        }
+
+        [BashTheory]
+        [InlineData("Z", "waits 10")]
+        public async Task ABrowserWithNeitherDebuggerNorWindowIsReported(string state, string waited)
+        {
+            var (exit, output) = await RunAsync(Computer + $"WINDOW=\nps() {{ echo {state}; }}\n" + ContainerOrchestrator.BrowserLaunchScriptForExec);
+            Assert.Equal(1, exit);
+            Assert.Contains(waited, output);
+            Assert.Contains("Chromium failed to expose CDP after a single supervised launch.", output);
         }
 
         // Bash as process 1 collects ended processes; the computer must still end with its screen server, and stop when told to.

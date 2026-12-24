@@ -210,6 +210,24 @@ namespace Omnipotent.Tests.Demiurge
             Assert.True(watch.Elapsed < TimeSpan.FromSeconds(15), watch.Elapsed.ToString());
         }
 
+        [Fact]
+        public async Task OnlyOpeningTheBrowserMayTakeTwoMinutes()
+        {
+            var limits = new System.Collections.Concurrent.ConcurrentQueue<int>();
+            using var daemon = new ComputerDaemonTests.FakeDaemon
+            {
+                OnExec = body =>
+                {
+                    limits.Enqueue(JsonDocument.Parse(body).RootElement.GetProperty("timeoutSeconds").GetInt32());
+                    return (200, "{\"exitCode\":0,\"stdout\":\"\",\"stderr\":\"\"}");
+                },
+            };
+            Computer('a', "running", daemonPort: daemon.Port);
+            await orchestrator.ExecuteDesktopControlAsync(ID('a'), ContainerDesktopControlCommand.LaunchBrowser, null);
+            await orchestrator.ExecuteDesktopControlAsync(ID('a'), ContainerDesktopControlCommand.FocusBrowser, null);
+            Assert.Equal(new[] { 120, 60 }, limits);
+        }
+
         // ── one that runs without a screen port ──
 
         private int Count(string verb) { lock (docker.Requests) return docker.Requests.Count(r => r == $"POST /containers/{ID('a')}/{verb}"); }
