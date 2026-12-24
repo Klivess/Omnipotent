@@ -156,6 +156,7 @@ All are OmniSettings and take effect within a minute, without a restart:
 |---|---|---|
 | `OmniGram_Enabled` | true | false stops the whole engine (no planning, publishing or sync) |
 | `OmniGramV2_PublishingEnabled` | true | false stops posting. Planning, captions and analytics carry on |
+| `OmniGram_StopWhenModelRefused` | true | A caption KliveLLM refuses outright (paused, over budget, no usable router) fails at once, before video frames are cut; retry times and fallback are unchanged. false tries it three times over 6 seconds |
 | `OmniGram_PublicBaseUrl` | `https://klive.dev` | Where Instagram downloads media from |
 | `OmniGram_GraphApiVersion` | `v25.0` | The Graph API version used for every call |
 | `OmniGram_Proxy` | empty (direct) | Sends Instagram traffic through `http://`, `https://` or `socks5://host:port`, optionally with `user:pass@` |
