@@ -17,7 +17,12 @@ public partial class KliveLLM
     /// <param name="Silence">The longest wait for the next line of an answer that has begun.</param>
     /// <param name="Ceiling">The longest a request may run altogether, however busily it writes: it holds a slot.</param>
     /// <param name="QuickFailure">A connection that fails sooner than this never had a generation behind it.</param>
-    internal sealed record LongAnswerLimits(TimeSpan Silence, TimeSpan Ceiling, TimeSpan QuickFailure);
+    internal sealed record LongAnswerLimits(TimeSpan Silence, TimeSpan Ceiling, TimeSpan QuickFailure)
+    {
+        /// <summary>How long a stream may take to close once the answer is finished: its token counts still come then, but a
+        /// router that sends neither them nor an end does not cost the answer.</summary>
+        public TimeSpan AfterFinish { get; init; } = TimeSpan.FromSeconds(10);
+    }
 
     internal LongAnswerLimits LongAnswers { get; set; } = new(TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(30), TimeSpan.FromSeconds(30));
 

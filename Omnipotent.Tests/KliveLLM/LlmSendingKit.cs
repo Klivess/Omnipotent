@@ -63,6 +63,9 @@ namespace Omnipotent.Tests.KliveLLM
             return doc;
         }
 
+        /// <summary>Everything goes to OpenRouter, which charges by the token.</summary>
+        public static LlmRoutingDocument OnOpenRouter() => new() { Default = new LlmRoutePolicy { Router = LlmRouterIds.OpenRouter, Spending = LlmSpending.PrimaryOnly } };
+
         public static LlmRouterDefinition Router(string id) => new()
         {
             Id = id, Name = id, BaseUrl = $"https://{id}.test/v1", DefaultModel = id + "-model", Billing = LlmBilling.Flat,

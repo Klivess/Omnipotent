@@ -3282,6 +3282,8 @@ namespace Omnipotent.Services.KliveLLM
             bool sawDone = false;
             string streamError = null;
             Exception streamDrop = null;
+            bool sawData = false;
+            StringBuilder plainReply = null; // a long answer from a router that ignored stream=true: one ordinary JSON reply
             // The generation id and the model that actually served the request (which may be an
             // OpenRouter fallback, not the one we asked for). Callers meter cost and pin routes on
             // these, so a streamed response must report them exactly as the buffered path does.
@@ -3327,6 +3329,7 @@ namespace Omnipotent.Services.KliveLLM
                     }
                     catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && idleLimit.HasValue)
                     {
+                        if (limits != null && finishReason != null) break; // the answer is whole; only the end of the stream is missing
                         trace?.NoteAttempt(Telemetry.LlmOutcome.Stalled, (int)response.StatusCode, attemptQueueMs, providerStopwatch.ElapsedMilliseconds);
                         // The timeout this was on the buffered path: nobody has seen any of the answer, so a lane's
                         // fallback router may still take the call.
@@ -3341,10 +3344,16 @@ namespace Omnipotent.Services.KliveLLM
                     if (line == null) break;
                     // Any line — data, keep-alive comment or blank separator — proves the connection
                     // is alive, so each one restarts the silence clock.
-                    if (idleLimit is { } limit) idle.CancelAfter(limit);
+                    if (idleLimit is { } limit && (limits == null || finishReason == null)) idle.CancelAfter(limit);
                     cancellationToken.ThrowIfCancellationRequested();
                     if (line.Length == 0) continue;
+                    if (limits != null && !sawData && (plainReply != null || line.TrimStart().StartsWith('{')))
+                    {
+                        (plainReply ??= new StringBuilder()).Append(line).Append('\n');
+                        continue;
+                    }
                     if (!line.StartsWith("data:", StringComparison.Ordinal)) continue;
+                    sawData = true;
 
                     var data = line.Substring(5).Trim();
                     if (data == "[DONE]") { sawDone = true; break; }
@@ -3364,6 +3373,7 @@ namespace Omnipotent.Services.KliveLLM
                     if (streamError != null) break;
                     if (choice == null) continue;
                     if (!string.IsNullOrEmpty(choice.finish_reason)) finishReason = choice.finish_reason;
+                    if (limits != null && finishReason != null) idle.CancelAfter(limits.AfterFinish);
 
                     var delta = choice.delta;
                     if (delta == null) continue;
@@ -3411,6 +3421,26 @@ namespace Omnipotent.Services.KliveLLM
 
                     // A tool_call becomes dispatchable as soon as a later index starts streaming.
                     FireCompletedToolCalls(all: false);
+                }
+
+                // Read as the buffered path reads it. Half a reply does not parse, and is a dropped stream below.
+                if (plainReply != null && JsonConvert.DeserializeObject<HFWrapper.HFLLMInferenceResponse>(plainReply.ToString()) is { } whole)
+                {
+                    sawDone = true;
+                    (generationId, servedModel, usage, openRouterMetadata) = (whole.id, whole.model, whole.usage, whole.openrouter_metadata);
+                    var choice = whole.choices?.FirstOrDefault();
+                    finishReason = choice?.finish_reason;
+                    if (DescribeReplyError(null, finishReason) != null)
+                    {
+                        var body = JObject.Parse(plainReply.ToString());
+                        streamError = DescribeReplyError(body.SelectToken("choices[0].error") ?? body["error"], finishReason);
+                    }
+                    contentSb.Append(HFWrapper.ContentToText(choice?.message?.content));
+                    foreach (var call in choice?.message?.tool_calls?.Where(c => c?.function != null) ?? Enumerable.Empty<HFWrapper.HFToolCall>())
+                    {
+                        argsByIndex[toolCallsByIndex.Count] = new StringBuilder(call.function.arguments);
+                        toolCallsByIndex[toolCallsByIndex.Count] = call;
+                    }
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

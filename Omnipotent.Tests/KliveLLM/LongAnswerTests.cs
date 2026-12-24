@@ -135,6 +135,59 @@ namespace Omnipotent.Tests.KliveLLM
             Assert.Equal(JObject.Parse(before.Body).ToString(), sent.ToString());
         }
 
+        /// <summary>Some routers accept stream=true and answer with one ordinary reply all the same.</summary>
+        [Theory]
+        [InlineData("text", true)]
+        [InlineData("tool", false)]
+        [InlineData("truncated-tool", true)]
+        public async Task ARouterThatDoesNotStream_IsReadAsTheBufferedPathReadsIt(string kind, bool indented)
+        {
+            var request = LlmSendingKit.Request("omniscience-bg-plain-" + kind, maxOutput: Long);
+            if (kind != "text") request = request with { OutputSchema = Facts };
+            var answer = kind switch
+            {
+                "text" => Answer("{ not JSON, and\nnot data: either", "stop"),
+                "tool" => Answer("", "tool_calls", ("emit_facts", FactsJson)),
+                _ => Answer("", "length", ("emit_facts", FactsJson[..20])),
+            };
+            async Task<LlmResult> Run(bool on)
+            {
+                var provider = new FakeProvider((_, _) => LlmSendingKit.Json("\n " + answer.ToString(indented ? Newtonsoft.Json.Formatting.Indented : Newtonsoft.Json.Formatting.None)));
+                var result = await Ask(LlmSendingKit.Service(provider, LlmSendingKit.OnAddedRouter(), _ => on), request);
+                Assert.Equal(on, Streamed(Assert.Single(provider.Bodies)));
+                return result with { LatencyMs = 0, RequestBytes = 0 };
+            }
+            var before = await Run(false);
+            Assert.Equal(before, await Run(true));
+            Assert.Equal((kind != "truncated-tool", 1200), (before.Success, before.PromptTokens));
+        }
+
+        [Fact]
+        public async Task HalfAnOrdinaryReply_IsAFailure()
+        {
+            var provider = new FakeProvider((_, _) => LlmSendingKit.Json(Answer("An answer that will not be finished.", "stop").ToString()[..200]));
+            Assert.False((await Ask(LlmSendingKit.Service(provider, LlmSendingKit.OnAddedRouter()), LlmSendingKit.Request("omniscience-bg-half", maxOutput: Long))).Success);
+            Assert.Equal(1, provider.Count);
+        }
+
+        [Theory]
+        [InlineData(1, 0)]  // neither token counts nor an end
+        [InlineData(0, 1200)] // the counts came, and then nothing
+        public async Task AFinishedAnswerWhoseStreamStaysOpen_IsReturned_AndItsSlotGivenBack(int withoutCounts, int counted)
+        {
+            var lines = Lines(Answer("All of it.", "stop"));
+            var provider = new FakeProvider((_, _) => Dribble(lines.Take(lines.Count - 1 - withoutCounts), TimeSpan.Zero, thenSilent: true));
+            var service = LlmSendingKit.Service(provider);
+            service.LongAnswers = Limits() with { AfterFinish = TimeSpan.FromMilliseconds(200) }; // silence itself is 5 s
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var result = await Ask(service, LlmSendingKit.Request("omniscience-bg-open", maxOutput: Long));
+            Assert.True(result.Success, result.ErrorMessage);
+            Assert.InRange(clock.ElapsedMilliseconds, 0, 4_500);
+            Assert.Equal(("All of it.", "stop", counted), (result.Text, result.FinishReason, result.PromptTokens));
+            Assert.Equal(1, provider.Count);
+            Assert.Equal(0, service.FairUse.Describe().InFlight);
+        }
+
         [Fact]
         public async Task AnAnswerThatTakesLongerThanARequestMay_ComesBackFromOneSend()
         {
@@ -233,6 +286,43 @@ namespace Omnipotent.Tests.KliveLLM
             var result = await Ask(LlmSendingKit.Service(provider, LlmSendingKit.OnAddedRouter()), LlmSendingKit.Request("omniscience-bg-busy", maxOutput: Long));
             Assert.True(result.Success, result.ErrorMessage);
             Assert.Equal(2, provider.Count);
+            Assert.All(provider.Bodies, body => Assert.True(Streamed(body)));
+        }
+
+        [Fact]
+        public async Task AIRoutersRefusalOfAStream_PausesOnce_AndGivesItsSlotBack()
+        {
+            long ticks = new DateTime(2026, 12, 24, 12, 0, 0, DateTimeKind.Utc).Ticks;
+            var provider = new FakeProvider((_, n) => n == 1 ? LlmSendingKit.RateLimited(60) : Sse(string.Concat(Lines(Answer("ok", "stop")))));
+            var service = LlmSendingKit.Service(provider);
+            service.FairUse = new AIRouterFairUseLimiter(4, 1_000, 10_000_000, () => new DateTime(Interlocked.Read(ref ticks), DateTimeKind.Utc),
+                (_, ct) => Task.Delay(5, ct), new PrefixSurvivalMeter());
+
+            var call = service.QueryAsync(LlmSendingKit.Request("omniscience-bg-refused", maxOutput: Long));
+            for (int i = 0; i < 2_000 && service.FairUse.Describe().TotalPenalties == 0; i++) await Task.Delay(5);
+            await Task.Delay(100);
+            Assert.Equal((1, 0), (provider.Count, service.FairUse.Describe().InFlight)); // it waits in the queue, without a slot
+
+            Interlocked.Add(ref ticks, TimeSpan.FromSeconds(61).Ticks);
+            var result = await call.WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.True(result.Success, result.ErrorMessage);
+            Assert.All(provider.Bodies, body => Assert.True(Streamed(body)));
+            var after = service.FairUse.Describe();
+            Assert.Equal((2, 1L, 0), (provider.Count, (long)after.TotalPenalties, after.InFlight));
+            Assert.True((await service.QueryAsync(LlmSendingKit.Request("omniscience-bg-after", maxOutput: Long)).WaitAsync(TimeSpan.FromSeconds(20))).Success);
+            Assert.Equal(0, service.FairUse.Describe().InFlight);
+        }
+
+        [Fact]
+        public async Task OpenRouterThatCannotFundTheRoom_IsAskedOnceMore_ForWhatItCan()
+        {
+            var provider = new FakeProvider((_, n) => n == 1
+                ? LlmSendingKit.Json("{\"error\":{\"message\":\"This request requires more credits, or fewer max_tokens. You requested up to 20000 tokens, but can only afford 5000.\",\"code\":402}}", HttpStatusCode.PaymentRequired)
+                : Sse(string.Concat(Lines(Answer("ok", "stop")))));
+            var service = LlmSendingKit.Service(provider, LlmSendingKit.OnOpenRouter());
+            var result = await Ask(service, LlmSendingKit.Request("omniscience-bg-poor", maxOutput: 20_000));
+            Assert.True(result.Success, result.ErrorMessage);
+            Assert.Equal(new[] { 20_000, 4_500 }, provider.Bodies.Select(b => JObject.Parse(b).Value<int>("max_tokens")));
             Assert.All(provider.Bodies, body => Assert.True(Streamed(body)));
         }
 
