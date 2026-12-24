@@ -114,6 +114,13 @@
         /// <summary>On: a short question that has waited a minute is ranked with the agent turns, oldest first.</summary>
         private bool shortQuestionsCatchUp = true;
 
+        /// <summary>On: a slot held for a returning conversation is offered again when the hold ends. Off: when a waiting
+        /// call next looks by itself, up to <see cref="MaxSingleWait"/> later.</summary>
+        private bool reofferHeldSlots = true;
+
+        /// <summary>When the one timer for that ends. MaxValue while none is running.</summary>
+        private DateTime reofferDueUtc = DateTime.MaxValue;
+
         /// <summary>Live conversations (owner id → expiry) currently holding a slot back from the
         /// fleet. Any number of owners hold the same one slot: it is "keep one free for Klives",
         /// not "one per open tab".</summary>
@@ -333,6 +340,8 @@
 
         internal void SetShortQuestionsCatchUp(bool on) { lock (sync) { shortQuestionsCatchUp = on; DispatchLocked(); } }
 
+        internal void SetReofferHeldSlots(bool on) { lock (sync) { reofferHeldSlots = on; DispatchLocked(); } }
+
         /// <summary>
         /// The one line that tells Klives the truth about capacity: how many conversations can be kept
         /// warm, how many there actually are, and therefore how oversubscribed the key is. Returned at
@@ -507,12 +516,42 @@
                     bestPastDeadline = pastDeadline;
                     bestWouldPark = wouldPark;
                 }
-                if (best == null) return;
+                if (best == null) break;
 
                 // Observe: record the decision that WOULD have been taken, then dispatch anyway.
                 if (bestWouldPark) wouldHavePark++;
                 waiters.Remove(best);
                 best.Grant(AdmitLocked(best, now, bestPastDeadline));
+            }
+
+            // Last, because a test's clock may run the timer to its end before this returns.
+            if (inFlight < maxParallel && waiters.Count > 0) ReofferWhenAHoldEndsLocked(now);
+        }
+
+        /// <summary>
+        /// A free slot is left and somebody waits: look again the moment the first hold on a slot ends. A hold can begin
+        /// after a waiter fell asleep, so its own timer may end seconds after the slot is free for it. One timer
+        /// serves the whole queue, and the pass it runs starts the next if another hold is still running.
+        /// </summary>
+        private void ReofferWhenAHoldEndsLocked(DateTime now)
+        {
+            if (!reofferHeldSlots) return;
+            DateTime due = DateTime.MaxValue;
+            foreach (GraceState grace in graces.Values)
+                if (grace.UntilUtc > now && grace.UntilUtc < due) due = grace.UntilUtc; // a consumed one has none
+            if (due >= reofferDueUtc) return;
+            reofferDueUtc = due;
+            _ = ReofferAsync(due, due - now + TimeSpan.FromMilliseconds(1));
+        }
+
+        private async Task ReofferAsync(DateTime due, TimeSpan wait)
+        {
+            await delay(wait, CancellationToken.None).ConfigureAwait(false);
+            lock (sync)
+            {
+                if (reofferDueUtc != due) return; // an earlier hold took over, and its pass started the next timer
+                reofferDueUtc = DateTime.MaxValue;
+                if (reofferHeldSlots) DispatchLocked();
             }
         }
 

@@ -9,6 +9,7 @@ public partial class KliveLLM
         ("AIRouterSeparatePermits", FairUse.SetSeparatePermits),
         ("AIRouterLifetimeByGapBand", FairUse.SetLifetimeByBand),
         ("AIRouterShortQuestionsCatchUp", FairUse.SetShortQuestionsCatchUp),
+        ("AIRouterReofferHeldSlots", FairUse.SetReofferHeldSlots),
     };
 
     /// <summary>The prompt estimate the queue tells a short question by. Null for the two kinds of one-shot that keep

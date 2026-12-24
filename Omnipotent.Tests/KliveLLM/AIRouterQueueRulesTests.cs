@@ -267,6 +267,65 @@ namespace Omnipotent.Tests.KliveLLM
             Assert.Null(LlmService.ShortQuestionEstimate(Asks(picture), "caption#e", 20));
         }
 
+        // ── a held slot is offered again when its hold ends ──
+
+        /// <summary>Every slot is taken, a newcomer has begun its 5 s sleep, and then one conversation finishes a turn: its
+        /// slot is held for it for 2.5 s. Nothing below makes the newcomer look by itself.</summary>
+        private async Task<(AIRouterFairUseLimiter Limiter, Task<AIRouterFairUseLease> Newcomer, List<AIRouterFairUseLease> Busy)>
+            HeldWhileANewcomerSleeps(bool reoffer)
+        {
+            var limiter = Limiter();
+            limiter.SetReofferHeldSlots(reoffer);
+            var turns = new List<AIRouterFairUseLease>();
+            for (int i = 1; i <= 3; i++)
+            {
+                turns.Add(await AtOnce(limiter, Agent($"agent-{i}")));
+                turns[^1].PrefillIsOver();
+            }
+            var newcomer = limiter.AcquireAsync(1_000, Agent("newcomer"));
+            clock.Advance(TimeSpan.FromSeconds(1));
+            turns[0].Dispose();
+            turns.RemoveAt(0);
+            Assert.Equal(1, limiter.Describe().Waiting);
+            return (limiter, newcomer, turns);
+        }
+
+        [Theory]
+        [InlineData(true, 0)]
+        [InlineData(false, 1)] // only its own sleep, still 1.5 s long, would let it in
+        public async Task AHeldSlot_IsOfferedTheMomentItsHoldEnds(bool reoffer, int stillWaiting)
+        {
+            var (limiter, newcomer, busy) = await HeldWhileANewcomerSleeps(reoffer);
+            clock.Advance(TimeSpan.FromSeconds(2.4));
+            Assert.Equal(1, limiter.Describe().Waiting);
+            clock.Advance(TimeSpan.FromSeconds(0.2));
+            Assert.Equal(stillWaiting, limiter.Describe().Waiting);
+
+            clock.Advance(TimeSpan.FromSeconds(5));
+            var lease = await newcomer.WaitAsync(TimeSpan.FromSeconds(10));
+            if (reoffer) Assert.InRange(lease.QueueDurationMs, 3_500, 3_600);
+            else Assert.True(lease.QueueDurationMs >= 5_000, $"{lease.QueueDurationMs} ms");
+            lease.Dispose();
+            busy.ForEach(b => b.Dispose());
+        }
+
+        [Fact]
+        public async Task AConversationBackWithinItsHold_StillGetsItsSlot()
+        {
+            var (limiter, newcomer, busy) = await HeldWhileANewcomerSleeps(reoffer: true);
+            clock.Advance(TimeSpan.FromSeconds(1));
+            var back = await AtOnce(limiter, Agent("agent-1"));
+            Assert.Equal(0, back.QueueDurationMs);
+            clock.Advance(TimeSpan.FromSeconds(2)); // the timer of the hold it used ends: nothing is free
+            Assert.False(newcomer.IsCompleted);
+            Assert.Equal(1, limiter.Describe().Waiting);
+
+            back.Dispose();
+            clock.Advance(TimeSpan.FromSeconds(3));
+            (await newcomer.WaitAsync(TimeSpan.FromSeconds(10))).Dispose();
+            busy.ForEach(b => b.Dispose());
+        }
+
         // ── the cache lifetime, judged by gap band ──
 
         /// <summary>600 continuations of one conversation, 20, 50 and 100 s apart in turn, on a provider that keeps a
