@@ -237,6 +237,26 @@ namespace Omnipotent.Tests.AuditFixes.P046_OmniGram
             Assert.DoesNotContain("secret-photo", result.Body);
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)] // the switch off: as before
+        public async Task CaptionPreview_WhileKliveLlmRefuses_AnswersTheSame_ButCutsNoFramesFirst(bool stop)
+        {
+            const string reason = "Model calls for OmniGram are paused: maintenance.";
+            h.Clock.Now = DateTime.UtcNow;
+            h.AddReel("r1");
+            string accountId = h.ConnectAccount(configure: a => a.Strategy.Source = ContentSourceKind.MemeScraper);
+            h.Captioner.StopWhenRefused = () => stop;
+            h.Captioner.Wait = (_, _) => Task.CompletedTask;
+            h.Model.Refusal = reason;
+
+            var result = await Call("CaptionPreview", new { accountId });
+
+            Assert.Equal((502, "AI caption failed: " + reason), result);
+            Assert.Equal(stop ? 0 : 1, h.Media.FrameRequests);
+            Assert.Equal(stop ? 0 : 3, h.Model.Calls.Count);
+        }
+
         [Fact]
         public void OAuthCallbackPage_ErrorDescription_CannotCloseTheScriptBlock()
         {

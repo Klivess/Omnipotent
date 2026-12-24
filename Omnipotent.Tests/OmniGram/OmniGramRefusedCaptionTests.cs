@@ -55,6 +55,7 @@ namespace Omnipotent.Tests.OmniGram
             Assert.Equal("AI caption failed: " + Reason, first.CaptionInfo.Error);
             Assert.Equal(h.Clock.Now.AddMinutes(3), first.CaptionInfo.RetryAfterUtc);
             Assert.Equal(stop ? 0 : 3, h.Model.Calls.Count);
+            Assert.Equal(stop ? 0 : 1, h.Media.FrameRequests);
 
             h.Clock.Now = first.ScheduledUtc.AddMinutes(-10);
             await h.Planner.PrepareDueAsync(4, CancellationToken.None);

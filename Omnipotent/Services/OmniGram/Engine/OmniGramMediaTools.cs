@@ -460,9 +460,13 @@ namespace Omnipotent.Services.OmniGram.Engine
             return true;
         }
 
+        /// <summary>How many times frames for a caption were asked for (tests check that a refused caption cuts none).</summary>
+        internal int FrameRequests;
+
         /// <summary>Evenly spaced JPEG frames (for vision models), each at most <paramref name="maxWidth"/> wide.</summary>
         public async Task<List<byte[]>> ExtractFramesAsync(string videoPath, int count, int maxWidth, double? durationSeconds, CancellationToken ct)
         {
+            Interlocked.Increment(ref FrameRequests);
             var frames = new List<byte[]>();
             if (!File.Exists(videoPath) || count <= 0) return frames;
             double duration = durationSeconds ?? (await ProbeAsync(videoPath, ct))?.DurationSeconds ?? 0;

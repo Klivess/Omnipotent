@@ -201,7 +201,7 @@ The second has a v2 name on purpose: OmniSettings writes a default on first read
 
 `OmniTumblr_ReblogsEnabled` (default true) stops every blog's curated reblogs when false: nothing new is picked. Reblogs are still off for each blog until switched on in its strategy.
 
-`OmniTumblr_StopWhenModelRefused` (default true): while KliveLLM refuses the caption lane outright (paused, over budget, not allowed to spend, no usable router), a caption fails at once with that reason, before video frames are cut, and no reblogs are searched for or screened. The retry times and the fallback 20 minutes before a post is due are the same. False makes every refused caption three calls over 6 seconds again.
+`OmniTumblr_StopWhenModelRefused` (default true): while KliveLLM refuses the caption lane outright (paused, over budget, not allowed to spend, no such router), a caption fails at once with that reason, before video frames are cut, and no reblogs are searched for or screened; the blog's events say so once a day. A router without a key is still tried three times. The retry times and the fallback 20 minutes before a post is due are the same. False makes every refused caption three calls over 6 seconds again.
 
 `OmniTumblr_CallSpacingSeconds` (default 15, 0–300; 0 turns pacing off) is the least time between the starts of two Tumblr calls. It takes effect within a minute.
 

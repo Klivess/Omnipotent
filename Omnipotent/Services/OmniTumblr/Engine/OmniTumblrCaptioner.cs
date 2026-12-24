@@ -32,7 +32,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
     public interface ICaptionModel
     {
         Task<bool> IsAvailableAsync(CancellationToken ct);
-        /// <summary>Why KliveLLM would refuse every caption call now (paused, over budget, no usable router); null when it would not, or cannot say.</summary>
+        /// <summary>Why KliveLLM would refuse every caption call now (paused, over budget, not allowed to spend, no such router); null when it would not, or cannot say.</summary>
         Task<string?> RefusalAsync(CancellationToken ct) => Task.FromResult<string?>(null);
         Task<bool> SupportsImagesAsync(string? model, CancellationToken ct);
         Task<CaptionModelReply> CompleteAsync(string systemPrompt, string userPrompt, IReadOnlyList<byte[]> jpegImages, string? model, ReplyBudget budget, CancellationToken ct);
@@ -55,8 +55,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             if (resolve() is not { } llm || !llm.IsServiceActive()) return null;
             try
             {
-                var (ok, reason) = await llm.CheckRouteAsync(Omnipotent.Services.KliveLLM.LlmConsumerCatalog.Callers.OmniTumblrCaptions, toolSession: true).WaitAsync(ct);
-                return ok ? null : reason ?? "Refused by the KliveLLM routing policy.";
+                return await llm.RouteRefusalAsync(Omnipotent.Services.KliveLLM.LlmConsumerCatalog.Callers.OmniTumblrCaptions).WaitAsync(ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { return null; } // the check failing says nothing about the route: let the call find out
