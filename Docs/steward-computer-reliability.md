@@ -124,7 +124,8 @@ Restarting the WSL and virtual machine services needs administrator rights and w
   `GET /demiurge/computers/diagnostics?containerID=…` and `POST /demiurge/computers/repair`
   `{ containerID, action }`. Actions, gentlest first: `restart-browser`, `restart-components`,
   `restart-computer`, `refresh-helpers`. The agent using the computer is told what changed.
-- Image v14 (`python3-pil`, computerd capabilities); Chromium runs with
+- Image v15 (process 1 stays a shell and collects ended processes, so a dead Chromium no longer counts
+  as running); v14 added `python3-pil` and the computerd capabilities; Chromium runs with
   `--renderer-process-limit=4`. Running desktops receive computerd and their token through the
   in-place helper sync; nothing is recreated.
 
