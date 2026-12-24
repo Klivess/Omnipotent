@@ -147,7 +147,12 @@ namespace Omnipotent.Services.Demiurge
             long last = GetLastSequenceForRead(stewardID);
             if (sinceExclusive >= last) return new List<StewardEvent>();
             if (sinceExclusive >= Math.Max(0, last - max))
-                return ReadNewestFromTail(stewardID, sinceExclusive, max);
+            {
+                var newest = ReadNewestFromTail(stewardID, sinceExclusive, max);
+                // Appends made since `last` was read push the oldest of the range out of a full page, and the
+                // caller's cursor would then pass them for good. The forward read below returns the oldest first.
+                if (newest.Count < max || newest[0].Sequence == sinceExclusive + 1) return newest;
+            }
 
             var results = new List<StewardEvent>();
             string path = LogPath(stewardID);

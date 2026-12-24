@@ -115,9 +115,9 @@ namespace Omnipotent.Services.Demiurge
                     // A concurrent Ingest/refresh may already have inserted these rows. Inserts
                     // are idempotent and the cursor is recalculated from the committed rows.
                     foreach (var evt in newer) Insert(write, tx, evt);
-                    // The log is read in order, so what is missing before its first event cannot be read at all, now
-                    // or later. The cursor goes past it: stuck there, every search read everything after it again,
-                    // and with 2,000 events after it this loop never ended.
+                    // ReadSince returns the oldest events after the cursor, so what is missing before the first of
+                    // them cannot be read at all, now or later. The cursor goes past it: stuck there, every search
+                    // read everything after it again, and with 2,000 events after it this loop never ended.
                     AdvanceContiguousCursor(write, tx, stewardID, unreadableUpTo: newer[0].Sequence - 1);
                     tx.Commit();
                 }

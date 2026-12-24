@@ -99,6 +99,25 @@ LIMIT $limit;";
             Assert.Equal(2_600, Cursor(id));
         }
 
+        // The log knows its last event as 2,000 and the file has gone on by two: a page read from its end starts at the third.
+        [Fact]
+        public void EventsAppendedWhileAFullPageIsRead_DoNotPushTheOldestOut()
+        {
+            string id = NewStewardId();
+            string Text(int i) => i == 1 ? "the pelican" : "nothing new";
+            WriteLog(id, 2_000, Text);
+            var log = new StewardEventLogStore(_ => { });
+            Assert.Equal(2_000, log.GetLastSequence(id));
+            WriteLog(id, 2_002, Text);
+            Assert.Equal(1, log.ReadSince(id, 0, max: 2_000)[0].Sequence);
+
+            log = new StewardEventLogStore(_ => { });
+            WriteLog(id, 2_000, Text);
+            Assert.Equal(2_000, log.GetLastSequence(id));
+            WriteLog(id, 2_002, Text);
+            Assert.Equal(1, Assert.Single(new StewardRetrievalIndex(log, IndexPath).Search(id, "pelican")).Sequence);
+        }
+
         [Fact]
         public void AnEventAppendedAfterASearch_IsFoundByTheNext()
         {
@@ -140,6 +159,32 @@ SELECT $s, i, 'e' || i, 'status', '2026-12-01T00:00:00.0000000Z', 'one two three
                 catch (OperationCanceledException) { }
                 Assert.Equal(12, index.SearchIndexed(id, "one two").Count);
             }
+        }
+
+        /// <summary>The events are replaced by a list that takes seconds to walk, so that only an interrupt can end the
+        /// query while it runs: without one it gives its hits in the end.</summary>
+        [Fact]
+        public void ACancelledSearch_IsInterruptedWhileItRuns()
+        {
+            var index = new StewardRetrievalIndex(new StewardEventLogStore(_ => { }), IndexPath);
+            using (var conn = new SqliteConnection("Data Source=" + IndexPath))
+            {
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"
+INSERT INTO steward_events(steward_id, sequence, event_id, type, timestamp_utc, body, snippet)
+VALUES('s', 1, 'e1', 'status', '2026-12-01T00:00:00.0000000Z', 'one two', '');
+DROP TABLE steward_events;
+CREATE VIEW steward_events AS
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000000)
+SELECT i AS id, 's' AS steward_id, i AS sequence, 'e' || i AS event_id, 'status' AS type,
+       '2026-12-01T00:00:00.0000000Z' AS timestamp_utc, 'one two' AS body, '' AS snippet FROM n;";
+                cmd.ExecuteNonQuery();
+            }
+
+            using var soon = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+            var given = Assert.ThrowsAny<OperationCanceledException>(() => index.SearchIndexed("s", "one", cancellationToken: soon.Token));
+            Assert.IsType<SqliteException>(given.InnerException); // stopped inside the query, not before it
         }
 
         [Fact]
