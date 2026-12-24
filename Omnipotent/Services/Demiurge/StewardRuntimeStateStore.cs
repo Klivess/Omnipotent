@@ -289,7 +289,13 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>True when this intent has failed repeatedly and has not since worked.</summary>
         public bool IsRepeatedFailure(int threshold) => !LastSucceeded && FailureCount >= threshold;
+
+        internal StewardAttempt Copy() => (StewardAttempt)MemberwiseClone();
     }
+
+    /// <summary>One attempt at an intent, as the attempt ledger takes it.</summary>
+    public sealed record StewardToolAttempt(string Key, string ToolName, string Summary, bool Succeeded,
+        string? Outcome, string? WakeID, string? AgentID);
 
     [JsonConverter(typeof(StringEnumConverter))]
     public enum StewardStepStatus
@@ -516,7 +522,7 @@ namespace Omnipotent.Services.Demiurge
         private readonly string root;
         private readonly Action<string> log;
         // Static so two store instances in the same process cannot race the same Steward file.
-        private static readonly ConcurrentDictionary<string, object> FileLocks = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, WatchedLock> FileLocks = new(StringComparer.OrdinalIgnoreCase);
         // Keyed by state-file path (like FileLocks) so instances sharing a root share the projection.
         // This process is the only writer of those files, and every write refreshes the entry.
         private static readonly ConcurrentDictionary<string, StewardRuntimeSummary> SummaryCache = new(StringComparer.OrdinalIgnoreCase);
@@ -554,7 +560,7 @@ namespace Omnipotent.Services.Demiurge
             return Path.Combine(root, stewardID + ".runtime.json");
         }
 
-        private object LockFor(string stewardID) => FileLocks.GetOrAdd(GetStatePath(stewardID), _ => new object());
+        private WatchedLock LockFor(string stewardID) => FileLocks.GetOrAdd(GetStatePath(stewardID), _ => new WatchedLock("state lock"));
 
         // Runtime state is read by /demiurge/list and the Steward detail GET (status, disposition,
         // blockers), so it must participate in the response cache's version model or those views
@@ -566,7 +572,7 @@ namespace Omnipotent.Services.Demiurge
         public StewardRuntimeState Get(string stewardID)
         {
             CacheDeps.NoteRead(CacheKey(stewardID));
-            lock (LockFor(stewardID)) return LoadLocked(stewardID);
+            using (LockFor(stewardID).Enter()) return LoadLocked(stewardID);
         }
 
         /// <summary>
@@ -579,7 +585,7 @@ namespace Omnipotent.Services.Demiurge
             CacheDeps.NoteRead(CacheKey(stewardID));
             string path = GetStatePath(stewardID);
             if (SummaryCache.TryGetValue(path, out var cached)) return cached;
-            lock (LockFor(stewardID))
+            using (LockFor(stewardID).Enter())
             {
                 if (SummaryCache.TryGetValue(path, out cached)) return cached;
                 var summary = Summarize(LoadLocked(stewardID));
@@ -614,7 +620,7 @@ namespace Omnipotent.Services.Demiurge
             CacheDeps.NoteRead(CacheKey(stewardID));
             string path = GetStatePath(stewardID);
             if (DisplayCache.TryGetValue(path, out var kept) && kept.Stamp == StampOf(path)) return kept.State;
-            lock (LockFor(stewardID))
+            using (LockFor(stewardID).Enter())
             {
                 // Taken before the file is read: a change during the read then fails the next comparison.
                 FileStamp? stamp = StampOf(path);
@@ -680,7 +686,7 @@ namespace Omnipotent.Services.Demiurge
                 string stewardID = Path.GetFileName(path)[..^".runtime.json".Length];
                 try
                 {
-                    lock (LockFor(stewardID))
+                    using (LockFor(stewardID).Enter())
                     {
                         var state = LoadLocked(stewardID);
                         if (state.ActiveWakeLease != null || state.ActiveAgentWakeLeases.Count > 0) states.Add(state);
@@ -709,7 +715,7 @@ namespace Omnipotent.Services.Demiurge
         {
             if (string.IsNullOrWhiteSpace(wakeID)) throw new ArgumentException("wakeID required", nameof(wakeID));
             DateTime now = Utc(nowUtc);
-            lock (LockFor(stewardID))
+            using (LockFor(stewardID).Enter())
             {
                 var state = LoadLocked(stewardID);
                 if (expectedRevision.HasValue && state.Revision != expectedRevision.Value)
@@ -786,7 +792,7 @@ namespace Omnipotent.Services.Demiurge
             if (string.IsNullOrWhiteSpace(wakeID)) throw new ArgumentException("wakeID required", nameof(wakeID));
             DateTime now = Utc(nowUtc);
             agentID = agentID.Trim();
-            lock (LockFor(stewardID))
+            using (LockFor(stewardID).Enter())
             {
                 var state = LoadLocked(stewardID);
                 if (expectedRevision.HasValue && state.Revision != expectedRevision.Value)
@@ -853,23 +859,25 @@ namespace Omnipotent.Services.Demiurge
             }, nowUtc);
 
         private StewardRuntimeMutationResult MutateOwnedAgentLease(string stewardID, string agentID, string wakeID, long generation,
-            long? expectedRevision, Func<StewardWakeLease, MutationDecision> mutation, DateTime? nowUtc) =>
+            long? expectedRevision, Func<StewardWakeLease, MutationDecision> mutation, DateTime? nowUtc,
+            [System.Runtime.CompilerServices.CallerMemberName] string by = "") =>
             Mutate(stewardID, expectedRevision, state =>
             {
                 if (!state.ActiveAgentWakeLeases.TryGetValue(agentID, out var lease) || !Owns(lease, wakeID, generation))
                     return new(false, false, "The supplied agent/wake ID/generation does not own the active lease.");
                 return mutation(lease);
-            }, nowUtc);
+            }, nowUtc, by);
 
         private StewardRuntimeMutationResult MutateOwnedLease(string stewardID, string wakeID, long generation,
-            long? expectedRevision, Func<StewardWakeLease, MutationDecision> mutation, DateTime? nowUtc)
+            long? expectedRevision, Func<StewardWakeLease, MutationDecision> mutation, DateTime? nowUtc,
+            [System.Runtime.CompilerServices.CallerMemberName] string by = "")
         {
             return Mutate(stewardID, expectedRevision, state =>
             {
                 if (!Owns(state.ActiveWakeLease, wakeID, generation))
                     return new(false, false, "The supplied wake ID/generation does not own the active lease.");
                 return mutation(state.ActiveWakeLease!);
-            }, nowUtc);
+            }, nowUtc, by);
         }
 
         // ── health, circuit and blocker ──
@@ -1206,43 +1214,112 @@ namespace Omnipotent.Services.Demiurge
             if (string.IsNullOrWhiteSpace(attemptKey)) return null;
             DateTime now = Utc(nowUtc);
             StewardAttempt? previous = null;
+            var attempt = new StewardToolAttempt(attemptKey, toolName, summary, succeeded, outcome, wakeID, agentID);
             MutateCheckpoint(stewardID, null, checkpoint =>
             {
-                int index = checkpoint.Attempts.FindIndex(x =>
-                    string.Equals(x.AttemptKey, attemptKey, StringComparison.Ordinal));
-                var entry = index >= 0 ? checkpoint.Attempts[index] : null;
-                if (entry != null) previous = Clone(entry);
-
-                entry ??= new StewardAttempt { AttemptKey = attemptKey, FirstAt = now };
-                entry.ToolName = toolName ?? entry.ToolName;
-                entry.Summary = string.IsNullOrWhiteSpace(summary) ? entry.Summary : Clip(summary, 160);
-                entry.Count++;
-                if (!succeeded) entry.FailureCount++;
-                entry.LastAt = now;
-                entry.LastSucceeded = succeeded;
-                entry.LastOutcome = Clip(outcome, 200);
-                entry.LastWakeID = wakeID;
-                entry.LastAgentID = agentID;
-
-                if (index >= 0) checkpoint.Attempts[index] = entry; else checkpoint.Attempts.Add(entry);
-
-                // The active step's attempt count is derived from real tool activity, not from the agent
-                // remembering to report it — a step that has silently been retried nine times should say so.
-                ChargeActiveStep(checkpoint, outcome, succeeded, now);
-
-                // Bound the ledger: shed intents that ended in success before ones still failing, then the
-                // least recently attempted. Unresolved failures are the rows worth keeping.
-                if (checkpoint.Attempts.Count > MaxAttempts)
-                {
-                    checkpoint.Attempts = checkpoint.Attempts
-                        .OrderBy(x => x.IsRepeatedFailure(RepeatedFailureThreshold) ? 0 : 1)
-                        .ThenByDescending(x => x.LastAt)
-                        .Take(MaxAttempts)
-                        .ToList();
-                }
+                previous = ApplyAttempt(checkpoint, attempt, now);
                 return new(true, true);
             }, now);
             return previous;
+        }
+
+        /// <summary>Adds the attempt and returns its row as it was before, or null. It works on copies and puts
+        /// them in place last, so an attempt that cannot be recorded leaves the checkpoint as it was.</summary>
+        private static StewardAttempt? ApplyAttempt(StewardRuntimeCheckpoint checkpoint, StewardToolAttempt attempt, DateTime now)
+        {
+            var attempts = checkpoint.Attempts.ToList();
+            int index = attempts.FindIndex(x => string.Equals(x.AttemptKey, attempt.Key, StringComparison.Ordinal));
+            var previous = index >= 0 ? attempts[index] : null;
+
+            var entry = previous?.Copy() ?? new StewardAttempt { AttemptKey = attempt.Key, FirstAt = now };
+            entry.ToolName = attempt.ToolName ?? entry.ToolName;
+            entry.Summary = string.IsNullOrWhiteSpace(attempt.Summary) ? entry.Summary : Clip(attempt.Summary, 160);
+            entry.Count++;
+            if (!attempt.Succeeded) entry.FailureCount++;
+            entry.LastAt = now;
+            entry.LastSucceeded = attempt.Succeeded;
+            entry.LastOutcome = Clip(attempt.Outcome, 200);
+            entry.LastWakeID = attempt.WakeID;
+            entry.LastAgentID = attempt.AgentID;
+
+            if (index >= 0) attempts[index] = entry; else attempts.Add(entry);
+
+            // The active step's attempt count is derived from real tool activity, not from the agent
+            // remembering to report it — a step that has silently been retried nine times should say so.
+            var steps = checkpoint.Steps.ToList();
+            int active = steps.FindIndex(x => x.Status == StewardStepStatus.Active);
+            if (active >= 0)
+            {
+                var step = steps[active] = steps[active].Copy();
+                step.Attempts++;
+                step.LastAttemptOutcome = Clip((attempt.Succeeded ? "" : "failed: ") + (attempt.Outcome ?? ""), 300);
+                step.UpdatedAt = now;
+            }
+
+            // Bound the ledger: shed intents that ended in success before ones still failing, then the
+            // least recently attempted. Unresolved failures are the rows worth keeping.
+            if (attempts.Count > MaxAttempts)
+            {
+                attempts = attempts
+                    .OrderBy(x => x.IsRepeatedFailure(RepeatedFailureThreshold) ? 0 : 1)
+                    .ThenByDescending(x => x.LastAt)
+                    .Take(MaxAttempts)
+                    .ToList();
+            }
+
+            checkpoint.Attempts = attempts;
+            checkpoint.Steps = steps;
+            return previous;
+        }
+
+        /// <summary>
+        /// What one finished tool call leaves behind, in one save: the success if it is new, as
+        /// <see cref="TryRecordNovelSuccessfulAction"/> records it, and the attempt, as
+        /// <see cref="RecordAttempt"/> does. Either may be null. A success that cannot be recorded throws;
+        /// the attempt is advisory, so it is left out, and nothing thrown, when only it fails.
+        /// </summary>
+        public (bool Novel, StewardAttempt? Previous) RecordToolOutcome(string stewardID, string actorID,
+            StewardActionCheckpoint? success, StewardToolAttempt? attempt, DateTime? nowUtc = null)
+        {
+            if (string.IsNullOrWhiteSpace(actorID)) throw new ArgumentException("actorID required", nameof(actorID));
+            if (success != null && string.IsNullOrWhiteSpace(success.Fingerprint))
+                throw new ArgumentException("A successful-action fingerprint is required.", nameof(success));
+            if (string.IsNullOrWhiteSpace(attempt?.Key)) attempt = null;
+            if (success == null && attempt == null) return (false, null);
+            DateTime now = Utc(nowUtc);
+            bool novel = false;
+            bool successAtStake = success != null;
+            StewardAttempt? previous = null;
+            StewardToolCallWatch.Next("novelty record");
+            try
+            {
+                Mutate(stewardID, null, state =>
+                {
+                    int records = 0;
+                    if (success != null)
+                    {
+                        novel = ApplyNovelSuccess(state.Checkpoint, actorID.Trim(), success, historyLimit: 128, now);
+                        successAtStake = novel;
+                        if (novel) records++;
+                    }
+                    if (attempt != null)
+                    {
+                        // The save that follows writes both.
+                        StewardToolCallWatch.Next("attempt record");
+                        try { previous = ApplyAttempt(state.Checkpoint, attempt, now); records++; }
+                        catch { /* advisory: the success is saved without it */ }
+                    }
+                    if (records == 0) return new(false, false, "Nothing new to record.");
+                    // Each record counts as a change of its own, as it does when saved alone: a trigger can
+                    // expect an exact checkpoint revision. The commit adds the last of the state's.
+                    state.Checkpoint.Revision = checked(state.Checkpoint.Revision + records);
+                    state.Checkpoint.UpdatedAt = now;
+                    state.Revision = checked(state.Revision + records - 1);
+                    return new(true, true);
+                }, now);
+            }
+            catch when (!successAtStake) { return (false, null); }
+            return (novel, previous);
         }
 
         // ── the step ledger: one linear path ──
@@ -1402,19 +1479,6 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>True while any step is open, i.e. the ledger — not the digest prose — owns the plan.</summary>
         public bool HasOpenSteps(string stewardID) =>
             Get(stewardID).Checkpoint.Steps.Any(x => x.IsOpen);
-
-        /// <summary>
-        /// Charge one attempt against whatever step is currently active. Called from the attempt ledger, so
-        /// the count reflects what actually happened rather than what the agent remembered to report.
-        /// </summary>
-        private static void ChargeActiveStep(StewardRuntimeCheckpoint checkpoint, string? outcome, bool succeeded, DateTime now)
-        {
-            var active = checkpoint.Steps.FirstOrDefault(x => x.Status == StewardStepStatus.Active);
-            if (active == null) return;
-            active.Attempts++;
-            active.LastAttemptOutcome = Clip((succeeded ? "" : "failed: ") + (outcome ?? ""), 300);
-            active.UpdatedAt = now;
-        }
 
         private static StewardStep? FindStep(StewardRuntimeCheckpoint checkpoint, string? stepID) =>
             string.IsNullOrWhiteSpace(stepID) ? null : checkpoint.Steps.FirstOrDefault(x =>
@@ -1813,23 +1877,29 @@ namespace Omnipotent.Services.Demiurge
             historyLimit = Math.Clamp(historyLimit, 8, 512);
             DateTime now = Utc(nowUtc);
             return MutateCheckpoint(stewardID, expectedRevision, checkpoint =>
-            {
-                if (!checkpoint.RecentSuccessfulFingerprints.TryGetValue(actor, out var recent))
-                    checkpoint.RecentSuccessfulFingerprints[actor] = recent = new List<string>();
-                if (recent.Contains(action.Fingerprint, StringComparer.Ordinal))
-                    return new(false, false, "This successful tool outcome was already recorded in the recent durable history.");
+                ApplyNovelSuccess(checkpoint, actor, action, historyLimit, now)
+                    ? new(true, true)
+                    : new(false, false, "This successful tool outcome was already recorded in the recent durable history."), now);
+        }
 
-                recent.Add(action.Fingerprint);
-                if (recent.Count > historyLimit) recent.RemoveRange(0, recent.Count - historyLimit);
-                var copy = Clone(action);
-                if (string.IsNullOrWhiteSpace(copy.ActionID)) copy.ActionID = Guid.NewGuid().ToString("N");
-                if (copy.RecordedAt == default) copy.RecordedAt = now;
-                if (string.Equals(actor, "commander", StringComparison.Ordinal))
-                    checkpoint.LastSuccessfulAction = copy;
-                else
-                    checkpoint.AgentLastSuccessfulActions[actor] = copy;
-                return new(true, true);
-            }, now);
+        /// <summary>False, with nothing changed, when the actor's recent history already holds this success.</summary>
+        private static bool ApplyNovelSuccess(StewardRuntimeCheckpoint checkpoint, string actor,
+            StewardActionCheckpoint action, int historyLimit, DateTime now)
+        {
+            if (!checkpoint.RecentSuccessfulFingerprints.TryGetValue(actor, out var recent))
+                checkpoint.RecentSuccessfulFingerprints[actor] = recent = new List<string>();
+            if (recent.Contains(action.Fingerprint, StringComparer.Ordinal)) return false;
+
+            recent.Add(action.Fingerprint);
+            if (recent.Count > historyLimit) recent.RemoveRange(0, recent.Count - historyLimit);
+            var copy = Clone(action);
+            if (string.IsNullOrWhiteSpace(copy.ActionID)) copy.ActionID = Guid.NewGuid().ToString("N");
+            if (copy.RecordedAt == default) copy.RecordedAt = now;
+            if (string.Equals(actor, "commander", StringComparison.Ordinal))
+                checkpoint.LastSuccessfulAction = copy;
+            else
+                checkpoint.AgentLastSuccessfulActions[actor] = copy;
+            return true;
         }
 
         public StewardRuntimeMutationResult SetResumeAction(string stewardID, StewardResumeAction action,
@@ -1891,7 +1961,8 @@ namespace Omnipotent.Services.Demiurge
             }, nowUtc);
 
         private StewardRuntimeMutationResult MutateCheckpoint(string stewardID, long? expectedRevision,
-            Func<StewardRuntimeCheckpoint, MutationDecision> mutation, DateTime? nowUtc)
+            Func<StewardRuntimeCheckpoint, MutationDecision> mutation, DateTime? nowUtc,
+            [System.Runtime.CompilerServices.CallerMemberName] string by = "")
         {
             DateTime now = Utc(nowUtc);
             return Mutate(stewardID, expectedRevision, state =>
@@ -1903,7 +1974,7 @@ namespace Omnipotent.Services.Demiurge
                     state.Checkpoint.UpdatedAt = now;
                 }
                 return decision;
-            }, now);
+            }, now, by);
         }
 
         // ── durable typed trigger inbox ──
@@ -1964,7 +2035,7 @@ namespace Omnipotent.Services.Demiurge
         {
             if (string.IsNullOrWhiteSpace(wakeID)) throw new ArgumentException("wakeID required", nameof(wakeID));
             DateTime now = Utc(nowUtc);
-            lock (LockFor(stewardID))
+            using (LockFor(stewardID).Enter())
             {
                 var state = LoadLocked(stewardID);
                 if (expectedRevision.HasValue && state.Revision != expectedRevision.Value)
@@ -2060,10 +2131,11 @@ namespace Omnipotent.Services.Demiurge
         // ── persistence internals ──
 
         private StewardRuntimeMutationResult Mutate(string stewardID, long? expectedRevision,
-            Func<StewardRuntimeState, MutationDecision> mutation, DateTime? nowUtc)
+            Func<StewardRuntimeState, MutationDecision> mutation, DateTime? nowUtc,
+            [System.Runtime.CompilerServices.CallerMemberName] string by = "")
         {
             DateTime now = Utc(nowUtc);
-            lock (LockFor(stewardID))
+            using (LockFor(stewardID).Enter(by))
             {
                 var state = LoadLocked(stewardID);
                 if (expectedRevision.HasValue && state.Revision != expectedRevision.Value)

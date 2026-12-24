@@ -71,6 +71,8 @@ namespace Omnipotent.Services.Demiurge
         public StewardGateManager Gates { get; private set; } = null!;
         /// <summary>How long computers, browsers, agents and replies take, stage by stage.</summary>
         public StewardTimingLog? Timings { get; private set; }
+        /// <summary>Which step a tool call is in, and a log line for one that takes too long.</summary>
+        public StewardToolCallWatch? ToolCallWatch { get; private set; }
         public StewardSubAgentManager SubAgents { get; private set; } = null!;
         public StewardCommanderRunner CommanderRunner { get; private set; } = null!;
         /// <summary>Answers Klives' chat messages within seconds, in the Commander's voice, while the working
@@ -225,6 +227,7 @@ namespace Omnipotent.Services.Demiurge
             await fileRoutes.RegisterRoutes();
             ServiceLog("Demiurge: Steward file HTTP routes registered.");
             SetInitializationStage("Opening Steward history and runtime state");
+            ToolCallWatch = new StewardToolCallWatch(msg => ServiceLog(msg));
             EventLog = new StewardEventLogStore(msg => ServiceLog(msg));
             Activity = new StewardAgentActivityTracker();
             EventBroadcaster = new StewardEventBroadcaster(EventLog, msg => ServiceLog(msg), Activity);
@@ -639,6 +642,7 @@ namespace Omnipotent.Services.Demiurge
             // Wakes run on their own tokens, so nothing else stops them. A restart's recovery resumes both.
             try { CommanderRunner?.CancelAllActiveWakes("Demiurge stopped."); } catch { }
             try { SubAgentRunner?.CancelAllActiveWakes("Demiurge stopped."); } catch { }
+            ToolCallWatch?.Dispose();
             discordWiredGates = null;
         }
 
@@ -2506,6 +2510,7 @@ namespace Omnipotent.Services.Demiurge
         public async Task<CommanderToolResult> CommanderToolDispatch(
             Steward steward, string actingAgentID, string wakeID, string toolName, string argsJson, CancellationToken ct)
         {
+            StewardToolCallWatch.Next("policy check");
             string? directiveViolation = StewardDirectivePolicy.FindViolation(
                 Directives.List(steward.StewardID, includeResolved: false), actingAgentID, toolName);
             if (directiveViolation != null)
@@ -2525,10 +2530,12 @@ namespace Omnipotent.Services.Demiurge
                 return new CommanderToolResult(autonomyViolation) { Succeeded = false };
             if (askFirstDomain != null)
             {
+                StewardToolCallWatch.Next("policy check, asking first");
                 var asked = await AskFirstAsync(steward, actingAgentID, wakeID, askFirstDomain, toolName, argsJson, ct);
                 if (asked != null) return asked;
             }
 
+            StewardToolCallWatch.Next("dispatch");
             if (toolName.StartsWith("computer_", StringComparison.Ordinal)
                 || toolName == "ensure_desktop_ready")
             {
@@ -2548,6 +2555,9 @@ namespace Omnipotent.Services.Demiurge
                     { Succeeded = false };
             }
 
+            // The routes below are the tool itself; only the last has its tools to put together first.
+            bool ownRoute = toolName.StartsWith("computer_", StringComparison.Ordinal) || toolName is "ensure_desktop_ready" or "record_money_spend";
+            if (ownRoute) StewardToolCallWatch.Next("the tool itself");
             if (toolName is "computer_confirm_action" or "computer_confirm_and_click")
                 return await DispatchComputerConfirmationAsync(steward, actingAgentID, wakeID, toolName, argsJson, ct);
             if (toolName is "ensure_desktop_ready")
@@ -2558,6 +2568,7 @@ namespace Omnipotent.Services.Demiurge
                 return new CommanderToolResult(recordedPurchase.Text) { Succeeded = recordedPurchase.Ok };
 
             var tools = CreateTools(steward, actingAgentID, wakeID, ct);
+            if (!ownRoute) StewardToolCallWatch.Next("the tool itself");
             if (toolName != "record_money_spend") return await tools.DispatchAsync(toolName, argsJson, ct);
             // An agent that records a purchase first and places it afterwards has already counted it.
             var recorded = await tools.DispatchAsync(toolName, argsJson, ct);

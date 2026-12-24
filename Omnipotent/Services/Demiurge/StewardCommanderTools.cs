@@ -3633,42 +3633,12 @@ namespace Omnipotent.Services.Demiurge
                 };
             }
 
-            var matches = new List<string>();
-            int filesScanned = 0, filesSkipped = 0;
             var comparison = caseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
-            foreach (string candidate in candidates)
-            {
-                ct.ThrowIfCancellationRequested();
-                try
-                {
-                    var info = new FileInfo(candidate);
-                    if (info.Length > 8L * 1024 * 1024) { filesSkipped++; continue; }
-                    filesScanned++;
-                    using var stream = new FileStream(candidate, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
-                        64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
-                    using var reader = new StreamReader(stream, new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: true);
-                    int lineNumber = 0;
-                    while (await reader.ReadLineAsync(ct) is { } line)
-                    {
-                        lineNumber++;
-                        bool hit = fixedString ? line.Contains(pattern, comparison) : regex!.IsMatch(line);
-                        if (!hit) continue;
-                        string relative = Path.GetRelativePath(VolumeRoot(), candidate).Replace('\\', '/');
-                        string excerpt = line.Length <= 600 ? line : line[..599] + "…";
-                        matches.Add($"{relative}:{lineNumber}: {excerpt}");
-                        if (matches.Count >= maxResults) break;
-                    }
-                }
-                catch (DecoderFallbackException) { filesSkipped++; }
-                catch (RegexMatchTimeoutException)
-                {
-                    return new CommanderToolResult("grep regex exceeded the per-line safety timeout; simplify the expression or use fixedString=true.")
-                    { Succeeded = false };
-                }
-                catch (IOException) { filesSkipped++; }
-                catch (UnauthorizedAccessException) { filesSkipped++; }
-                if (matches.Count >= maxResults) break;
-            }
+            var (matches, filesScanned, filesSkipped, regexTimedOut) = await StewardFileSearch.RunAsync(candidates,
+                line => fixedString ? line.Contains(pattern, comparison) : regex!.IsMatch(line), root, maxResults, ct);
+            if (regexTimedOut)
+                return new CommanderToolResult("grep regex exceeded the per-line safety timeout; simplify the expression or use fixedString=true.")
+                { Succeeded = false };
 
             string result = matches.Count == 0
                 ? $"No matches in /project/{StewardWorkspaceLocator.NormalizeRelative(steward.StewardID, requestedPath)} ({filesScanned} text files scanned, {filesSkipped} skipped)."

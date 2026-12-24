@@ -22,7 +22,7 @@ namespace Omnipotent.Services.Demiurge
     {
         private readonly string root;
         private readonly Action<string> log;
-        private readonly ConcurrentDictionary<string, object> locks = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, WatchedLock> locks = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, long> seqCache = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, List<(long sequence, long offset)>> sparseOffsets = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, Dictionary<string, StewardEvent>> lastByType = new(StringComparer.Ordinal);
@@ -62,7 +62,7 @@ namespace Omnipotent.Services.Demiurge
             Directory.CreateDirectory(root);
         }
 
-        private object LockFor(string stewardID) => locks.GetOrAdd(stewardID, _ => new object());
+        private WatchedLock LockFor(string stewardID) => locks.GetOrAdd(stewardID, _ => new WatchedLock("event log lock"));
         private object BuildLockFor(string stewardID) => buildLocks.GetOrAdd(stewardID, _ => new object());
         private string LogPath(string stewardID) => Path.Combine(root, stewardID + ".log.jsonl");
 
@@ -75,7 +75,8 @@ namespace Omnipotent.Services.Demiurge
         {
             if (evt == null || string.IsNullOrWhiteSpace(evt.StewardID))
                 throw new ArgumentException("event requires StewardID");
-            lock (LockFor(evt.StewardID))
+            using var step = StewardToolCallWatch.During("event append");
+            using (LockFor(evt.StewardID).Enter())
             {
                 long next = GetLastSequenceLocked(evt.StewardID) + 1;
                 evt.Sequence = next;
@@ -128,7 +129,8 @@ namespace Omnipotent.Services.Demiurge
                 CacheDeps.Bump(CacheKeyAll);
                 // Publish while holding the per-Steward append lock so concurrent writers cannot
                 // deliver sequence N+1 to retrieval/WebSocket subscribers before sequence N.
-                try { EventAppended?.Invoke(evt); } catch { }
+                using (StewardToolCallWatch.During("publish"))
+                    try { EventAppended?.Invoke(evt); } catch { }
             }
             return evt;
         }
@@ -162,7 +164,7 @@ namespace Omnipotent.Services.Demiurge
             // Only the offset lookup needs the append lock (Append extends the list). The read
             // itself is of append-only bytes, like EnumerateRange: a record still being written is
             // skipped as a partial line and returned by the next read.
-            lock (LockFor(stewardID))
+            using (LockFor(stewardID).Enter())
             {
                 if (sparseOffsets.TryGetValue(stewardID, out var offsets))
                     foreach (var item in offsets)
@@ -204,9 +206,9 @@ namespace Omnipotent.Services.Demiurge
                         string path = LogPath(stewardID);
                         var found = new List<StewardEvent>();
                         long snapshot;
-                        lock (LockFor(stewardID)) snapshot = FileLength(path);
+                        using (LockFor(stewardID).Enter()) snapshot = FileLength(path);
                         ScanLines(path, 0, snapshot, (line, _) => CollectExternalAction(line, found));
-                        lock (LockFor(stewardID))
+                        using (LockFor(stewardID).Enter())
                         {
                             // Appends made during the unlocked scan are past the snapshot.
                             long end = FileLength(path);
@@ -217,7 +219,7 @@ namespace Omnipotent.Services.Demiurge
                     }
                 }
             }
-            lock (LockFor(stewardID))
+            using (LockFor(stewardID).Enter())
                 return externalActions.TryGetValue(stewardID, out var ledger)
                     ? ledger.OrderBy(e => e.Sequence).ToList()
                     : new List<StewardEvent>();
@@ -420,7 +422,7 @@ namespace Omnipotent.Services.Demiurge
             {
                 long end;
                 DateTime written;
-                lock (LockFor(stewardID))
+                using (LockFor(stewardID).Enter())
                 {
                     end = FileLength(path);
                     written = File.GetLastWriteTimeUtc(path);
@@ -564,14 +566,14 @@ namespace Omnipotent.Services.Demiurge
             // call — exactly the guarantee taking the lock would give — while keeping the fleet
             // list off a lock that Append holds across an fsync.
             if (seqCache.TryGetValue(stewardID, out long cached)) return cached;
-            lock (LockFor(stewardID)) return GetLastSequenceLocked(stewardID);
+            using (LockFor(stewardID).Enter()) return GetLastSequenceLocked(stewardID);
         }
 
         public StewardEvent? GetLastOfType(string stewardID, string type)
         {
             CacheDeps.NoteRead(CacheKey(stewardID));
             EnsureIndex(stewardID);
-            lock (LockFor(stewardID))
+            using (LockFor(stewardID).Enter())
             {
                 return lastByType.TryGetValue(stewardID, out var byType) && byType.TryGetValue(type, out var evt)
                     ? evt : null;
@@ -603,7 +605,7 @@ namespace Omnipotent.Services.Demiurge
         private long GetLastSequenceForRead(string stewardID)
         {
             if (seqCache.TryGetValue(stewardID, out long cached)) return cached;
-            lock (LockFor(stewardID)) return GetLastSequenceLocked(stewardID);
+            using (LockFor(stewardID).Enter()) return GetLastSequenceLocked(stewardID);
         }
 
         /// <summary>
@@ -735,9 +737,9 @@ namespace Omnipotent.Services.Demiurge
                 var offsets = new List<(long sequence, long offset)>();
                 var types = new Dictionary<string, StewardEvent>(StringComparer.Ordinal);
                 long snapshot;
-                lock (LockFor(stewardID)) snapshot = FileLength(path);
+                using (LockFor(stewardID).Enter()) snapshot = FileLength(path);
                 ScanLines(path, 0, snapshot, IndexLine);
-                lock (LockFor(stewardID))
+                using (LockFor(stewardID).Enter())
                 {
                     long end = FileLength(path);
                     if (end > snapshot) ScanLines(path, snapshot, end, IndexLine);

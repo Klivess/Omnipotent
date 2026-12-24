@@ -16,7 +16,7 @@ namespace Omnipotent.Services.Demiurge
         private readonly string connectionString;
         // Serialises writers only. WAL lets each search read on its own connection while a write
         // commits, so a slow fleet-wide search never holds up an event append.
-        private readonly object gate = new();
+        private readonly WatchedLock gate = new("shared index lock");
         private readonly System.Collections.Concurrent.ConcurrentQueue<StewardEvent> pushed = new();
         private int draining;
 
@@ -75,7 +75,7 @@ namespace Omnipotent.Services.Demiurge
                     while (batch.Count < 500 && pushed.TryDequeue(out var evt)) batch.Add(evt);
                     if (batch.Count > 0)
                     {
-                        lock (gate)
+                        using (gate.Enter())
                         {
                             using var conn = Open();
                             using var tx = conn.BeginTransaction();
@@ -108,7 +108,7 @@ namespace Omnipotent.Services.Demiurge
                 var newer = eventLog.ReadSince(stewardID, cursor, max: 2000);
                 if (newer.Count == 0) break;
 
-                lock (gate)
+                using (gate.Enter())
                 {
                     using var write = Open();
                     using var tx = write.BeginTransaction();
@@ -235,7 +235,7 @@ LIMIT $limit;";
 
         private void EnsureSchema()
         {
-            lock (gate)
+            using (gate.Enter())
             {
                 using var conn = Open();
                 bool rebuildFullText = RenameLegacySchema(conn);

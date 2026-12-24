@@ -463,6 +463,7 @@ namespace Omnipotent.Services.Demiurge
         private async Task<bool> ExecuteWakeAsync(Steward steward, StewardAgentRecord agent, string wakeID, long leaseGeneration,
             string trigger, CancellationTokenSource cts, StewardTimingRun? start = null)
         {
+            StewardToolCallWatch.LeaveCall();
             string stewardID = steward.StewardID;
             long wakeStartSeq = parent.EventLog.GetLastSequence(stewardID);
             string outcome = StewardEventTypes.WakeCompleted;
@@ -592,15 +593,18 @@ namespace Omnipotent.Services.Demiurge
                 while (true)
                 {
                     cts.Token.ThrowIfCancellationRequested();
-                    if (Retired
-                        || !parent.RuntimeState.HeartbeatAgentWakeLease(stewardID, agent.AgentID, wakeID, leaseGeneration).Applied)
+                    var heartbeat = Retired ? null : parent.RuntimeState.HeartbeatAgentWakeLease(stewardID, agent.AgentID, wakeID, leaseGeneration);
+                    if (heartbeat is not { Applied: true })
                     {
                         leaseLost = true;
                         cts.Cancel();
                         cts.Token.ThrowIfCancellationRequested();
                     }
+                    // The heartbeat has just read the state, so the first look uses that; while waiting, each reads anew.
+                    var justRead = heartbeat?.State;
                     if (!await providerRecovery.WaitForAdmissionAsync(
-                            () => StewardWakeRecovery.BlockedUntil(parent.RuntimeState.Get(stewardID), agent.AgentID, DateTime.UtcNow),
+                            () => StewardWakeRecovery.BlockedUntil(Interlocked.Exchange(ref justRead, null)
+                                ?? parent.RuntimeState.Get(stewardID), agent.AgentID, DateTime.UtcNow),
                             () => parent.RuntimeState.HeartbeatAgentWakeLease(stewardID, agent.AgentID, wakeID, leaseGeneration), cts.Token))
                     {
                         DateTime? retryAt = StewardWakeRecovery.BlockedUntil(parent.RuntimeState.Get(stewardID), agent.AgentID, DateTime.UtcNow);
@@ -835,6 +839,8 @@ namespace Omnipotent.Services.Demiurge
                             : null;
                         string? rejection = unfolded.ErrorText ?? (contract!.IsValid ? null : contract.ErrorText);
                         if (rejection == null) argsJson = contract!.NormalizedArgumentsJson!;
+                        // A rejected name is whatever the model wrote, so it stays out of the log.
+                        using var watched = parent.ToolCallWatch?.Begin(rejection == null ? toolName : "a rejected tool", stewardID);
 
                         parent.EventLog.Append(new StewardEvent
                         {
@@ -996,50 +1002,40 @@ namespace Omnipotent.Services.Demiurge
                                 ResultText = result.ResultText +
                                     "\nRAW_IMAGE_OMITTED: this model has no image channel. Verify through desktop op=read_screen/window_state or browser op=inspect; do not infer anything from the unseen frame.",
                             };
-                        if (StewardWorkProgress.RecordIfNovel(parent.RuntimeState, stewardID, agent.AgentID, toolName, argsJson, result))
-                            productiveActions++;
-
-                        if (toolName == "send_agent_message" && result.Succeeded)
-                        {
-                            if (StewardWorkProgress.IsProductiveResult(result.ResultText, result.ArtifactIDs))
-                                reportedToCommander = true;
-                            // Peer messaging is deliberately open, so it needs a ceiling: two workers
-                            // can otherwise trade updates all wake and bill the Steward for a
-                            // conversation. Advisory only — the message still goes, the worker is just
-                            // told to stop narrating and get back to the work.
-                            outboundMessages++;
-                            if (outboundMessages > messagesPerWake)
-                                result = result with
-                                {
-                                    ResultText = result.ResultText
-                                        + $"\nMESSAGE BUDGET: that was message {outboundMessages} of this wake (soft cap {messagesPerWake}). "
-                                        + "Consolidate the rest into one closing report to commander and spend the remaining turns on the work itself.",
-                                };
-                        }
+                        // Peer messaging is deliberately open, so it needs a ceiling: two workers
+                        // can otherwise trade updates all wake and bill the Steward for a
+                        // conversation. Advisory only — the message still goes, the worker is just
+                        // told to stop narrating and get back to the work.
+                        bool sentMessage = toolName == "send_agent_message" && result.Succeeded;
+                        string messageBudgetNote = sentMessage && outboundMessages + 1 > messagesPerWake
+                            ? $"\nMESSAGE BUDGET: that was message {outboundMessages + 1} of this wake (soft cap {messagesPerWake}). "
+                                + "Consolidate the rest into one closing report to commander and spend the remaining turns on the work itself."
+                            : "";
 
                         // Same durable attempt ledger the Commander writes, and deliberately the same
                         // Steward-scoped one: workers repeating each other's failures is as expensive as a
                         // worker repeating its own. Poll-shaped tools are skipped for the same reasons as in
                         // the Commander runner — write volume and a truthful attempt count.
                         //
+                        // Saved together with the success itself, if that is new: one write of the state file. The
+                        // success is judged on the result alone, the ledger keeps it with the message note.
+                        bool inLedger = attemptLedgerEnabled && !StewardAttemptKey.IsDeliberatelyRepeatable(toolName);
+                        var (novel, repeatWarning) = StewardWorkProgress.RecordOutcome(parent.RuntimeState, stewardID, agent.AgentID,
+                            toolName, argsJson, result, inLedger ? DescribeCall(toolName, argsJson) : null,
+                            result.ResultText + messageBudgetNote, wakeID);
+                        if (novel) productiveActions++;
+
+                        if (sentMessage)
+                        {
+                            if (StewardWorkProgress.IsProductiveResult(result.ResultText, result.ArtifactIDs))
+                                reportedToCommander = true;
+                            outboundMessages++;
+                            if (messageBudgetNote.Length > 0) result = result with { ResultText = result.ResultText + messageBudgetNote };
+                        }
+
                         // Last, after every classifier that reads ResultText: appending a repeat warning must
                         // not be able to change how the result itself is judged.
-                        if (attemptLedgerEnabled && !StewardAttemptKey.IsDeliberatelyRepeatable(toolName))
-                        {
-                            try
-                            {
-                                var prior = parent.RuntimeState.RecordAttempt(stewardID,
-                                    StewardAttemptKey.For(toolName, argsJson), toolName,
-                                    DescribeCall(toolName, argsJson), result.Succeeded, result.ResultText,
-                                    wakeID, agent.AgentID);
-                                if (StewardAttemptWarning.ShouldWarn(prior, result.Succeeded, toolName))
-                                    result = result with
-                                    {
-                                        ResultText = result.ResultText + "\n" + StewardAttemptWarning.Render(prior!),
-                                    };
-                            }
-                            catch { /* advisory only */ }
-                        }
+                        if (repeatWarning != null) result = result with { ResultText = result.ResultText + "\n" + repeatWarning };
 
                         parent.EventLog.Append(new StewardEvent
                         {
@@ -1049,6 +1045,7 @@ namespace Omnipotent.Services.Demiurge
                             ArtifactIDs = result.ArtifactIDs,
                             PayloadJson = Newtonsoft.Json.JsonConvert.SerializeObject(new { succeeded = result.Succeeded }),
                         });
+                        watched?.Dispose();
                         llm.AppendToolResult(sessionId, call.id, offeredName, result.ResultText,
                             keepRecentFull: toolResultKeepRecent, preservePromptPrefix: true);
                         liveContextTokens += AddedContextTokens(result.ResultText);
