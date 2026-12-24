@@ -284,7 +284,7 @@ public partial class KliveLLM
                 compactAboveTokensOverride: 0, compactKeepRecentMessagesOverride: null, contextWindowTokensOverride: null,
                 enableOpenRouterContextCompression: false, samplingParameters: request.Sampling, compactProtectPrefixMessages: 0,
                 workClass: request.WorkClass, honourThinkingOnAIRouter: request.ReasoningEffort != null,
-                toolChoice: toolChoice, responseFormat: null, caller: who).ConfigureAwait(false);
+                toolChoice: toolChoice, responseFormat: null, caller: who, streamLongAnswer: true).ConfigureAwait(false);
             sw.Stop();
             provider = resp.Provider ?? "";
             model = resp.Model ?? model;
