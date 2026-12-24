@@ -4,7 +4,7 @@ Every start and reply in Demiurge is timed, with how long each stage took (`Stew
 
 | Kind | From | Until | Stages |
 | --- | --- | --- | --- |
-| `computer-start` | the first tool that needs the computer | it passes its readiness check | docker check / start, desktop image, waiting for other computers, making room, create container, credentials, updating its scripts, start container, network ports, first screen, readiness check, repair, second readiness check, container restart |
+| `computer-start` | the first tool that needs the computer | it passes its readiness check | docker check / start, desktop image, waiting for other computers, making room, create container, credentials, inspect container, stopping it (no screen port), network check, limits check, updating its scripts, start container, network ports, first screen, readiness check, repair, second readiness check, container restart |
 | `browser-start` | the launch command | the browser can be controlled | none |
 | `agent-start` | the agent is due | the model's first answer | waiting to be let in, model and its limits, recent events, log search, knowledge search, plan files and roster, KliveAgent summary, computer's state, reading its brief (the rest of it), waiting for an LLM slot, model |
 | `reply` | Klives' message | the instant reply; separately, the Commander's own answer | reading the Steward's state, waiting for an LLM slot, model, posting |

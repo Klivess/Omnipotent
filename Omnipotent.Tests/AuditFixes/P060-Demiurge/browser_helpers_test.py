@@ -4,9 +4,12 @@
 """
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import sys
+import tempfile
+import textwrap
 import types
 import unittest
 import unittest.mock
@@ -223,6 +226,96 @@ class Watchdog(unittest.TestCase):
         for _ in range(service.WATCHDOG_HUNG_CHECKS):
             watch.tick()
         self.assertEqual([4242], self.killed)
+
+
+class ProcessTable(unittest.TestCase):
+    def table(self, **stats):
+        with tempfile.TemporaryDirectory() as root:
+            for pid, stat in stats.items():
+                os.mkdir(os.path.join(root, pid[1:]))
+                with open(os.path.join(root, pid[1:], "stat"), "w") as handle:
+                    handle.write(stat)
+            os.mkdir(os.path.join(root, "77"))   # ended between the listing and the read
+            os.mkdir(os.path.join(root, "sys"))
+            with unittest.mock.patch.object(service, "LINUX", True):
+                return service.process_table(root)
+
+    def test_a_zombie_is_no_running_browser(self):
+        self.assertEqual({"x11vnc": [7]}, self.table(p7="7 (x11vnc) S 1 7 7", p8="8 (chromium) Z 1 8 8", p9="9 (chromium) Z 1 8 8"))
+
+    def test_any_other_state_still_counts(self):
+        table = self.table(p1="1 (bash) S 0 1 1", p5="5 (chromium) D 1 5 5", p6="6 (chromium) R 5 5 5", p8="8 (chromium) Z 1 8 8")
+        self.assertEqual([5, 6], sorted(table["chromium"]))
+
+    def test_names_with_spaces_and_brackets(self):
+        self.assertEqual({"a (b) Z": [4], "Web Content": [5]}, self.table(p4="4 (a (b) Z) S 1", p5="5 (Web Content) S 1"))
+
+
+class BrowserWait(unittest.TestCase):
+    """The wait for a starting browser, taken out of the launch script and run against a made-up clock."""
+
+    def wait(self, answers_at=None, lives_until=9999, window_at=None, limit=100, launched="50", comm="chromium", state="S"):
+        with open(os.path.join(CONTAINERS, "ContainerOrchestrator.cs"), encoding="utf-8") as handle:
+            script = textwrap.dedent(handle.read().split("<<'WAIT'\n")[1].split(" WAIT\n")[0].rstrip(" "))
+        clock = [0.0]
+        looks = []
+
+        class Connection(object):
+            def __init__(self, *args, **kwargs):
+                looks.append(clock[0])
+
+            def request(self, *args):
+                if answers_at is None or clock[0] < answers_at:
+                    raise ConnectionRefusedError()
+
+            def getresponse(self):
+                return types.SimpleNamespace(status=200)
+
+            def close(self):
+                pass
+
+        def read(path, **kwargs):
+            if clock[0] >= lives_until:
+                raise FileNotFoundError(path)
+            return io.StringIO("50 (%s) %s 1 50 50" % (comm, state))
+
+        def sleep(seconds):
+            clock[0] += seconds
+        window = lambda *args, **kwargs: types.SimpleNamespace(
+            stdout="0x1 0 chromium.Chromium host x" if window_at is not None and clock[0] >= window_at else "")
+        with unittest.mock.patch("http.client.HTTPConnection", Connection), \
+                unittest.mock.patch("glob.glob", lambda pattern: ["/proc/50/stat"]), \
+                unittest.mock.patch("subprocess.run", window), \
+                unittest.mock.patch("time.monotonic", lambda: clock[0]), \
+                unittest.mock.patch("time.sleep", sleep), \
+                unittest.mock.patch.object(sys, "argv", ["-", str(limit), launched]):
+            with self.assertRaises(SystemExit) as ended:
+                exec(compile(script, "wait_cdp", "exec"), {"open": read})
+        return ended.exception.code, clock[0], len(looks)
+
+    def test_a_slow_browser_is_waited_for(self):
+        code, seconds, looks = self.wait(answers_at=57)
+        self.assertEqual((0, True), (code, 57 <= seconds < 59))
+        self.assertLess(looks, 100)
+
+    def test_a_quick_one_is_seen_at_once(self):
+        self.assertEqual((0, 0.0, 1), self.wait(answers_at=0))
+
+    def test_one_that_has_ended_is_not_waited_for(self):
+        self.assertEqual((1, 3.0), self.wait(lives_until=3)[:2])
+        self.assertEqual((1, 0.0), self.wait(state="Z")[:2])
+
+    def test_a_process_that_has_not_become_the_browser_yet_counts(self):
+        self.assertEqual(0, self.wait(answers_at=5, comm="setsid")[0])
+        self.assertEqual((1, 0.0), self.wait(answers_at=5, comm="setsid", launched="")[:2])
+
+    def test_a_window_is_enough_after_forty_seconds_and_only_then(self):
+        self.assertEqual((1, 40.0), self.wait(window_at=2)[:2])
+        self.assertEqual((1, 70.0), self.wait(window_at=70)[:2])
+
+    def test_one_that_never_opens_the_port_ends_at_the_limit(self):
+        self.assertEqual((1, 100.0), self.wait()[:2])
+        self.assertEqual((1, 45.0), self.wait(limit=45, state="D", launched="")[:2])
 
 
 if __name__ == "__main__":

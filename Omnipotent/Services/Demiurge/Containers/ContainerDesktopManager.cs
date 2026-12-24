@@ -713,7 +713,7 @@ namespace Omnipotent.Services.Demiurge.Containers
 
         private const string BrowserReadinessProbeScript =
             "set +e\n" +
-            "echo \"browser-process=$(pgrep -x chromium >/dev/null 2>&1 && echo up || echo down)\"\n" +
+            "echo \"browser-process=$(" + ContainerOrchestrator.ChromiumAlive + " && echo up || echo down)\"\n" +
             "echo \"browser-cdp=$(python3 -c 'import urllib.request; urllib.request.urlopen(\\\"http://127.0.0.1:9222/json/version\\\", timeout=2).read(); print(\\\"up\\\")' 2>/dev/null || echo down)\"\n" +
             "echo \"browser-tabs=$(python3 /usr/local/bin/browser-inspect.py tabs 1 0 >/dev/null 2>&1 && echo up || echo down)\"\n" +
             "printf 'chromium-log='\n" +
@@ -973,8 +973,19 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// <param name="Silent">Give up when nothing in it has answered for this long.</param>
         /// <param name="Unchanged">Give up when it answers but nothing has moved for this long.</param>
         /// <param name="AskDocker">Ask through Docker instead when its control program is silent for this long.</param>
-        private sealed record StartWatch(TimeSpan Limit, TimeSpan Silent, TimeSpan Unchanged, TimeSpan AskDocker)
+        internal sealed record StartWatch(TimeSpan Limit, TimeSpan Silent, TimeSpan Unchanged, TimeSpan AskDocker)
         {
+            /// <summary>How long the first picture may keep a computer from counting as unchanged: the 25 seconds
+            /// its control program may take for one, asked for after two, and a little more.</summary>
+            public static readonly TimeSpan FirstPicture = TimeSpan.FromSeconds(30);
+
+            /// <summary>Whether to stop watching. All times are since the watch began.</summary>
+            /// <param name="firstPicture">The control program just answered, the display is up, no usable picture
+            /// has come yet, and the first attempt at one over VNC or from the control program is still under way.</param>
+            public bool IsOver(TimeSpan now, TimeSpan lastAnswer, TimeSpan lastChange, bool answers, bool firstPicture) =>
+                now >= Limit || now - lastAnswer >= Silent
+                || answers && now - lastChange >= Unchanged && !(firstPicture && now < FirstPicture);
+
             /// <summary>Just started. With a tenth of a processor, all a loaded host may leave it, the screen
             /// took more than 70 seconds to come up.</summary>
             public static readonly StartWatch Starting = new(TimeSpan.FromMinutes(4), TimeSpan.FromSeconds(100), TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(20));
@@ -987,7 +998,8 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// its screen server are asked side by side and the first usable picture counts: they used to be asked
         /// one after the other, each waited out in full, which alone took 36 and 40 seconds of a start.
         /// Time runs out only while nothing changes, so a slow computer that keeps getting further is not
-        /// given up on and started over.
+        /// given up on and started over. The first attempt at a picture is no standstill either; later ones are,
+        /// since a computer that is broken starts them for ever.
         /// </summary>
         /// <param name="frameIsEnough">Stop at the first picture, without waiting for the window manager.</param>
         private async Task<DesktopReadiness> WatchUntilReadyAsync(DesktopContainerRecord record, StartWatch watch,
@@ -997,6 +1009,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             var daemon = orchestrator.DaemonFor(record.ContainerID);
             Task<(byte[] bgra, int width, int height)>? vnc = null;
             Task<(byte[] Bgra, int Width, int Height)?>? shot = null;
+            Task? firstVnc = null, firstShot = null;
             (int Width, int Height, bool Usable)? vncFrame = null, daemonFrame = null;
             string? vncError = null, vncErrorKind = null, seen = null, stopped = null;
             Dictionary<string, string>? probed = null;
@@ -1010,6 +1023,8 @@ namespace Omnipotent.Services.Demiurge.Containers
                 if (shot == null && daemonFrame is not { Usable: true } && health is { IsControlPlane: true, AuthConfigured: true } && health.Has("screenshot")
                     && (vncError != null || clock.Elapsed > TimeSpan.FromSeconds(2)))
                     shot = daemon.CaptureBgraAsync(ct);
+                firstVnc ??= vnc;
+                firstShot ??= shot;
                 if (vnc != null || shot != null)
                     await Task.WhenAny(new Task?[] { vnc, shot, Task.Delay(clock.Elapsed < TimeSpan.FromSeconds(10) ? 250 : 1000, ct) }.OfType<Task>());
                 ct.ThrowIfCancellationRequested();
@@ -1074,9 +1089,9 @@ namespace Omnipotent.Services.Demiurge.Containers
                     nextStateCheck = clock.Elapsed + TimeSpan.FromSeconds(15);
                     stopped = await orchestrator.StoppedStateAsync(record.ContainerID, ct);
                 }
-                if (stopped != null || clock.Elapsed >= watch.Limit
-                    || clock.Elapsed - lastAnswer >= watch.Silent
-                    || answers && clock.Elapsed - lastChange >= watch.Unchanged)
+                bool firstPicture = controls && caps["frame"] != "usable" && caps.GetValueOrDefault("display") == "up"
+                    && (firstVnc is { IsCompleted: false } || firstShot is { IsCompleted: false });
+                if (stopped != null || watch.IsOver(clock.Elapsed, lastAnswer, lastChange, answers, firstPicture))
                 {
                     Observe(vnc);
                     Observe(shot);
@@ -1320,7 +1335,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 {
                     if (record.Suspended) await ResumeDesktopAsync(record.ContainerID, ct);
                     await orchestrator.ExecuteDesktopShellAsync(record.ContainerID,
-                        "pkill -x chromium >/dev/null 2>&1; for i in $(seq 1 20); do pgrep -x chromium >/dev/null || break; sleep 0.25; done; " +
+                        "pkill -x chromium >/dev/null 2>&1; for i in $(seq 1 20); do " + ContainerOrchestrator.ChromiumAlive + " || break; sleep 0.25; done; " +
                         "pkill -KILL -x chromium >/dev/null 2>&1; true", "/home/agent", 20, idempotent: true, ct);
                     await orchestrator.ExecuteDesktopControlAsync(record.ContainerID, ContainerDesktopControlCommand.LaunchBrowser, null, ct);
                     log($"Desktop {id12}: browser restarted on request.");
@@ -1496,7 +1511,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             const string stopBrowser =
                 "set +e\n" +
                 "pkill -x chromium >/dev/null 2>&1 || true\n" +
-                "for i in $(seq 1 40); do pgrep -x chromium >/dev/null 2>&1 || exit 0; sleep 0.25; done\n" +
+                "for i in $(seq 1 40); do " + ContainerOrchestrator.ChromiumAlive + " || exit 0; sleep 0.25; done\n" +
                 "echo 'Chromium did not exit before the session handoff.' >&2\n" +
                 "exit 1\n";
             var result = await orchestrator.ExecuteDesktopShellAsync(containerID, stopBrowser, "/home/agent", 20, ct);

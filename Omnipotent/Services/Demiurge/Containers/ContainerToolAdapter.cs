@@ -496,7 +496,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 case "computer_focus_window":
                     return await MutateAsync("Desktop application focused.", () => desktop.FocusAsync(Str(a, "titleContains"), Str(a, "processName"), ct), ct);
                 case "computer_launch_app":
-                    return await MutateAsync("Desktop application launched.", () => desktop.LaunchAsync(Str(a, "shellName") ?? Str(a, "path"), Str(a, "args"), ct), ct);
+                    return await MutateAsync("Desktop application launched.", () => LaunchAsync(Str(a, "shellName") ?? Str(a, "path"), Str(a, "args"), ct), ct);
                 case "computer_terminal":
                     return await TerminalAsync(a, ct);
                 case "computer_cdp":
@@ -575,7 +575,7 @@ namespace Omnipotent.Services.Demiurge.Containers
 
         private async Task<ContainerToolResult> OpenBrowserAsync(string? url, CancellationToken ct)
         {
-            var launched = await MutateAsync("Browser launch requested.", () => desktop.LaunchAsync("browser", url, ct), ct, settleMs: 800);
+            var launched = await MutateAsync("Browser launch requested.", () => LaunchAsync("browser", url, ct), ct, settleMs: 800);
             if (!launched.Success) return launched;
             if (terminalAsync == null)
                 return new ContainerToolResult(true,
@@ -784,7 +784,15 @@ namespace Omnipotent.Services.Demiurge.Containers
         private async Task EnsureBrowserAsync(CancellationToken ct)
         {
             if (await browserService.BrowserUpAsync(ct) == true) return;
-            await desktop.LaunchAsync("browser", null, ct);
+            await LaunchAsync("browser", null, ct);
+        }
+
+        /// <summary>Opens an application for an action that holds the desktop, and says so to those waiting for
+        /// it: a browser that is slow to start may take minutes.</summary>
+        private async Task LaunchAsync(string? app, string? args, CancellationToken ct)
+        {
+            using var declared = DeclareLongAction(ContainerOrchestrator.BrowserLaunchTimeout, "opening an application");
+            await desktop.LaunchAsync(app, args, ct);
         }
 
         private async Task<(bool Ok, string Stdout, string Error)> RunBrowserHelperAsync(
@@ -1001,7 +1009,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// </summary>
         private async Task<ContainerToolResult> SolveChallengeAsync(JsonElement a, CancellationToken ct)
         {
-            await desktop.LaunchAsync("browser", null, ct);
+            await LaunchAsync("browser", null, ct);
             int tabIndex = RequestedTabIndex(a);
             var probeRun = await RunBrowserHelperAsync(
                 "action", new { op = "challenge_probe", tabIndex }, 45, ct);
@@ -1257,7 +1265,7 @@ namespace Omnipotent.Services.Demiurge.Containers
 
             // Idempotent supervisor first: it is a no-op when Chromium is already healthy, and it
             // starts/repairs the session (and focuses its window) when it is not.
-            await desktop.LaunchAsync("browser", null, ct);
+            await LaunchAsync("browser", null, ct);
             if (terminalAsync == null)
                 return await MutateAsync("Browser navigated.", () => desktop.NavigateAsync(uri.AbsoluteUri, ct), ct, settleMs: 1000);
 
@@ -1583,7 +1591,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             if (targetFields.Any(field => (Str(a, field) ?? "").Length > 8_192))
                 return ContainerToolResult.Fail("A browser-control selector is too long.", ContainerToolFailureKind.Validation);
 
-            await desktop.LaunchAsync("browser", null, ct);
+            await LaunchAsync("browser", null, ct);
             (bool Ok, string Stdout, string Error) located = default;
             string? locateSemanticError = null;
             for (int attempt = 1; attempt <= 3; attempt++)

@@ -195,6 +195,71 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Equal(0, machine.Starts);
         }
 
+        // It was called broken after 8 seconds, with the picture on its way.
+        [Fact]
+        public async Task ARunningComputerIsWaitedForWhileItsFirstPictureIsOnTheWay()
+        {
+            using var daemon = new ComputerDaemonTests.FakeDaemon { ScreenshotDelay = TimeSpan.FromSeconds(11) };
+            Computer('a', "running", daemonPort: daemon.Port);
+            var ready = await manager.EnsureDesktopReadyAsync(new Steward { StewardID = Steward }, "commander", StewardSettings.Defaults.DesktopImage);
+            Assert.True(ready.Ok, ready.Summary);
+            Assert.Equal("computerd", ready.Capabilities["frame-route"]);
+            Assert.Equal(1, daemon.ScreenshotCalls);
+        }
+
+        // With a picture there, only the window manager was missing, and its repair waited for a second picture.
+        [Fact]
+        public async Task ADeadWindowManagerIsRepairedWithoutWaitingForAPictureNobodyNeeds()
+        {
+            await using var screen = await ComputerUseReliabilityTests.FakeRfbServer.StartAsync();
+            using var daemon = new ComputerDaemonTests.FakeDaemon { ScreenshotDelay = TimeSpan.FromSeconds(20), WindowManager = false };
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            TimeSpan? repaired = null;
+            daemon.OnExec = body =>
+            {
+                if (body.Contains("xfwm4 --compositor")) { repaired ??= watch.Elapsed; daemon.WindowManager = true; }
+                return (200, "{\"exitCode\":0,\"stdout\":\"\",\"stderr\":\"\"}");
+            };
+            Computer('a', "running", daemonPort: daemon.Port).VncHostPort = screen.Port;
+
+            var ready = await manager.EnsureDesktopReadyAsync(new Steward { StewardID = Steward }, "commander", StewardSettings.Defaults.DesktopImage);
+
+            Assert.True(ready.Ok, ready.Summary);
+            Assert.Equal("vnc", ready.Capabilities["frame-route"]);
+            Assert.NotNull(repaired);
+            Assert.InRange(repaired.Value.TotalSeconds, 7, 16); // 8 seconds after the picture came
+        }
+
+        [Theory]
+        // Seconds at which the first VNC attempt and the first picture of the control program fail, and the end of the watch.
+        [InlineData(0, 27, true, 27)]
+        [InlineData(17, 27, true, 27)]
+        [InlineData(17, 2, true, 25)]   // 8 seconds after the last thing that changed
+        [InlineData(0, 1, true, 8)]     // both failed at once: later attempts are no reason to wait
+        [InlineData(0, 999, true, 30)]  // never answers and never fails
+        [InlineData(0, 27, false, 8)]   // the control program is silent, or the display is down
+        public void OnlyTheFirstPictureHoldsUpTheVerdictOnARunningComputer(int vncFails, int pictureFails, bool answersAndHasDisplay, int over)
+        {
+            var watch = ContainerDesktopManager.StartWatch.Awake;
+            double clock = 0;
+            while (!watch.IsOver(TimeSpan.FromSeconds(clock), lastAnswer: TimeSpan.FromSeconds(clock), lastChange: TimeSpan.FromSeconds(clock >= vncFails ? vncFails : 0),
+                answers: true, firstPicture: answersAndHasDisplay && (clock < vncFails || clock < pictureFails))) clock += 0.25;
+            Assert.Equal(over, clock);
+        }
+
+        [Fact]
+        public void TheOtherLimitsOfAWatchDoNotWaitForAPicture()
+        {
+            static TimeSpan S(int seconds) => TimeSpan.FromSeconds(seconds);
+            var awake = ContainerDesktopManager.StartWatch.Awake;
+            Assert.True(awake.IsOver(S(90), S(90), S(90), answers: true, firstPicture: true));
+            Assert.True(awake.IsOver(S(60), S(0), S(0), answers: false, firstPicture: true));
+            Assert.False(awake.IsOver(S(59), S(0), S(0), answers: false, firstPicture: false));
+            var starting = ContainerDesktopManager.StartWatch.Starting;
+            Assert.False(starting.IsOver(S(59), S(59), S(0), answers: true, firstPicture: false));
+            Assert.True(starting.IsOver(S(60), S(60), S(0), answers: true, firstPicture: true));
+        }
+
         [Fact]
         public async Task AComputerThatStoppedByItselfIsStartedAgainWithinSeconds()
         {
@@ -208,6 +273,117 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Equal("running", docker.States[ID('a')]);
             Assert.Equal(daemon.Port, record.BrowserServiceHostPort);
             Assert.True(watch.Elapsed < TimeSpan.FromSeconds(15), watch.Elapsed.ToString());
+        }
+
+        [Fact]
+        public async Task OnlyOpeningTheBrowserMayTakeTwoMinutes()
+        {
+            var limits = new System.Collections.Concurrent.ConcurrentQueue<int>();
+            using var daemon = new ComputerDaemonTests.FakeDaemon
+            {
+                OnExec = body =>
+                {
+                    limits.Enqueue(JsonDocument.Parse(body).RootElement.GetProperty("timeoutSeconds").GetInt32());
+                    return (200, "{\"exitCode\":0,\"stdout\":\"\",\"stderr\":\"\"}");
+                },
+            };
+            Computer('a', "running", daemonPort: daemon.Port);
+            await orchestrator.ExecuteDesktopControlAsync(ID('a'), ContainerDesktopControlCommand.LaunchBrowser, null);
+            await orchestrator.ExecuteDesktopControlAsync(ID('a'), ContainerDesktopControlCommand.FocusBrowser, null);
+            Assert.Equal(new[] { 120, 60 }, limits);
+        }
+
+        // ── one that runs without a screen port ──
+
+        private int Count(string verb) { lock (docker.Requests) return docker.Requests.Count(r => r == $"POST /containers/{ID('a')}/{verb}"); }
+
+        // Docker ran it without publishing its port, and since it was "running" nothing ever started it again.
+        [Fact]
+        public async Task ASleepingComputerThatRunsWithoutAScreenPortIsStartedAgain()
+        {
+            orchestrator.ScriptsDirectory = ContainerDesktopManager.ResolveBuildContextDirectory();
+            orchestrator.RunningPortBudget = TimeSpan.FromMilliseconds(600);
+            var record = Computer('a', "running", suspended: true);
+            docker.InspectsWithoutPorts = int.MaxValue;
+            docker.StartedAt = DateTime.UtcNow.AddHours(-4).ToString("yyyy-MM-ddTHH:mm:ss.fffffff") + "89Z"; // nanoseconds, as Docker writes them
+
+            var steward = new Steward { StewardID = Steward };
+            await Task.WhenAll(manager.EnsureDesktopAsync(steward, "commander", requireVisualReady: false),
+                manager.EnsureDesktopAsync(steward, "commander", requireVisualReady: false));
+
+            Assert.Equal((1, 1), (Count("stop"), Count("start")));
+            Assert.Equal((false, 45123), (record.Suspended, record.VncHostPort));
+            Assert.Single(docker.Archives); // everything a stopped computer gets before its start
+            Assert.True(docker.Requests.IndexOf($"POST /containers/{ID('a')}/stop") < docker.Requests.IndexOf($"PUT /containers/{ID('a')}/archive"));
+        }
+
+        [Theory]
+        [InlineData(true, 240, 2)]  // healthy, its port only shows late
+        [InlineData(true, 0, 5)]    // just started by a call that was given up on
+        [InlineData(false, 240, 5)] // awake: an agent is using it
+        [InlineData(true, null, 5)] // Docker does not say since when it runs
+        public async Task AComputerThatMayBeFineIsWaitedForAndNotStopped(bool suspended, int? minutesUp, int looksWithoutPort)
+        {
+            orchestrator.RunningPortBudget = TimeSpan.FromMilliseconds(minutesUp == 240 && suspended ? 5000 : 100);
+            var record = Computer('a', "running", suspended);
+            docker.InspectsWithoutPorts = looksWithoutPort;
+            docker.StartedAt = minutesUp is { } up ? DateTime.UtcNow.AddMinutes(-up).ToString("o") : "";
+
+            await orchestrator.ResumeContainerAsync(record);
+
+            Assert.Equal((0, 0), (Count("stop"), Count("start")));
+            Assert.Equal((false, 45123), (record.Suspended, record.VncHostPort));
+        }
+
+        [Fact]
+        public async Task AComputerWhosePortNeverComesIsRestartedOncePerTryAndStaysAsleep()
+        {
+            orchestrator.RunningPortBudget = orchestrator.ScreenPortBudget = TimeSpan.FromMilliseconds(300);
+            var record = Computer('a', "running", suspended: true);
+            docker.InspectsWithoutPorts = int.MaxValue;
+            docker.StartWiresPorts = false;
+            docker.StartedAt = DateTime.UtcNow.AddHours(-4).ToString("o");
+
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => orchestrator.ResumeContainerAsync(record));
+
+            Assert.Contains("no screen port", error.Message);
+            Assert.Equal((1, 1), (Count("stop"), Count("start")));
+            Assert.True(record.Suspended);
+        }
+
+        // One mark covered four Docker calls, so nobody could tell which of them took a minute.
+        [Fact]
+        public async Task EachStepOfWakingAComputerIsTimedByItself()
+        {
+            docker.InspectDelay = TimeSpan.FromMilliseconds(60);
+            var record = Computer('a', "exited", suspended: true);
+            using (var run = new StewardTimingRun(null, StewardTimingKinds.ComputerStart, Steward, "commander", makeCurrent: true))
+            {
+                await orchestrator.ResumeContainerAsync(record);
+                Assert.Equal(new[] { "inspect container", "network check", "limits check", "start container", "network ports" }, run.StageNames);
+            }
+            using (var run = new StewardTimingRun(null, StewardTimingKinds.ComputerStart, Steward, "commander", makeCurrent: true))
+            {
+                await orchestrator.ResumeContainerAsync(record); // runs already
+                Assert.DoesNotContain("start container", run.StageNames);
+            }
+        }
+
+        // Supervision waited 40 seconds for that port, every minute.
+        [Fact]
+        public async Task SupervisionLooksOnceForAMissingPortAndTakesALateOneTheNextTime()
+        {
+            var record = Computer('a', "running", suspended: true);
+            docker.InspectsWithoutPorts = int.MaxValue;
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            Assert.Empty(await orchestrator.MatchRecordsAsync(_ => false));
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), watch.Elapsed.ToString());
+            Assert.True(record.Suspended);
+            Assert.DoesNotContain(docker.Requests, r => r.StartsWith("POST"));
+
+            docker.InspectsWithoutPorts = 0;
+            Assert.Equal("resumed", Assert.Single(await orchestrator.MatchRecordsAsync(_ => false)).Change);
+            Assert.False(record.Suspended);
         }
 
         // ── this build's scripts reach computers from an earlier one ──
@@ -336,6 +512,12 @@ namespace Omnipotent.Tests.Demiurge
             public string? ImageHash = "current";
             public volatile bool Down;
             public bool RefuseArchives, BuildFails;
+            /// <summary>How many more looks at a running container show no published ports.</summary>
+            public int InspectsWithoutPorts;
+            public bool StartWiresPorts = true;
+            public string StartedAt = "";
+            /// <summary>How long a look at a container, or a change of its limits, takes.</summary>
+            public TimeSpan InspectDelay;
             public int DaemonPort = 45124;
             public TaskCompletionSource? HoldBuild;
 
@@ -385,22 +567,30 @@ namespace Omnipotent.Tests.Demiurge
                     }
                     Archives.Add(files);
                 }
+                if (InspectDelay > TimeSpan.Zero && (route.EndsWith("/json") || route.EndsWith("/update"))) await Task.Delay(InspectDelay, ct);
                 if (route.EndsWith("/update")) UpdateBody = await request.Content!.ReadAsStringAsync(ct);
-                if (route.EndsWith("/start")) States[id] = "running";
+                if (route.EndsWith("/start"))
+                {
+                    States[id] = "running";
+                    StartedAt = DateTime.UtcNow.ToString("o");
+                    if (StartWiresPorts) InspectsWithoutPorts = 0;
+                }
                 if (route.EndsWith("/stop")) States[id] = "exited";
                 if (!route.EndsWith("/json")) return Reply("{}");
                 state = StateWhenInspected.GetValueOrDefault(id, States[id]);
                 bool running = state == "running";
+                bool wired = running && InspectsWithoutPorts <= 0;
+                if (running && !wired) InspectsWithoutPorts--;
                 return Reply(new
                 {
                     Id = id,
-                    State = new { Running = running, Status = state, ExitCode = running ? 0 : 1 },
+                    State = new { Running = running, Status = state, ExitCode = running ? 0 : 1, StartedAt },
                     Config = new { Hostname = "h", Env = Array.Empty<string>(), Labels = Labels() },
                     HostConfig = new { Binds = Array.Empty<string>() },
                     NetworkSettings = new
                     {
                         Networks = new Dictionary<string, object> { [ContainerOrchestrator.DesktopNetworkName] = new { } },
-                        Ports = running ? new Dictionary<string, object>
+                        Ports = wired ? new Dictionary<string, object>
                         {
                             ["5901/tcp"] = new[] { new { HostIp = "127.0.0.1", HostPort = "45123" } },
                             ["5902/tcp"] = new[] { new { HostIp = "127.0.0.1", HostPort = DaemonPort.ToString() } },

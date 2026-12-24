@@ -195,7 +195,7 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Contains("xfdesktop", entrypoint);
             Assert.Contains("xfce4-panel", entrypoint);
             Assert.Contains("thunar mousepad ristretto", dockerfile);
-            Assert.Contains("\"imageVersion\":\"14\"", dockerfile);
+            Assert.Contains("\"imageVersion\":\"15\"", dockerfile);
             // v14: klive-computerd — the in-container control plane (exec, input, screenshots) that
             // takes docker exec off every hot path.
             Assert.Contains("\"computerd\"", dockerfile);

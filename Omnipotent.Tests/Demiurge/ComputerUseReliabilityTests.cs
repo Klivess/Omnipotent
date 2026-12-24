@@ -827,7 +827,7 @@ namespace Omnipotent.Tests.Demiurge
 
         /// <summary>A minimal RFB 3.8 server: answers every update request with a 320x200 frame and
         /// records the pointer and key events the adapter sends.</summary>
-        private sealed class FakeRfbServer : IAsyncDisposable
+        internal sealed class FakeRfbServer : IAsyncDisposable
         {
             public record PointerEvent(int Buttons, int X, int Y);
             public record KeyEvent(bool Down, uint Keysym);

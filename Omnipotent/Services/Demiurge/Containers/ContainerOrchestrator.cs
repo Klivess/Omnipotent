@@ -128,10 +128,16 @@ namespace Omnipotent.Services.Demiurge.Containers
 
         /// <summary>
         /// Budget for one desktop-control exec (launch/focus a window). Generous against commands
-        /// that finish in milliseconds, because Chromium's first launch on a cold profile is the
-        /// slow one — but finite, which is the entire point.
+        /// that finish in milliseconds — but finite, which is the entire point.
         /// </summary>
         private static readonly TimeSpan DesktopControlTimeout = TimeSpan.FromSeconds(60);
+        /// <summary>The same for opening the browser, which took 37 to 50 seconds on the loaded server.
+        /// <see cref="BrowserLaunchScript"/> ends by itself a quarter of a minute before it.</summary>
+        internal static readonly TimeSpan BrowserLaunchTimeout = TimeSpan.FromSeconds(120);
+        /// <summary>What docker exec may still take of <paramref name="limit"/> once the control program has spent
+        /// some of it without an answer: the rest, and never less than any other command gets.</summary>
+        internal static TimeSpan FallbackLimit(TimeSpan limit, TimeSpan spent) =>
+            limit - spent > DesktopControlTimeout ? limit - spent : DesktopControlTimeout;
 
         private async Task<DockerClient> GetClientAsync(CancellationToken ct = default)
         {
@@ -332,6 +338,8 @@ namespace Omnipotent.Services.Demiurge.Containers
                 _ => throw new InvalidOperationException("Invalid isolated desktop-control command."),
             };
 
+            TimeSpan limit = command == ContainerDesktopControlCommand.LaunchBrowser ? BrowserLaunchTimeout : DesktopControlTimeout;
+
             // The in-container daemon first: no Docker daemon on the path of a browser launch, which
             // every navigation, physical click and challenge solve performs. The browser supervisor and
             // the focus commands are idempotent, so any daemon failure may fall through to docker exec;
@@ -340,8 +348,9 @@ namespace Omnipotent.Services.Demiurge.Containers
             bool idempotentControl = command is ContainerDesktopControlCommand.LaunchBrowser
                 or ContainerDesktopControlCommand.FocusBrowser or ContainerDesktopControlCommand.FocusTerminal
                 or ContainerDesktopControlCommand.FocusWindow;
+            var tried = System.Diagnostics.Stopwatch.StartNew();
             var served = await TryDaemonExecAsync(containerID, null, cmd.ToArray(), "/home/agent",
-                (int)DesktopControlTimeout.TotalSeconds, idempotentControl, ct);
+                (int)limit.TotalSeconds, idempotentControl, ct);
             if (served != null)
             {
                 if (served.ExitCode != 0)
@@ -373,7 +382,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                     throw new InvalidOperationException($"Desktop control command failed (exit {inspected.ExitCode}): {(stderr + stdout).Trim()}");
                 NoteLaunch(stdout);
                 return true;
-            }, DesktopControlTimeout, $"desktop control '{command}'", ct);
+            }, FallbackLimit(limit, tried.Elapsed), $"desktop control '{command}'", ct);
             }
             catch (Exception ex) when (browserGate != null && !ct.IsCancellationRequested)
             {
@@ -425,7 +434,38 @@ namespace Omnipotent.Services.Demiurge.Containers
             if [ -r /tmp/desktop-session.env ]; then . /tmp/desktop-session.env; fi
             url="${1:-}"
             cdp_up() { python3 -c 'import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open("http://127.0.0.1:9222/json/version", timeout=1).read()' >/dev/null 2>&1; }
-            wait_cdp() { for i in $(seq 1 60); do cdp_up && return 0; sleep 0.25; done; return 1; }
+            # Waits for the debugger for at most $1 seconds, and only while a Chromium lives, or the process $2
+            # that is about to become one. One program does all the looking: a new Python for every look competed
+            # with the starting browser for the processor. After 40 seconds a visible window ends the wait too:
+            # such a browser can be used by eye, and its debugger may never answer.
+            wait_cdp() {
+              python3 - "$1" "${2:-}" <<'WAIT'
+            import glob, http.client, subprocess, sys, time
+            limit, launched = float(sys.argv[1]), sys.argv[2]
+            def look(path):
+                try:
+                    with open(path, errors='replace') as handle: stat = handle.read()
+                except OSError: return '', 'Z'
+                return stat[stat.find('(') + 1:stat.rfind(')')], stat[stat.rfind(')') + 2:][:1]
+            def alive():
+                if launched and look('/proc/%s/stat' % launched)[1] != 'Z': return True
+                return any(name == 'chromium' and state != 'Z' for name, state in map(look, glob.glob('/proc/[0-9]*/stat')))
+            def visible():
+                try: return 'chromium' in subprocess.run(['wmctrl', '-lx'], capture_output=True, text=True, timeout=5).stdout.lower()
+                except Exception: return False
+            began = time.monotonic()
+            while True:
+                debugger = http.client.HTTPConnection('127.0.0.1', 9222, timeout=2)
+                try:
+                    debugger.request('GET', '/json/version')
+                    if debugger.getresponse().status == 200: sys.exit(0)
+                except (OSError, http.client.HTTPException): pass
+                finally: debugger.close()
+                waited = time.monotonic() - began
+                if waited >= limit or not alive() or waited >= 40 and visible(): sys.exit(1)
+                time.sleep(0.25 if waited < 10 else 1)
+            WAIT
+            }
             # Reuse the tab that is already in front instead of stacking a new one per navigation.
             # Chromium's only HTTP navigation endpoint (/json/new) always creates a tab, which is how
             # a desktop ended up with 15+ of them and agents started acting on stale pages. The
@@ -440,22 +480,27 @@ namespace Omnipotent.Services.Demiurge.Containers
               python3 -c 'import sys,urllib.parse,urllib.request; u="http://127.0.0.1:9222/json/new?"+urllib.parse.quote(sys.argv[1],safe=""); urllib.request.build_opener(urllib.request.ProxyHandler({})).open(urllib.request.Request(u,method="PUT"),timeout=3).read()' "$url"
             }
             focus_browser() { wmctrl -a Chromium >/dev/null 2>&1 || true; wmctrl -r Chromium -b add,maximized_vert,maximized_horz >/dev/null 2>&1 || true; }
+            # A Chromium that has exited can stay in the process table as a zombie (state Z) that holds no file
+            # and no lock. Any other state, D included, still owns the profile.
+            chromium_states() { ps -C chromium -o stat= 2>/dev/null | grep -v '^Z'; }
+            chromium_alive() { [ -n "$(chromium_states)" ]; }
             browser_visible() { wmctrl -lx 2>/dev/null | grep -qi 'chromium'; }
             if cdp_up; then open_url; focus_browser; exit 0; fi
-            if pgrep -x chromium >/dev/null 2>&1; then
-              if wait_cdp; then open_url; focus_browser; exit 0; fi
+            if chromium_alive; then
+              if wait_cdp 45; then open_url; focus_browser; exit 0; fi
             fi
             # A browser left by an older launcher may not have CDP enabled but can still own this
             # profile. There is exactly one browser per desktop container, so stop every local
             # Chromium before repairing singleton markers and performing the supervised start.
             pkill -x chromium >/dev/null 2>&1 || true
-            for i in $(seq 1 20); do pgrep -x chromium >/dev/null 2>&1 || break; sleep 0.25; done
-            if pgrep -x chromium >/dev/null 2>&1; then
+            for i in $(seq 1 20); do chromium_alive || break; sleep 0.25; done
+            if chromium_alive; then
               pkill -KILL -x chromium >/dev/null 2>&1 || true
-              for i in $(seq 1 20); do pgrep -x chromium >/dev/null 2>&1 || break; sleep 0.25; done
+              for i in $(seq 1 20); do chromium_alive || break; sleep 0.25; done
             fi
-            if pgrep -x chromium >/dev/null 2>&1; then
-              echo 'Chromium still owns the profile after TERM/KILL; singleton markers were not removed.' >&2
+            left=$(chromium_states | tr -s ' \n' ' ')
+            if [ -n "$left" ]; then
+              echo "Chromium still owns the profile after TERM/KILL (process state: ${left% }); singleton markers were not removed." >&2
               exit 1
             fi
             # Chromium inherits fd 9, keeping this lock for the browser's lifetime. A replacement
@@ -536,12 +581,14 @@ namespace Omnipotent.Services.Demiurge.Containers
               "--lang=${OMNIPOTENT_BROWSER_LANG:-en-US}" --start-maximized \
               --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 "--remote-allow-origins=*" \
               --user-data-dir="$OMNIPOTENT_BROWSER_PROFILE")
+            # In a session of its own, so that the limit on this script cannot end the browser with it.
             if [ -n "$url" ]; then
-              nohup chromium "${common_args[@]}" "${fp_args[@]}" "$url" >/tmp/chromium.log 2>&1 </dev/null &
+              setsid nohup chromium "${common_args[@]}" "${fp_args[@]}" "$url" >/tmp/chromium.log 2>&1 </dev/null &
             else
-              nohup chromium "${common_args[@]}" "${fp_args[@]}" >/tmp/chromium.log 2>&1 </dev/null &
+              setsid nohup chromium "${common_args[@]}" "${fp_args[@]}" >/tmp/chromium.log 2>&1 </dev/null &
             fi
-            if wait_cdp; then focus_browser; echo browser-started; exit 0; fi
+            # Whatever went before, the wait ends 105 seconds after this script began, inside its limit of 120.
+            if wait_cdp "$((105 - SECONDS))" "$!"; then focus_browser; echo browser-started; exit 0; fi
             if browser_visible; then
               echo 'Chromium is visible but its optional CDP endpoint is unavailable; visual control remains usable.' >>/tmp/chromium.log
               focus_browser; echo browser-started
@@ -551,6 +598,10 @@ namespace Omnipotent.Services.Demiurge.Containers
             tail -n 20 /tmp/chromium.log >&2 || true
             exit 1
             """;
+
+        /// <summary>Shell condition: a Chromium runs in this computer. One that has ended but is still in the
+        /// process table (state Z) does not count, as in <see cref="BrowserLaunchScript"/>.</summary>
+        internal const string ChromiumAlive = "ps -C chromium -o stat= 2>/dev/null | grep -qv '^Z'";
 
         // C# raw strings retain their source file's physical line endings. This repository is
         // commonly checked out as CRLF on Windows, while the script executes inside Linux. Strip
@@ -1421,7 +1472,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 // Docker Desktop's WSL2 backend often returns from StartContainerAsync before the
                 // ephemeral host port is wired into the port proxy, so a single inspect races and
                 // sees no binding. Poll until Docker reports it (usually well under a second).
-                int hostPort = await WaitForHostPortAsync(docker, create.ID, ct)
+                int hostPort = await WaitForHostPortAsync(docker, create.ID, ScreenPortBudget, ct)
                     ?? throw new InvalidOperationException(
                         $"Container {create.ID[..12]} started but no host port was bound for VNC after waiting " +
                         $"(container state: {await DescribeStateAsync(docker, create.ID, ct)}).");
@@ -1505,16 +1556,50 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// has taken 81 seconds on the loaded server; giving up at 45 left it running with nobody knowing.</summary>
         internal static readonly TimeSpan ResumeBudget = TimeSpan.FromMinutes(4);
 
+        /// <summary>How long Docker may take to publish the screen port of a computer it has just started.</summary>
+        internal TimeSpan ScreenPortBudget { get; set; } = TimeSpan.FromSeconds(40);
+        /// <summary>The same for one that was already running, where the port should have been there.</summary>
+        internal TimeSpan RunningPortBudget { get; set; } = TimeSpan.FromSeconds(5);
+        /// <summary>A computer up for less than this may still be getting its ports from a start its caller gave up on.</summary>
+        internal static readonly TimeSpan PortsSettleWithin = TimeSpan.FromSeconds(60);
+
+        /// <summary>
+        /// Whether a computer should be stopped before it is started: it is recorded as asleep yet has run for a
+        /// while, so nothing can be using it. One that is awake is in use and is never stopped here, and neither is
+        /// one whose start time is unknown.
+        /// </summary>
+        internal static bool MayRestartUnreachable(bool suspended, string? startedAt, DateTimeOffset now) =>
+            suspended && DateTimeOffset.TryParse(startedAt, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AssumeUniversal, out var started) && now - started > PortsSettleWithin;
+
+        /// <summary>
+        /// Wakes a computer. One that Docker runs without a screen port used to be waited for and given up on at
+        /// every try, for ever; it is stopped and started again, once per call. The caller holds the owner's
+        /// provisioning gate.
+        /// </summary>
         public async Task ResumeContainerAsync(DesktopContainerRecord record, CancellationToken ct = default)
         {
             await WithDeadlineAsync(async token =>
             {
                 var docker = await GetClientAsync(token);
                 var inspect = await docker.Containers.InspectContainerAsync(record.ContainerID, token);
+                StewardTimingRun.Mark("inspect container", ignoreBelowMs: 20);
+                bool unreachable = inspect.State.Running && ResolveHostPort(inspect) == null
+                    && MayRestartUnreachable(record.Suspended, inspect.State.StartedAt, DateTimeOffset.UtcNow)
+                    && await WaitForHostPortAsync(docker, record.ContainerID, RunningPortBudget, token) == null;
+                if (unreachable)
+                {
+                    log($"Computer {ShortID(record.ContainerID)} runs but has no screen port, so it is stopped and started again. Before: {DescribeWiring(inspect)}.");
+                    await docker.Containers.StopContainerAsync(record.ContainerID, new ContainerStopParameters { WaitBeforeKillSeconds = 15 }, token);
+                    StewardTimingRun.Mark("stopping it, no screen port");
+                    inspect = await docker.Containers.InspectContainerAsync(record.ContainerID, token);
+                }
                 if (!inspect.State.Running)
                 {
                     await TryMoveToDesktopNetworkAsync(docker, record.ContainerID, token);
+                    StewardTimingRun.Mark("network check", ignoreBelowMs: 20);
                     await AlignLimitsAsync(docker, record.ContainerID, inspect, token);
+                    StewardTimingRun.Mark("limits check", ignoreBelowMs: 20);
                     if (CurrentScripts() is { } current && current.Hash != record.ScriptsHash)
                     {
                         try { record.ScriptsHash = await DeliverScriptsAsync(record.ContainerID, current, token) ?? ""; }
@@ -1525,9 +1610,15 @@ namespace Omnipotent.Services.Demiurge.Containers
                         StewardTimingRun.Mark("updating its scripts", ignoreBelowMs: 100);
                     }
                     await docker.Containers.StartContainerAsync(record.ContainerID, new ContainerStartParameters(), token);
+                    StewardTimingRun.Mark("start container");
                 }
-                StewardTimingRun.Mark("start container");
-                await ReadPortsAsync(docker, record, token);
+                try { await ReadPortsAsync(docker, record, ScreenPortBudget, token); }
+                finally
+                {
+                    if (unreachable)
+                        try { log($"Computer {ShortID(record.ContainerID)} after that restart: {DescribeWiring(await docker.Containers.InspectContainerAsync(record.ContainerID, token))}."); }
+                        catch (Exception ex) { log($"Computer {ShortID(record.ContainerID)} could not be looked at after that restart: {ex.Message}"); }
+                }
                 StewardTimingRun.Mark("network ports");
                 record.LastUsedAt = DateTime.UtcNow;
                 registry.Update(record);
@@ -1535,10 +1626,20 @@ namespace Omnipotent.Services.Demiurge.Containers
             }, ResumeBudget, "waking the computer", ct);
         }
 
-        /// <summary>Takes a running container's current ports into its record, which makes it awake.</summary>
-        private async Task ReadPortsAsync(DockerClient docker, DesktopContainerRecord record, CancellationToken ct)
+        /// <summary>A container's networks and published ports, for the log.</summary>
+        private static string DescribeWiring(ContainerInspectResponse inspect)
         {
-            int port = await WaitForHostPortAsync(docker, record.ContainerID, ct)
+            string networks = string.Join(", ", inspect.NetworkSettings?.Networks?.Select(n =>
+                $"{n.Key} {(string.IsNullOrEmpty(n.Value?.IPAddress) ? "without an address" : n.Value.IPAddress)}") ?? Array.Empty<string>());
+            string ports = string.Join(", ", inspect.NetworkSettings?.Ports?.Select(p =>
+                $"{p.Key} {(p.Value is { Count: > 0 } ? "on " + p.Value[0].HostPort : "unpublished")}") ?? Array.Empty<string>());
+            return $"{inspect.State?.Status ?? "unknown"} since {inspect.State?.StartedAt ?? "?"}, networks: {(networks.Length == 0 ? "none" : networks)}, ports: {(ports.Length == 0 ? "none" : ports)}";
+        }
+
+        /// <summary>Takes a running container's current ports into its record, which makes it awake.</summary>
+        private async Task ReadPortsAsync(DockerClient docker, DesktopContainerRecord record, TimeSpan budget, CancellationToken ct)
+        {
+            int port = await WaitForHostPortAsync(docker, record.ContainerID, budget, ct)
                 ?? throw new InvalidOperationException($"The computer has no screen port (container state: {await DescribeStateAsync(docker, record.ContainerID, ct)}).");
             var inspect = await docker.Containers.InspectContainerAsync(record.ContainerID, ct);
             record.VncHostPort = port;
@@ -1595,7 +1696,8 @@ namespace Omnipotent.Services.Demiurge.Containers
                     {
                         await WithDeadlineAsync(async token =>
                         {
-                            await ReadPortsAsync(await GetClientAsync(token), record, token);
+                            // One look: this runs every minute, so a port that is late is picked up next time.
+                            await ReadPortsAsync(await GetClientAsync(token), record, TimeSpan.Zero, token);
                             return true;
                         }, LookupBudget, "reading a computer's ports", ct);
                         record.LastUsedAt = DateTime.UtcNow; // from here it goes to sleep again like any other
@@ -1720,7 +1822,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 await WithDeadlineAsync(async token =>
                 {
                     await docker.Containers.StartContainerAsync(replacementID, new ContainerStartParameters(), token);
-                    int port = await WaitForHostPortAsync(docker, replacementID, token)
+                    int port = await WaitForHostPortAsync(docker, replacementID, ScreenPortBudget, token)
                         ?? throw new InvalidOperationException($"the replacement exited ({await DescribeStateAsync(docker, replacementID, token)})");
                     while (!await AnswersVncAsync(port, token)) await Task.Delay(500, token);
                     return true;
@@ -2150,12 +2252,13 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// <summary>
         /// Polls the container's inspect until Docker reports the ephemeral VNC host-port binding,
         /// working around the WSL2 backend race where StartContainerAsync returns early. Returns
-        /// null if the binding never appears within the window, or if the container exits first.
+        /// null if the binding does not appear within <paramref name="budget"/> (none looks once), or if the
+        /// container exits first.
         /// </summary>
-        private static async Task<int?> WaitForHostPortAsync(DockerClient docker, string containerID, CancellationToken ct)
+        private static async Task<int?> WaitForHostPortAsync(DockerClient docker, string containerID, TimeSpan budget, CancellationToken ct)
         {
             var waited = System.Diagnostics.Stopwatch.StartNew();
-            while (waited.Elapsed < TimeSpan.FromSeconds(40))
+            while (true)
             {
                 var inspect = await docker.Containers.InspectContainerAsync(containerID, ct);
                 int? port = ResolveHostPort(inspect);
@@ -2165,9 +2268,9 @@ namespace Omnipotent.Services.Demiurge.Containers
                 if (inspect.State is { Running: false, Restarting: false })
                     return null;
 
+                if (waited.Elapsed >= budget) return null;
                 await Task.Delay(waited.Elapsed < TimeSpan.FromSeconds(5) ? 250 : 1000, ct);
             }
-            return null;
         }
 
         /// <summary>How a container that no longer runs ended ("exited, exit 1"), or null when it runs or

@@ -138,5 +138,16 @@ if [ -s /etc/klive-vnc.passwd ] && [ -r /etc/klive-vnc.passwd ]; then
     VNC_AUTH=(-passwdfile read:/etc/klive-vnc.passwd)
 fi
 
-exec x11vnc -display :1 -rfbport 5901 -shared -forever "${VNC_AUTH[@]}" -noxdamage \
-    -wait 10 -defer 10 -xkb -repeat -ncache 0 -o /tmp/x11vnc.log
+# Bash stays process 1. It collects every process whose parent is gone; x11vnc in its place collected
+# none, so a browser that had exited stayed in the process table and looked alive until the computer
+# was stopped. The computer still ends with x11vnc, with its exit code, and a stop is passed on to it.
+x11vnc -display :1 -rfbport 5901 -shared -forever "${VNC_AUTH[@]}" -noxdamage \
+    -wait 10 -defer 10 -xkb -repeat -ncache 0 -o /tmp/x11vnc.log &
+VNC_PID=$!
+trap 'interrupted=1; kill -TERM "$VNC_PID" 2>/dev/null' TERM INT
+while :; do
+    interrupted=""
+    wait "$VNC_PID"
+    code=$?
+    [ -n "$interrupted" ] || exit "$code"   # a signal ends the wait early, before x11vnc has ended
+done
