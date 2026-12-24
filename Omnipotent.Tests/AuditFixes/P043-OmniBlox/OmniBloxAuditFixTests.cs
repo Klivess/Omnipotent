@@ -177,7 +177,7 @@ namespace Omnipotent.Tests.AuditFixes.P043_OmniBlox
         private sealed class FailingLlm : IOmniBloxLlm
         {
             public int Sessions;
-            public Task<(bool Ok, string? Reason)> CheckAvailableAsync(CancellationToken ct) => Task.FromResult((true, (string?)null));
+            public Task<(bool Ok, string? Reason)> CheckAvailableAsync(CancellationToken ct, Omnipotent.Services.KliveLLM.LlmCaller? lane = null) => Task.FromResult((true, (string?)null));
             public bool HasSpareCapacity() => true;
             public TimeSpan PrefixLifetime => TimeSpan.FromMinutes(5);
             public void StartSession(string sessionId, string systemPrompt) => Sessions++;

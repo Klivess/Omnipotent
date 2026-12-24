@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Text;
 using Omnipotent.Service_Manager;
 using Omnipotent.Services.KliveLLM;
+using Omnipotent.Services.OmniBlox.Agents;
 using Omnipotent.Services.OmniTumblr.Engine;
 using Xunit;
 using LlmService = Omnipotent.Services.KliveLLM.KliveLLM;
@@ -100,6 +101,23 @@ namespace Omnipotent.Tests.KliveLLM
             Assert.Null(await model.RefusalAsync(CancellationToken.None));
 
             Assert.Null(await new KliveLlmCaptionModel(() => null).RefusalAsync(CancellationToken.None));
+        }
+
+        [Theory]
+        [InlineData("OmniBlox/labeller", true, false)]
+        [InlineData("OmniBlox/agents", false, true)]
+        public async Task OmniBlox_AsksAboutTheLaneItIsGiven_AndTheAgentsOtherwise(string paused, bool agentsOk, bool labellerOk)
+        {
+            var doc = new LlmRoutingDocument();
+            doc.Services["OmniBlox"] = new LlmRoutePolicy { Router = "alpha" };
+            doc.Lanes[paused] = new LlmRoutePolicy { Paused = true, PausedReason = "maintenance" };
+            var service = Service(doc);
+            var bridge = new KliveLlmBridge(() => service);
+
+            Assert.Equal(agentsOk, (await bridge.CheckAvailableAsync(CancellationToken.None)).Ok);
+            var (ok, reason) = await bridge.CheckAvailableAsync(CancellationToken.None, LlmConsumerCatalog.Callers.OmniBloxLabeller);
+            Assert.Equal(labellerOk, ok);
+            if (!ok) Assert.Contains("maintenance", reason);
         }
     }
 }

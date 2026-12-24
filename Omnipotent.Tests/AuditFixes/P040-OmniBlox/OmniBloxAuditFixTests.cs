@@ -415,7 +415,7 @@ namespace Omnipotent.Tests.AuditFixes.P040_OmniBlox
             public Func<string, LlmTurn>? Answer { get; init; }
             public List<string> UserTexts { get; } = new();
             public TimeSpan PrefixLifetime => TimeSpan.FromMinutes(5);
-            public Task<(bool Ok, string? Reason)> CheckAvailableAsync(CancellationToken ct) => Task.FromResult((true, (string?)null));
+            public Task<(bool Ok, string? Reason)> CheckAvailableAsync(CancellationToken ct, Omnipotent.Services.KliveLLM.LlmCaller? lane = null) => Task.FromResult((true, (string?)null));
             public bool HasSpareCapacity() => true;
             public void StartSession(string sessionId, string systemPrompt) { }
             public void AppendUser(string sessionId, string text, IReadOnlyList<byte[]>? images = null) { }

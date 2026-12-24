@@ -98,7 +98,7 @@ namespace Omnipotent.Tests.OmniBlox
 
         public int Pending(string role) => scripts.TryGetValue(role, out var q) ? q.Count : 0;
 
-        public Task<(bool Ok, string? Reason)> CheckAvailableAsync(CancellationToken ct) =>
+        public Task<(bool Ok, string? Reason)> CheckAvailableAsync(CancellationToken ct, Omnipotent.Services.KliveLLM.LlmCaller? lane = null) =>
             Task.FromResult(Available ? (true, (string?)null) : (false, "AIRouter is not the active provider (test)"));
 
         public bool HasSpareCapacity() => true;
