@@ -205,23 +205,28 @@ def check_token(headers):
 
 # ── probes (no subprocess on the health path) ─────────────────────────────────────────────────
 
-def process_table():
+def process_table(root="/proc"):
     """{comm: [pid, …]} from /proc. Health must stay cheap enough to poll every few seconds, so it
-    reads the kernel's own table instead of spawning pgrep once per component."""
+    reads the kernel's own table instead of spawning pgrep once per component. A zombie (state Z) has
+    ended and holds nothing, so it does not count; any other state, D included, does."""
     table = {}
     if not LINUX:
         return table
     try:
-        entries = os.listdir("/proc")
+        entries = os.listdir(root)
     except OSError:
         return table
     for entry in entries:
         if not entry.isdigit():
             continue
         try:
-            with open("/proc/%s/comm" % entry, "r") as handle:
-                comm = handle.read().strip()
+            with open("%s/%s/stat" % (root, entry), "r") as handle:
+                stat = handle.read()
         except OSError:
+            continue
+        # "pid (name) state …": the name may itself hold spaces and brackets.
+        comm, _, rest = stat.partition("(")[2].rpartition(")")
+        if not comm or rest.split()[:1] == ["Z"]:
             continue
         table.setdefault(comm, []).append(int(entry))
     return table

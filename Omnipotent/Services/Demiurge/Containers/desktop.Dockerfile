@@ -79,7 +79,7 @@ RUN curl --fail --location --retry 3 \
 # tool. Bump "imageVersion" whenever the baked capability set changes so the staleness check and
 # the readiness summary stay meaningful.
 RUN printf '%s\n' \
-    '{"imageVersion":"14","capabilities":["computerd","computerd-exec","computerd-input","computerd-screenshot","display","desktop-shell","panel","window-manager","chromium","firefox","browser-inspect","structured-browser-actions","browser-upload","tab-hygiene","native-dialog-detect","verified-text-entry","overlay-dismissal","challenge-solving","free-captcha-extension","python3","ffmpeg","human-fonts","browser-fingerprint","browser-service","input-receipts","cdp-tool","file-chooser-intercept","klive-cdp"],"display":":1"}' \
+    '{"imageVersion":"15","capabilities":["computerd","computerd-exec","computerd-input","computerd-screenshot","display","desktop-shell","panel","window-manager","chromium","firefox","browser-inspect","structured-browser-actions","browser-upload","tab-hygiene","native-dialog-detect","verified-text-entry","overlay-dismissal","challenge-solving","free-captcha-extension","python3","ffmpeg","human-fonts","browser-fingerprint","browser-service","input-receipts","cdp-tool","file-chooser-intercept","klive-cdp"],"display":":1"}' \
     > /etc/klive-desktop.json && chmod 0444 /etc/klive-desktop.json
 
 USER agent

@@ -440,22 +440,27 @@ namespace Omnipotent.Services.Demiurge.Containers
               python3 -c 'import sys,urllib.parse,urllib.request; u="http://127.0.0.1:9222/json/new?"+urllib.parse.quote(sys.argv[1],safe=""); urllib.request.build_opener(urllib.request.ProxyHandler({})).open(urllib.request.Request(u,method="PUT"),timeout=3).read()' "$url"
             }
             focus_browser() { wmctrl -a Chromium >/dev/null 2>&1 || true; wmctrl -r Chromium -b add,maximized_vert,maximized_horz >/dev/null 2>&1 || true; }
+            # A Chromium that has exited can stay in the process table as a zombie (state Z) that holds no file
+            # and no lock. Any other state, D included, still owns the profile.
+            chromium_states() { ps -C chromium -o stat= 2>/dev/null | grep -v '^Z'; }
+            chromium_alive() { [ -n "$(chromium_states)" ]; }
             browser_visible() { wmctrl -lx 2>/dev/null | grep -qi 'chromium'; }
             if cdp_up; then open_url; focus_browser; exit 0; fi
-            if pgrep -x chromium >/dev/null 2>&1; then
+            if chromium_alive; then
               if wait_cdp; then open_url; focus_browser; exit 0; fi
             fi
             # A browser left by an older launcher may not have CDP enabled but can still own this
             # profile. There is exactly one browser per desktop container, so stop every local
             # Chromium before repairing singleton markers and performing the supervised start.
             pkill -x chromium >/dev/null 2>&1 || true
-            for i in $(seq 1 20); do pgrep -x chromium >/dev/null 2>&1 || break; sleep 0.25; done
-            if pgrep -x chromium >/dev/null 2>&1; then
+            for i in $(seq 1 20); do chromium_alive || break; sleep 0.25; done
+            if chromium_alive; then
               pkill -KILL -x chromium >/dev/null 2>&1 || true
-              for i in $(seq 1 20); do pgrep -x chromium >/dev/null 2>&1 || break; sleep 0.25; done
+              for i in $(seq 1 20); do chromium_alive || break; sleep 0.25; done
             fi
-            if pgrep -x chromium >/dev/null 2>&1; then
-              echo 'Chromium still owns the profile after TERM/KILL; singleton markers were not removed.' >&2
+            left=$(chromium_states | tr -s ' \n' ' ')
+            if [ -n "$left" ]; then
+              echo "Chromium still owns the profile after TERM/KILL (process state: ${left% }); singleton markers were not removed." >&2
               exit 1
             fi
             # Chromium inherits fd 9, keeping this lock for the browser's lifetime. A replacement
@@ -551,6 +556,10 @@ namespace Omnipotent.Services.Demiurge.Containers
             tail -n 20 /tmp/chromium.log >&2 || true
             exit 1
             """;
+
+        /// <summary>Shell condition: a Chromium runs in this computer. One that has ended but is still in the
+        /// process table (state Z) does not count, as in <see cref="BrowserLaunchScript"/>.</summary>
+        internal const string ChromiumAlive = "ps -C chromium -o stat= 2>/dev/null | grep -qv '^Z'";
 
         // C# raw strings retain their source file's physical line endings. This repository is
         // commonly checked out as CRLF on Windows, while the script executes inside Linux. Strip

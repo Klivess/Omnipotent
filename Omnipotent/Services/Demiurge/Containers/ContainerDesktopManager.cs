@@ -713,7 +713,7 @@ namespace Omnipotent.Services.Demiurge.Containers
 
         private const string BrowserReadinessProbeScript =
             "set +e\n" +
-            "echo \"browser-process=$(pgrep -x chromium >/dev/null 2>&1 && echo up || echo down)\"\n" +
+            "echo \"browser-process=$(" + ContainerOrchestrator.ChromiumAlive + " && echo up || echo down)\"\n" +
             "echo \"browser-cdp=$(python3 -c 'import urllib.request; urllib.request.urlopen(\\\"http://127.0.0.1:9222/json/version\\\", timeout=2).read(); print(\\\"up\\\")' 2>/dev/null || echo down)\"\n" +
             "echo \"browser-tabs=$(python3 /usr/local/bin/browser-inspect.py tabs 1 0 >/dev/null 2>&1 && echo up || echo down)\"\n" +
             "printf 'chromium-log='\n" +
@@ -1320,7 +1320,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 {
                     if (record.Suspended) await ResumeDesktopAsync(record.ContainerID, ct);
                     await orchestrator.ExecuteDesktopShellAsync(record.ContainerID,
-                        "pkill -x chromium >/dev/null 2>&1; for i in $(seq 1 20); do pgrep -x chromium >/dev/null || break; sleep 0.25; done; " +
+                        "pkill -x chromium >/dev/null 2>&1; for i in $(seq 1 20); do " + ContainerOrchestrator.ChromiumAlive + " || break; sleep 0.25; done; " +
                         "pkill -KILL -x chromium >/dev/null 2>&1; true", "/home/agent", 20, idempotent: true, ct);
                     await orchestrator.ExecuteDesktopControlAsync(record.ContainerID, ContainerDesktopControlCommand.LaunchBrowser, null, ct);
                     log($"Desktop {id12}: browser restarted on request.");
@@ -1496,7 +1496,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             const string stopBrowser =
                 "set +e\n" +
                 "pkill -x chromium >/dev/null 2>&1 || true\n" +
-                "for i in $(seq 1 40); do pgrep -x chromium >/dev/null 2>&1 || exit 0; sleep 0.25; done\n" +
+                "for i in $(seq 1 40); do " + ContainerOrchestrator.ChromiumAlive + " || exit 0; sleep 0.25; done\n" +
                 "echo 'Chromium did not exit before the session handoff.' >&2\n" +
                 "exit 1\n";
             var result = await orchestrator.ExecuteDesktopShellAsync(containerID, stopBrowser, "/home/agent", 20, ct);

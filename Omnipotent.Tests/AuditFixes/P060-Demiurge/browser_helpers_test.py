@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import sys
+import tempfile
 import types
 import unittest
 import unittest.mock
@@ -223,6 +224,29 @@ class Watchdog(unittest.TestCase):
         for _ in range(service.WATCHDOG_HUNG_CHECKS):
             watch.tick()
         self.assertEqual([4242], self.killed)
+
+
+class ProcessTable(unittest.TestCase):
+    def table(self, **stats):
+        with tempfile.TemporaryDirectory() as root:
+            for pid, stat in stats.items():
+                os.mkdir(os.path.join(root, pid[1:]))
+                with open(os.path.join(root, pid[1:], "stat"), "w") as handle:
+                    handle.write(stat)
+            os.mkdir(os.path.join(root, "77"))   # ended between the listing and the read
+            os.mkdir(os.path.join(root, "sys"))
+            with unittest.mock.patch.object(service, "LINUX", True):
+                return service.process_table(root)
+
+    def test_a_zombie_is_no_running_browser(self):
+        self.assertEqual({"x11vnc": [7]}, self.table(p7="7 (x11vnc) S 1 7 7", p8="8 (chromium) Z 1 8 8", p9="9 (chromium) Z 1 8 8"))
+
+    def test_any_other_state_still_counts(self):
+        table = self.table(p1="1 (bash) S 0 1 1", p5="5 (chromium) D 1 5 5", p6="6 (chromium) R 5 5 5", p8="8 (chromium) Z 1 8 8")
+        self.assertEqual([5, 6], sorted(table["chromium"]))
+
+    def test_names_with_spaces_and_brackets(self):
+        self.assertEqual({"a (b) Z": [4], "Web Content": [5]}, self.table(p4="4 (a (b) Z) S 1", p5="5 (Web Content) S 1"))
 
 
 if __name__ == "__main__":
