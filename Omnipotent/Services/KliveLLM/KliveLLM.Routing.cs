@@ -450,16 +450,36 @@ public partial class KliveLLM
     /// Can <paramref name="caller"/> make model calls right now, and if not, why? Used by services that
     /// refuse to start work they could not finish (OmniBlox never spends per token).
     /// </summary>
-    public async Task<(bool Ok, string? Reason)> CheckRouteAsync(LlmCaller caller)
+    /// <param name="toolSession">Answer for a tool-session call as <see cref="PlanCallAsync"/> plans one: the local model
+    /// cannot serve it, and a first router that cannot be configured is no refusal while a fallback can be.</param>
+    public async Task<(bool Ok, string? Reason)> CheckRouteAsync(LlmCaller caller, bool toolSession = false)
     {
         var decision = await ResolveRouteAsync(caller);
         if (decision.IsBlocked) return (false, decision.BlockReason);
         try
         {
-            if (decision.Primary is { IsLocal: false } router) await BuildRouterConfigurationAsync(router, decision);
+            if (decision.Primary is { } router && (toolSession || !router.IsLocal)) await BuildRouterConfigurationAsync(router, decision);
         }
-        catch (InvalidOperationException ex) { return (false, ex.Message); }
+        catch (InvalidOperationException ex)
+        {
+            if (toolSession && await AnyFallbackConfiguredAsync(decision)) return (true, null);
+            return (false, ex.Message);
+        }
         return (true, null);
+    }
+
+    private async Task<bool> AnyFallbackConfiguredAsync(LlmRouteDecision decision)
+    {
+        foreach (var fallback in decision.Fallbacks.Where(f => !f.Router.IsLocal))
+        {
+            try
+            {
+                await BuildRouterConfigurationAsync(fallback.Router, decision);
+                return true;
+            }
+            catch (InvalidOperationException) { }
+        }
+        return false;
     }
 
     /// <summary>The router a caller's calls go to now (for display and per-service decisions).</summary>

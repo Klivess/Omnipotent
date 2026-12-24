@@ -32,6 +32,8 @@ namespace Omnipotent.Services.OmniTumblr.Engine
     public interface ICaptionModel
     {
         Task<bool> IsAvailableAsync(CancellationToken ct);
+        /// <summary>Why KliveLLM would refuse every caption call now (paused, over budget, no usable router); null when it would not, or cannot say.</summary>
+        Task<string?> RefusalAsync(CancellationToken ct) => Task.FromResult<string?>(null);
         Task<bool> SupportsImagesAsync(string? model, CancellationToken ct);
         Task<CaptionModelReply> CompleteAsync(string systemPrompt, string userPrompt, IReadOnlyList<byte[]> jpegImages, string? model, ReplyBudget budget, CancellationToken ct);
     }
@@ -47,6 +49,18 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         public KliveLlmCaptionModel(Func<KliveLlmService?> resolve) => this.resolve = resolve;
 
         public Task<bool> IsAvailableAsync(CancellationToken ct) => Task.FromResult(resolve() is { } llm && llm.IsServiceActive());
+
+        public async Task<string?> RefusalAsync(CancellationToken ct)
+        {
+            if (resolve() is not { } llm || !llm.IsServiceActive()) return null;
+            try
+            {
+                var (ok, reason) = await llm.CheckRouteAsync(Omnipotent.Services.KliveLLM.LlmConsumerCatalog.Callers.OmniTumblrCaptions, toolSession: true).WaitAsync(ct);
+                return ok ? null : reason ?? "Refused by the KliveLLM routing policy.";
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch { return null; } // the check failing says nothing about the route: let the call find out
+        }
 
         public async Task<bool> SupportsImagesAsync(string? model, CancellationToken ct)
         {
@@ -138,6 +152,19 @@ namespace Omnipotent.Services.OmniTumblr.Engine
 
         public Task<bool> IsAvailableAsync(CancellationToken ct) => model.IsAvailableAsync(ct);
 
+        /// <summary>The OmniSetting OmniTumblr_StopWhenModelRefused: off, a refused call is tried three times like any other failure, after the frames are cut.</summary>
+        public Func<bool> StopWhenRefused { get; set; } = () => true;
+
+        /// <summary>The wait between tries (tests pass one that does not wait).</summary>
+        internal Func<TimeSpan, CancellationToken, Task> Wait { get; set; } = Task.Delay;
+
+        /// <summary>
+        /// The failure an AI caption would end in because KliveLLM refuses the call, or null. Ask before cutting frames,
+        /// and record it as any other caption failure, so that the retry time and the fallback still apply.
+        /// </summary>
+        public async Task<string?> RefusalAsync(CancellationToken ct) =>
+            StopWhenRefused() && await model.RefusalAsync(ct) is string reason ? "AI caption failed: " + reason : null;
+
         public async Task<CaptionResult> GenerateAiAsync(CaptionRequest request, CancellationToken ct)
         {
             var settings = request.Settings;
@@ -199,6 +226,11 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 {
                     throw;
                 }
+                catch (Exception ex) when (StopWhenRefused() && Omnipotent.Services.KliveLLM.RemoteLLMException.IsRefusal(ex))
+                {
+                    last = ex;
+                    break;
+                }
                 catch (Exception ex) when (vision && LooksLikeImageRejection(ex))
                 {
                     // The model (or its provider) refused image input: carry on text-only.
@@ -211,7 +243,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                     last = ex;
                     // Some models refuse to have their thinking switched off.
                     if (budget.Thinking == "off") budget = budget with { Thinking = "low" };
-                    if (attempt < 3) await Task.Delay(TimeSpan.FromSeconds(2 * attempt), ct);
+                    if (attempt < 3) await Wait(TimeSpan.FromSeconds(2 * attempt), ct);
                 }
             }
             if (withoutTags != null) return withoutTags;

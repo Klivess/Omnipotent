@@ -193,9 +193,12 @@ namespace Omnipotent.Tests.OmniTumblr
         public Func<int, bool> CutsOff { get; set; } = _ => false;
         public bool Images { get; set; } = true;
         public bool Available { get; set; } = true;
+        /// <summary>Set, KliveLLM's routing refuses every call with this reason, and says so when asked beforehand.</summary>
+        public string? Refusal { get; set; }
         public string Default { get; set; } = "{\"caption\": \"when the build finally passes\", \"tags\": [\"Programming\", \"#relatable\"], \"alt_text\": \"A cat at a keyboard.\"}";
 
         public Task<bool> IsAvailableAsync(CancellationToken ct) => Task.FromResult(Available);
+        public Task<string?> RefusalAsync(CancellationToken ct) => Task.FromResult(Refusal);
         public Task<bool> SupportsImagesAsync(string? model, CancellationToken ct) => Task.FromResult(Images);
 
         public Task<CaptionModelReply> CompleteAsync(string systemPrompt, string userPrompt, IReadOnlyList<byte[]> jpegImages, string? model, ReplyBudget budget, CancellationToken ct)
@@ -207,6 +210,8 @@ namespace Omnipotent.Tests.OmniTumblr
                 Budgets.Add(budget);
                 call = Calls.Count;
             }
+            if (Refusal != null)
+                throw new Omnipotent.Services.KliveLLM.RemoteLLMException(Omnipotent.Services.KliveLLM.RemoteLLMFailureKind.RouterUnavailable, Refusal, "KliveLLM", "");
             string text = Replies.Count > 0 ? Replies.Dequeue()() : Default;
             return Task.FromResult(new CaptionModelReply { Text = text, Model = "test-model", CutOff = CutsOff(call) });
         }

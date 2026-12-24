@@ -838,6 +838,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                     case CaptionMode.AI:
                         try
                         {
+                            if (await captioner.RefusalAsync(ct) is string refused) throw new CaptionGenerationException(refused);
                             var frames = new List<byte[]>();
                             var video = post.Media.FirstOrDefault(m => m.IsVideo && File.Exists(m.Path));
                             if (blog.Strategy.Ai.UseVision)

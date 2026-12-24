@@ -86,6 +86,9 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         /// <summary>The OmniSetting OmniTumblr_ReblogsEnabled.</summary>
         public Func<bool> Enabled { get; set; } = () => true;
 
+        /// <summary>The OmniSetting OmniTumblr_StopWhenModelRefused: nothing is searched for or screened while KliveLLM refuses the calls.</summary>
+        public Func<bool> StopWhenRefused { get; set; } = () => true;
+
         /// <summary>Downloads a post's picture. Only Tumblr's own media hosts are fetched.</summary>
         public Func<string, CancellationToken, Task<byte[]?>> FetchPicture { get; set; } = DownloadPictureAsync;
 
@@ -236,6 +239,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 return 0;
             }
             if (!CanLookUp || !await model.IsAvailableAsync(ct)) return 0; // nothing goes out unscreened; try again next pass
+            if (StopWhenRefused() && await model.RefusalAsync(ct) != null) return 0;
 
             var picks = await PickAsync(view, view.FreeSlots.Count, ct);
             if (picks.Count == 0)
@@ -332,6 +336,8 @@ namespace Omnipotent.Services.OmniTumblr.Engine
             if (view.Tags.Count == 0) return (false, "The blog has no tags to look in.");
             if (!CanLookUp) return (false, "Tumblr cannot be asked right now; try again in a few minutes.");
             if (!await model.IsAvailableAsync(ct)) return (false, "The screening model is not available, and nothing goes out unscreened.");
+            if (StopWhenRefused() && await model.RefusalAsync(ct) is string refused)
+                return (false, "The screening model is not available, and nothing goes out unscreened: " + refused);
 
             var picks = await PickAsync(view, 1, ct);
             if (picks.Count == 0) return (false, $"Nothing else with {view.Strategy.Reblogs.MinNotes}+ notes passed screening just now.");

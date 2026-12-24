@@ -1611,6 +1611,8 @@ h1{{margin:0 0 8px;font-size:20px;color:{accent}}}p{{margin:0;color:#b3c2ad}}sma
                 : (await service.ContentSources!.FindCandidatesAsync(strategy, blogId, snap.Excluded, 1, now, cts.Token)).FirstOrDefault();
             if (candidate == null) throw Conflict("There is no content to caption with this strategy's content settings.");
 
+            if (await service.Captioner!.RefusalAsync(cts.Token) is string refused) throw new RouteException(HttpStatusCode.BadGateway, refused);
+
             var frames = new List<byte[]>();
             if (strategy.Ai.UseVision)
             {
