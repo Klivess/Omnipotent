@@ -45,6 +45,7 @@ namespace Omnipotent.Services.Tripwires
                     var item = await RequireTripwire(req);
                     if (item != null) await req.ReturnResponse(Json(Present(item)));
                 }
+                catch (ArgumentException ex) { await req.ReturnResponse(ex.Message, code: HttpStatusCode.BadRequest); }
                 catch (Exception ex) { await Error(req, ex); }
             }, HttpMethod.Get, TripwirePerms.WiresRead);
 
@@ -252,6 +253,7 @@ namespace Omnipotent.Services.Tripwires
         private static int Int(string? value, int fallback) => int.TryParse(value, out int result) ? result : fallback;
         private static string Json(object value) => JsonConvert.SerializeObject(value, JsonSettings);
         private static async Task Error(Services.KliveAPI.KliveAPI.UserRequest req, Exception ex)
-            => await req.ReturnResponse("Tripwire request failed: " + ex.Message, code: HttpStatusCode.InternalServerError);
+            => await req.ReturnResponse("Tripwire request failed: " + ex.Message,
+                code: ex is ArgumentException ? HttpStatusCode.BadRequest : HttpStatusCode.InternalServerError);
     }
 }
