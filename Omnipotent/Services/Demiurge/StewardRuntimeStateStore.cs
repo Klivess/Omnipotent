@@ -1480,10 +1480,6 @@ namespace Omnipotent.Services.Demiurge
         public bool HasOpenSteps(string stewardID) =>
             Get(stewardID).Checkpoint.Steps.Any(x => x.IsOpen);
 
-        /// <summary>
-        /// Charge one attempt against whatever step is currently active. Called from the attempt ledger, so
-        /// the count reflects what actually happened rather than what the agent remembered to report.
-        /// </summary>
         private static StewardStep? FindStep(StewardRuntimeCheckpoint checkpoint, string? stepID) =>
             string.IsNullOrWhiteSpace(stepID) ? null : checkpoint.Steps.FirstOrDefault(x =>
                 string.Equals(x.StepID, stepID.Trim(), StringComparison.OrdinalIgnoreCase));
