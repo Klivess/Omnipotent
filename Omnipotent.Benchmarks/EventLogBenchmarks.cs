@@ -32,6 +32,9 @@ public abstract class EventLogBenchmark : IBenchmark
                 Type = i % 40 == 39 ? StewardEventTypes.WakeCompleted : i % 2 == 0 ? StewardEventTypes.ToolCall : StewardEventTypes.ToolResult,
                 Text = "event " + i, ToolName = "bash", ToolCallId = "call-" + i / 2, PayloadJson = payload,
             }) + "\r\n");
+        // To disk now, or the first append being timed would have to write all of it.
+        file.Flush();
+        ((FileStream)file.BaseStream).Flush(flushToDisk: true);
         return Task.CompletedTask;
     }
 
