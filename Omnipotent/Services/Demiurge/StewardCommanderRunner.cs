@@ -405,7 +405,7 @@ namespace Omnipotent.Services.Demiurge
             // throughput, it takes every live conversation cold. The trigger stays in the durable
             // inbox and the gate starts this Commander as soon as a permit frees.
             if (!parent.WakeAdmission.TryAdmit(steward.StewardID, StewardWakeAdmission.CommanderAgentID,
-                    triggerDescription, out string capacity, mustAdmit: klivesWaiting))
+                    triggerDescription, out string capacity, out bool tookPlace, mustAdmit: klivesWaiting))
             {
                 if (queueIfBusy) HoldTrigger(steward.StewardID, triggerDescription, fromKlives);
                 parent.NoteWakeWaiting(steward.StewardID, "commander", "capacity",
@@ -416,7 +416,9 @@ namespace Omnipotent.Services.Demiurge
             var acquired = parent.RuntimeState.TryAcquireWakeLease(steward.StewardID, wakeID);
             if (!acquired.Acquired || acquired.Lease == null)
             {
-                ReleasePermitLocked(steward.StewardID);
+                // The wake that is ending still holds the lease and the place, and the follow-up it starts next
+                // needs that place: given away here, the follow-up waited up to 25 minutes for another.
+                if (tookPlace) ReleasePermitLocked(steward.StewardID);
                 if (queueIfBusy) HoldTrigger(steward.StewardID, triggerDescription, fromKlives);
                 return null;
             }
@@ -466,7 +468,7 @@ namespace Omnipotent.Services.Demiurge
                     }
                     catch { }
                 }
-                ReleasePermitLocked(steward.StewardID);
+                if (tookPlace) ReleasePermitLocked(steward.StewardID);
                 _ = CleanUpWithRetryAsync(steward.StewardID, wakeID, "release the wake lease", () =>
                     parent.RuntimeState.ReleaseWakeLease(steward.StewardID, wakeID, acquired.Lease.Generation));
                 _ = CleanUpWithRetryAsync(steward.StewardID, wakeID, "clear the active-wake marker", () =>
@@ -494,6 +496,23 @@ namespace Omnipotent.Services.Demiurge
         {
             var promoted = parent.WakeAdmission.Release(stewardID, StewardWakeAdmission.CommanderAgentID);
             if (promoted.Count > 0) _ = Task.Run(() => parent.ResumeDeferredWakes(promoted));
+        }
+
+        /// <summary>Gives back the place of a wake that has ended with no follow-up of its own. Another caller may have
+        /// started the next wake since the lease was released; that wake found the place taken and runs on it, so then
+        /// the place is its to give back.</summary>
+        internal void ReleasePermitOfEndedWake(string stewardID, string endedWakeID)
+        {
+            IReadOnlyList<StewardWakeAdmission.DeferredWake> promoted;
+            lock (WakeGate(stewardID))
+            {
+                string? holder = null;
+                try { holder = parent.RuntimeState.Get(stewardID).ActiveWakeLease?.WakeID; }
+                catch (Exception ex) { LogCleanupFailure(stewardID, endedWakeID, "see whether another wake has begun", ex); }
+                if (!string.IsNullOrWhiteSpace(holder) && !string.Equals(holder, endedWakeID, StringComparison.Ordinal)) return;
+                promoted = parent.WakeAdmission.Release(stewardID, StewardWakeAdmission.CommanderAgentID);
+            }
+            parent.ResumeDeferredWakes(promoted); // takes the gates of other Stewards
         }
 
         private async Task ExecuteWakeAsync(Steward steward, string wakeID, long leaseGeneration, string triggerDescription,
@@ -1501,9 +1520,7 @@ namespace Omnipotent.Services.Demiurge
                         try
                         {
                             if (rollsStraightOn) parent.WakeAdmission.NoteTurn(stewardID, StewardWakeAdmission.CommanderAgentID);
-                            else
-                                parent.ResumeDeferredWakes(
-                                    parent.WakeAdmission.Release(stewardID, StewardWakeAdmission.CommanderAgentID));
+                            else ReleasePermitOfEndedWake(stewardID, wakeID);
                         }
                         catch (Exception ex) { LogCleanupFailure(stewardID, wakeID, "release the admission permit", ex); }
                     }

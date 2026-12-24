@@ -185,8 +185,15 @@ public sealed class StewardWakeAdmission
     /// </param>
     public bool TryAdmit(string stewardID, string agentID, string trigger, out string reason,
         bool mustAdmit = false, int priority = 0)
+        => TryAdmit(stewardID, agentID, trigger, out reason, out _, mustAdmit, priority);
+
+    /// <param name="tookPlace">True when this call put the agent among the live ones. False when it was there
+    /// already: that place belongs to an earlier wake, so a caller that then cannot start must not give it back.</param>
+    internal bool TryAdmit(string stewardID, string agentID, string trigger, out string reason, out bool tookPlace,
+        bool mustAdmit = false, int priority = 0)
     {
         reason = "";
+        tookPlace = false;
         if (string.IsNullOrWhiteSpace(stewardID) || string.IsNullOrWhiteSpace(agentID)) return true;
         string key = Key(stewardID, agentID);
         lock (sync)
@@ -194,7 +201,7 @@ public sealed class StewardWakeAdmission
             if (!enabled || mustAdmit)
             {
                 deferred.Remove(key);
-                if (!live.ContainsKey(key)) live[key] = NewWake(stewardID, agentID);
+                if (tookPlace = !live.ContainsKey(key)) live[key] = NewWake(stewardID, agentID);
                 else live[key].LastTurnAt = nowUtc();
                 return true;
             }
@@ -207,6 +214,7 @@ public sealed class StewardWakeAdmission
             {
                 deferred.Remove(key);
                 live[key] = NewWake(stewardID, agentID);
+                tookPlace = true;
                 return true;
             }
 

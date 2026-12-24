@@ -93,6 +93,68 @@ namespace Omnipotent.Tests.AuditFixes.P061_Demiurge
             Assert.Contains(svc.RuntimeState.ListPendingTriggers(pid), t => t.Payload == "a worker reported");
         }
 
+        private static string Place(Steward steward) => StewardWakeAdmission.Key(steward.StewardID, StewardWakeAdmission.CommanderAgentID);
+
+        // A wake that is ending has cleared its marker and not yet released its lease. Whoever tries to wake the
+        // Commander in between is refused, and must leave the place to the wake that holds it.
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void AWakeRefusedWhileAnotherEnds_LeavesItsPlace(bool forKlives)
+        {
+            var (svc, steward) = NewService(halted: false);
+            string pid = steward.StewardID;
+            Assert.True(svc.WakeAdmission.TryAdmit(pid, StewardWakeAdmission.CommanderAgentID, "the ending wake", out _));
+            var ending = svc.RuntimeState.TryAcquireWakeLease(pid, "ending");
+            Assert.True(ending.Acquired);
+
+            Assert.Null(svc.CommanderRunner.Wake(steward, "a timer fired", urgent: forKlives));
+
+            Assert.Contains(Place(steward), svc.WakeAdmission.Describe().LiveKeys);
+            Assert.False(svc.WakeAdmission.TryAdmit("another", "commander", "waiting", out _)); // nobody else got it
+            Assert.True(svc.WakeAdmission.TryAdmit(pid, StewardWakeAdmission.CommanderAgentID, "the follow-up", out _));
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void AWakeRefusedByAnOrphanLease_GivesBackThePlaceItTook(bool forKlives)
+        {
+            var (svc, steward) = NewService(halted: false);
+            Assert.True(svc.RuntimeState.TryAcquireWakeLease(steward.StewardID, "from-a-dead-process").Acquired);
+
+            Assert.Null(svc.CommanderRunner.Wake(steward, "a timer fired", urgent: forKlives));
+
+            Assert.Empty(svc.WakeAdmission.Describe().LiveKeys);
+        }
+
+        // The opposite: the next wake has begun on the place of the one that ends last.
+        [Fact]
+        public void AnEndedWake_DoesNotGiveAwayThePlaceOfTheNextOne()
+        {
+            var (svc, steward) = NewService(halted: false);
+            string pid = steward.StewardID;
+            Assert.True(svc.WakeAdmission.TryAdmit(pid, StewardWakeAdmission.CommanderAgentID, "the ended wake", out _));
+            var next = svc.RuntimeState.TryAcquireWakeLease(pid, "next");
+
+            svc.CommanderRunner.ReleasePermitOfEndedWake(pid, "ended");
+            Assert.Contains(Place(steward), svc.WakeAdmission.Describe().LiveKeys);
+
+            svc.RuntimeState.ReleaseWakeLease(pid, "next", next.Lease!.Generation);
+            svc.CommanderRunner.ReleasePermitOfEndedWake(pid, "next");
+            Assert.Empty(svc.WakeAdmission.Describe().LiveKeys);
+        }
+
+        [Fact]
+        public void AnEndedWakeWhoseLeaseCouldNotBeReleasedYet_StillGivesItsPlaceBack()
+        {
+            var (svc, steward) = NewService(halted: false);
+            Assert.True(svc.WakeAdmission.TryAdmit(steward.StewardID, StewardWakeAdmission.CommanderAgentID, "t", out _));
+            Assert.True(svc.RuntimeState.TryAcquireWakeLease(steward.StewardID, "ended").Acquired);
+            svc.CommanderRunner.ReleasePermitOfEndedWake(steward.StewardID, "ended");
+            Assert.Empty(svc.WakeAdmission.Describe().LiveKeys);
+        }
+
         [Fact]
         public async Task WakeCleanup_SurvivesALockedDigestFile()
         {
