@@ -56,12 +56,12 @@ namespace Omnipotent.Tests.Demiurge
         }
 
         [BashTheory]
-        [InlineData("Z", "waits 10")]
-        public async Task ABrowserWithNeitherDebuggerNorWindowIsReported(string state, string waited)
+        [InlineData("Z")]
+        public async Task ABrowserWithNeitherDebuggerNorWindowIsReported(string state)
         {
             var (exit, output) = await RunAsync(Computer + $"WINDOW=\nps() {{ echo {state}; }}\n" + ContainerOrchestrator.BrowserLaunchScriptForExec);
             Assert.Equal(1, exit);
-            Assert.Contains(waited, output);
+            Assert.Matches(@"waits (10[0-5]|9\d) s for process \d+", output);
             Assert.Contains("Chromium failed to expose CDP after a single supervised launch.", output);
         }
 
