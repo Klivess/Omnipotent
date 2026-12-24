@@ -8,7 +8,15 @@ public partial class KliveLLM
     {
         ("AIRouterSeparatePermits", FairUse.SetSeparatePermits),
         ("AIRouterLifetimeByGapBand", FairUse.SetLifetimeByBand),
+        ("AIRouterShortQuestionsCatchUp", FairUse.SetShortQuestionsCatchUp),
     };
+
+    /// <summary>The prompt estimate the queue tells a short question by. Null for the two kinds of one-shot that keep
+    /// waiting as they did: a digest rebuild, which nobody waits for, and a prompt with pictures, whose estimate says
+    /// little about what it costs.</summary>
+    internal static long? ShortQuestionEstimate(HFWrapper.HFLLMInferenceRequest payload, string? cachePrefixHint, long promptTokens)
+        => cachePrefixHint?.StartsWith("demiurge-digest-rebuild-", StringComparison.Ordinal) == true
+            || payload.messages?.Any(m => m != null && MessageHasImage(m)) == true ? null : promptTokens;
 
     private async Task ReadAIRouterQueueSwitchesAsync()
     {

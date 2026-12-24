@@ -66,6 +66,14 @@
         /// with the agent turns instead of behind them.</summary>
         internal TimeSpan? ParkCeiling { get; init; }
 
+        /// <summary>The estimated prompt, without the answer it may write, or null when nobody estimated it. Null also for
+        /// a prompt with pictures and for a digest rebuild, which are never treated as a short question.</summary>
+        internal long? PromptTokens { get; init; }
+
+        /// <summary>A single discarded query small enough that reading it costs the others next to nothing.</summary>
+        internal bool IsShortQuestion => Class == AIRouterWorkClass.OneShot && !IsPrefixless
+            && PromptTokens is < AIRouterResidencyScheduler.ShortQuestionTokens;
+
         internal bool IsPrefixless => NoPrefix || Class == AIRouterWorkClass.Audio;
 
         internal static AIRouterWorkTicket Anonymous(string reason)
@@ -168,6 +176,12 @@
         /// parked request as waiting rather than wedged.
         /// </summary>
         internal static readonly TimeSpan HardParkCeiling = TimeSpan.FromMinutes(45);
+
+        /// <summary>A one-shot whose prompt is estimated below this counts as a short question.</summary>
+        internal const long ShortQuestionTokens = 4_000;
+
+        /// <summary>How long a short question waits its turn as a one-shot before it is ranked with the agent turns.</summary>
+        internal static readonly TimeSpan ShortQuestionPatience = TimeSpan.FromSeconds(60);
 
         /// <summary>
         /// At most one cold prefill in flight across the whole fleet.
@@ -355,9 +369,11 @@
         /// <param name="oneShotInFlight">Calls holding the slack permit this request would need.</param>
         /// <param name="takesLastSlot">The other slack class already has a call in flight, and this one would
         /// leave no slot free for a warm turn.</param>
+        /// <param name="overdueShortQuestion">A short question that has waited out its patience: it runs beside a
+        /// cold prefill and beside warm conversations, and keeps every other rule.</param>
         internal bool MayDispatch(in AIRouterWorkTicket info, DateTime now, bool pastDeadline,
             int coldInFlight, int oneShotInFlight, TimeSpan warmServiceTime, out string reason,
-            bool takesLastSlot = false)
+            bool takesLastSlot = false, bool overdueShortQuestion = false)
         {
             reason = "";
 
@@ -389,7 +405,7 @@
             // ever reached by a cold first turn, which is why it is affordable.
             if (pastDeadline) return true;
 
-            if (coldInFlight >= MaxConcurrentColdAdmissions)
+            if (coldInFlight >= MaxConcurrentColdAdmissions && !overdueShortQuestion)
             {
                 reason = "cold-stagger";
                 return false;
@@ -399,6 +415,7 @@
             {
                 if (oneShotInFlight >= 1) { reason = "oneshot-serialised"; return false; }
                 if (takesLastSlot) { reason = "slack-leaves-a-slot"; return false; }
+                if (overdueShortQuestion) return true;
                 // Only genuine slack. A one-shot that lands just before a resident's prefix expires
                 // costs that resident its cache, and the one-shot could never have used one.
                 foreach (Resident r in residents.Values)

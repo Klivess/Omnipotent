@@ -134,6 +134,25 @@ namespace Omnipotent.Tests.KliveLLM
         }
 
         [Fact]
+        public async Task AQueuedCallWhoseAskerGaveUp_SendsNothing_AndLeavesTheQueue()
+        {
+            int sent = 0;
+            using var http = new HttpClient(new ScriptedHandler(_ => { Interlocked.Increment(ref sent); return new HttpResponseMessage(HttpStatusCode.OK); }));
+            var service = new LlmService(http) { FairUse = new AIRouterFairUseLimiter(maxParallelRequests: 1) };
+            var busy = await service.FairUse.AcquireAsync(10);
+            using var patience = new CancellationTokenSource();
+            var call = service.SendInferencePayloadAsync(AIRouter(), Payload(), patience.Token, null);
+            Assert.Equal(1, service.FairUse.Describe().Waiting);
+
+            patience.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Equal(0, service.FairUse.Describe().Waiting);
+            busy.Dispose();
+            Assert.Equal(0, service.FairUse.Describe().InFlight);
+            Assert.Equal(0, sent);
+        }
+
+        [Fact]
         public void StripToolSessionImages_KeepsTheTextAndTheToolProtocol()
         {
             var service = new LlmService(new HttpClient(new ScriptedHandler(_ => throw new InvalidOperationException("no calls"))));

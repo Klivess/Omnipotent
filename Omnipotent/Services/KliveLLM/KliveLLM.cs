@@ -2266,8 +2266,10 @@ namespace Omnipotent.Services.KliveLLM
         /// increase or decrease the reservation when actual usage arrives.
         /// </summary>
         internal static long EstimateRequestTokens(HFWrapper.HFLLMInferenceRequest payload)
-            => EstimatePromptTokens(payload)
-                + (payload.max_tokens is > 0 ? payload.max_tokens.Value : FairUseDefaultCompletionReserve);
+            => EstimatePromptTokens(payload) + CompletionReserve(payload);
+
+        private static long CompletionReserve(HFWrapper.HFLLMInferenceRequest payload)
+            => payload.max_tokens is > 0 ? payload.max_tokens.Value : FairUseDefaultCompletionReserve;
 
         internal static long EstimatePromptTokens(HFWrapper.HFLLMInferenceRequest payload)
         {
@@ -2295,8 +2297,10 @@ namespace Omnipotent.Services.KliveLLM
             AIRouterSlotIntent intent = AIRouterSlotIntent.Turn)
         {
             if (remoteProvider.Provider != LLMProvider.AIRouter) return null;
-            var ticket = BuildWorkTicket(cachePrefixHint, workClass, payload.model ?? remoteProvider.Model, intent);
-            var acquire = FairUse.AcquireAsync(EstimateRequestTokens(payload), ticket, cancellationToken);
+            long promptTokens = EstimatePromptTokens(payload);
+            var ticket = BuildWorkTicket(cachePrefixHint, workClass, payload.model ?? remoteProvider.Model, intent)
+                with { PromptTokens = ShortQuestionEstimate(payload, cachePrefixHint, promptTokens) };
+            var acquire = FairUse.AcquireAsync(promptTokens + CompletionReserve(payload), ticket, cancellationToken);
             if (acquire.IsCompleted) return await acquire;
             CurrentTrace?.SetState(Telemetry.LlmCallState.Queued);
             if (CurrentActivityScope == null) return await acquire;

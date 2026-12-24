@@ -1,4 +1,5 @@
 using Omnipotent.Services.KliveLLM;
+using LlmService = Omnipotent.Services.KliveLLM.KliveLLM;
 
 namespace Omnipotent.Tests.KliveLLM
 {
@@ -174,6 +175,96 @@ namespace Omnipotent.Tests.KliveLLM
             if (runsBeside) { Assert.Same(caption, Assert.Single(clock.Settle())); (await caption.Lease).Dispose(); }
             else Assert.Empty(clock.Settle());
             next.Dispose();
+        }
+
+        // ── short questions ──
+
+        private static AIRouterWorkTicket Question(string key, long tokens = 350) => OneShot(key) with { PromptTokens = tokens };
+
+        /// <summary>Two conversations hold two of the three slots.</summary>
+        private async Task<List<AIRouterFairUseLease>> BusyAgents(AIRouterFairUseLimiter limiter)
+        {
+            var turns = new List<AIRouterFairUseLease> { await AtOnce(limiter, Agent("agent-1")) };
+            turns[0].PrefillIsOver();
+            turns.Add(await AtOnce(limiter, Agent("agent-2")));
+            return turns; // the second is still reading its prompt, so it holds the cold permit
+        }
+
+        [Theory]
+        [InlineData(350, true, true)]
+        [InlineData(3_999, true, true)]
+        [InlineData(4_000, true, false)]  // not small
+        [InlineData(350, false, false)]   // switched off
+        public async Task AShortQuestion_RunsBesideAColdPrefill_AfterAMinute(long tokens, bool on, bool runs)
+        {
+            var limiter = Limiter();
+            limiter.SetShortQuestionsCatchUp(on);
+            var turns = await BusyAgents(limiter);
+            var question = clock.Enqueue(limiter, 1_000, Question("triage", tokens));
+            clock.Advance(TimeSpan.FromSeconds(59));
+            Assert.Empty(clock.Settle());
+            clock.Advance(TimeSpan.FromSeconds(1));
+            if (runs) { Assert.Same(question, Assert.Single(clock.Settle())); (await question.Lease).Dispose(); }
+            else Assert.Empty(clock.Settle());
+            turns.ForEach(t => t.Dispose());
+        }
+
+        [Fact]
+        public async Task AnOverdueShortQuestion_StaysOutOfTheSlotKeptForKlives()
+        {
+            var limiter = Limiter();
+            limiter.EngageInteractiveReserve("talk", TimeSpan.FromHours(1));
+            var turns = await BusyAgents(limiter);
+            var question = clock.Enqueue(limiter, 1_000, Question("triage"));
+            clock.Advance(TimeSpan.FromMinutes(10));
+            Assert.Empty(clock.Settle());
+            var klives = await AtOnce(limiter, new("kliveagent-1", AIRouterWorkClass.Interactive, AIRouterSlotIntent.Turn));
+            klives.Dispose();
+            clock.Advance(TimeSpan.FromSeconds(3));
+            Assert.Empty(clock.Settle());
+
+            limiter.ReleaseInteractiveReserve("talk");
+            Assert.Same(question, Assert.Single(clock.Settle()));
+            (await question.Lease).Dispose();
+            turns.ForEach(t => t.Dispose());
+        }
+
+        [Fact]
+        public async Task OverdueShortQuestions_GoOneAtATime_AndAheadOfAgentsWhosePrefixHasTime()
+        {
+            var limiter = Limiter();
+            var turns = await BusyAgents(limiter);
+            var third = await AtOnce(limiter, new("audio", AIRouterWorkClass.Audio, AIRouterSlotIntent.Turn));
+            var question = clock.Enqueue(limiter, 1_000, Question("triage-1"));
+            var next = clock.Enqueue(limiter, 1_000, Question("triage-2"));
+            clock.Advance(TimeSpan.FromSeconds(70));
+            turns[1].PrefillIsOver();
+            var agent = clock.Enqueue(limiter, 1_000, Agent("agent-3"));
+            Assert.Empty(clock.Settle());
+
+            third.Dispose();
+            Assert.Same(question, Assert.Single(clock.Settle()));
+            turns[0].Dispose();
+            turns[1].Dispose();
+            clock.Advance(TimeSpan.FromSeconds(3));
+            (await question.Lease).PrefillIsOver();
+            Assert.Same(agent, Assert.Single(clock.Settle())); // the second question waits for the first
+            (await question.Lease).Dispose();
+            Assert.Same(next, Assert.Single(clock.Settle()));
+            (await next.Lease).Dispose();
+            (await agent.Lease).Dispose();
+        }
+
+        [Fact]
+        public void PicturesAndDigestRebuilds_AreNeverShortQuestions()
+        {
+            static HFWrapper.HFLLMInferenceRequest Asks(object content)
+                => new() { messages = new[] { new HFWrapper.HFMessage { role = "user", content = content } } };
+
+            Assert.Equal((long?)20, LlmService.ShortQuestionEstimate(Asks("Is this relevant?"), "demiurge-stimulus-triage-1#e", 20));
+            Assert.Null(LlmService.ShortQuestionEstimate(Asks("Sum this up"), "demiurge-digest-rebuild-1#e", 20));
+            var picture = new List<object> { new HFWrapper.HFTextPart { text = "Write a caption" }, new HFWrapper.HFImagePart() };
+            Assert.Null(LlmService.ShortQuestionEstimate(Asks(picture), "caption#e", 20));
         }
 
         // ── the cache lifetime, judged by gap band ──

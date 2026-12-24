@@ -2348,8 +2348,9 @@ namespace Omnipotent.Services.Demiurge
         }
 
         /// <summary>Asks one question on the utility lane, on whatever KliveLLM routes that lane to: triage,
-        /// digest rebuilds and the completion check.</summary>
-        private async Task<string?> QueryUtilityModelAsync(string stewardID, string prompt, string operation)
+        /// digest rebuilds and the completion check. Cancelling <paramref name="ct"/> takes the question back wherever it
+        /// is: before it is admitted, in the router's queue, or at the provider.</summary>
+        private async Task<string?> QueryUtilityModelAsync(string stewardID, string prompt, string operation, CancellationToken ct = default)
         {
             var llmServices = await GetServicesByType<KliveLLM.KliveLLM>();
             if (llmServices == null || llmServices.Length == 0) return null;
@@ -2362,18 +2363,19 @@ namespace Omnipotent.Services.Demiurge
             try
             {
             llm.AppendUserMessageToToolSession(sid, prompt);
-            var lease = await Budget.TryAcquireLlmTurnAsync(stewardID);
+            var lease = await Budget.TryAcquireLlmTurnAsync(stewardID, ct);
             if (lease == null) return null;
             await using (lease)
             {
                 var settings = Settings.Get(stewardID);
                 int utilityMaxTokens = Math.Clamp(settings.UtilityMaxOutputTokens, 256, 8_192);
                 var contextPolicy = await ResolveContextPolicyAsync(
-                    llm, utilityLane, utilityMaxTokens, int.MaxValue, CancellationToken.None);
+                    llm, utilityLane, utilityMaxTokens, int.MaxValue, ct);
                 if (contextPolicy != null)
                     utilityMaxTokens = contextPolicy.MaxOutputTokens;
                 var resp = await llm.QueryToolSessionAsync(sid, new List<KliveLLM.HFWrapper.HFTool>(),
                     maxTokensOverride: utilityMaxTokens,
+                    cancellationToken: ct,
                     compactAboveTokensOverride: contextPolicy?.CompactionTriggerTokens,
                     contextWindowTokensOverride: contextPolicy?.ContextWindowTokens,
                     enableOpenRouterContextCompression: contextPolicy != null,
@@ -2896,10 +2898,13 @@ namespace Omnipotent.Services.Demiurge
         /// Null when that could not be checked; Klives still decides.</summary>
         private async Task<IReadOnlyList<string>?> AuditCompletionAsync(Steward steward, string claimed, CancellationToken ct)
         {
+            using var asker = CancellationTokenSource.CreateLinkedTokenSource(ct);
             try
             {
+                // A question whose asker has gone on would still wait for a slot and take it from someone.
+                bool takeBack = await SwitchIsOnAsync("Demiurge_CancelAbandonedCompletionChecks");
                 string prompt = StewardCompletionCheck.BuildPrompt(steward, GrandPlans.GetCurrentApproved(steward.StewardID)?.Content, EventLog, claimed);
-                string? reply = await QueryUtilityModelAsync(steward.StewardID, prompt, "completion-check")
+                string? reply = await QueryUtilityModelAsync(steward.StewardID, prompt, "completion-check", takeBack ? asker.Token : CancellationToken.None)
                     .WaitAsync(TimeSpan.FromMinutes(5), ct);
                 return StewardCompletionCheck.Parse(reply);
             }
@@ -2909,6 +2914,7 @@ namespace Omnipotent.Services.Demiurge
                 _ = ServiceLogError(ex, $"Demiurge: the completion check of {steward.StewardID} did not run; Klives decides without it");
                 return null;
             }
+            finally { asker.Cancel(); }
         }
 
         private async Task<CommanderToolResult> DispatchComputerConfirmationAsync(

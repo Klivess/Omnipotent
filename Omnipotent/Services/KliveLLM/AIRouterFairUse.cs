@@ -111,6 +111,9 @@
         /// any age pull down for the whole fleet.</summary>
         private bool lifetimeByBand = true;
 
+        /// <summary>On: a short question that has waited a minute is ranked with the agent turns, oldest first.</summary>
+        private bool shortQuestionsCatchUp = true;
+
         /// <summary>Live conversations (owner id → expiry) currently holding a slot back from the
         /// fleet. Any number of owners hold the same one slot: it is "keep one free for Klives",
         /// not "one per open tab".</summary>
@@ -328,6 +331,8 @@
 
         internal void SetLifetimeByBand(bool on) { lock (sync) { lifetimeByBand = on; DispatchLocked(); } }
 
+        internal void SetShortQuestionsCatchUp(bool on) { lock (sync) { shortQuestionsCatchUp = on; DispatchLocked(); } }
+
         /// <summary>
         /// The one line that tells Klives the truth about capacity: how many conversations can be kept
         /// warm, how many there actually are, and therefore how oversubscribed the key is. Returned at
@@ -491,7 +496,8 @@
                     string reason = "";
                     bool wouldPark = (enforcing || observing) && !residency.MayDispatch(waiter.Info, now,
                         pastDeadline, coldInFlight, SlackInFlightLocked(waiter.Info.Class), warmService, out reason,
-                        takesLastSlot: SecondSlackCallTakesLastSlotLocked(waiter.Info, now));
+                        takesLastSlot: SecondSlackCallTakesLastSlotLocked(waiter.Info, now),
+                        overdueShortQuestion: IsOverdueShortQuestion(waiter, now));
                     if (wouldPark && enforcing)
                     {
                         residency.NotePark(reason);
@@ -589,19 +595,28 @@
             int band = Band(a, now).CompareTo(Band(b, now));
             if (band != 0) return band;
 
-            int deadline = residency.Deadline(a.Info, a.EnqueuedAt, lifetime)
-                .CompareTo(residency.Deadline(b.Info, b.EnqueuedAt, lifetime));
+            int deadline = OrderingDeadline(a, now, lifetime).CompareTo(OrderingDeadline(b, now, lifetime));
             if (deadline != 0) return deadline;
 
             return a.EnqueuedAt.CompareTo(b.EnqueuedAt);
         }
 
+        /// <summary>Not <see cref="AIRouterWorkTicket.ParkCeiling"/>: past that one a request ignores every rule and may
+        /// take the slot kept for Klives. An overdue short question only moves up in the order and past two of them.</summary>
+        private bool IsOverdueShortQuestion(Waiter waiter, DateTime now) => shortQuestionsCatchUp
+            && waiter.Info.IsShortQuestion && now >= waiter.EnqueuedAt + AIRouterResidencyScheduler.ShortQuestionPatience;
+
+        /// <summary>Within a band the earliest deadline goes first. An overdue short question's is the end of its patience.</summary>
+        private DateTime OrderingDeadline(Waiter waiter, DateTime now, TimeSpan lifetime) => IsOverdueShortQuestion(waiter, now)
+            ? waiter.EnqueuedAt + AIRouterResidencyScheduler.ShortQuestionPatience
+            : residency.Deadline(waiter.Info, waiter.EnqueuedAt, lifetime);
+
         /// <summary>The waiter's priority band. Work that carries its own wait limit joins the agent turns
         /// once it is overdue, so a saturated fleet can slow it down but never starve it.</summary>
-        private static int Band(Waiter waiter, DateTime now)
+        private int Band(Waiter waiter, DateTime now)
         {
             int band = AIRouterResidencyScheduler.Band(waiter.Info.Class);
-            return waiter.Info.ParkCeiling is { } ceiling && now >= waiter.EnqueuedAt + ceiling
+            return IsOverdueShortQuestion(waiter, now) || waiter.Info.ParkCeiling is { } ceiling && now >= waiter.EnqueuedAt + ceiling
                 ? Math.Min(band, AIRouterResidencyScheduler.Band(AIRouterWorkClass.Agent)) : band;
         }
 
