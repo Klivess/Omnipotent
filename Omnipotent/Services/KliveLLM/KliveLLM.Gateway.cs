@@ -97,7 +97,15 @@ public sealed record LlmResult(
     int CachedTokens,
     int CompletionTokens,
     long RequestBytes,
-    long LatencyMs);
+    long LatencyMs)
+{
+    /// <summary>What KliveLLM called the failure, where <see cref="ErrorKind"/> only says "other"; null when it was not a router's.</summary>
+    public RemoteLLMFailureKind? FailureKind { get; init; }
+    /// <summary>How long the provider asked to be left alone.</summary>
+    public TimeSpan? RetryAfter { get; init; }
+    /// <summary>The provider refuses everything, and background calls to this model wait this long before one tries it again.</summary>
+    public TimeSpan? HeldFor { get; init; }
+}
 
 public partial class KliveLLM
 {
@@ -331,7 +339,11 @@ public partial class KliveLLM
         {
             var kind = ClassifyGatewayError(ex);
             if (kind == LlmErrorKind.ContextOverflow && provider.Length > 0) ContextRegistry.RecordOverflow(provider, model, ex.Message);
-            return new LlmResult(false, null, null, kind, ex.Message, null, model, provider, 0, 0, 0, 0, sw.ElapsedMilliseconds);
+            var remote = ex as RemoteLLMException;
+            return new LlmResult(false, null, null, kind, ex.Message, null, model, provider, 0, 0, 0, 0, sw.ElapsedMilliseconds)
+            {
+                FailureKind = remote?.Kind, RetryAfter = remote?.RetryAfter, HeldFor = remote?.HeldFor,
+            };
         }
         finally
         {

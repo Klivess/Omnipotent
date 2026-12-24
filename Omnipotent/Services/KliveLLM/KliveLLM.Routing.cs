@@ -19,7 +19,7 @@ public partial class KliveLLM
     internal LlmLedgerStandby? Standby { get; set; }
     internal LlmQueryEngine? Queries { get; set; }
     internal LlmCircuitBreaker Circuits { get; } = new();
-    internal LlmGates Gates { get; } = new();
+    internal LlmGates Gates { get; init; } = new();
 
     private static readonly AsyncLocal<LlmCallTrace?> currentTrace = new();
 

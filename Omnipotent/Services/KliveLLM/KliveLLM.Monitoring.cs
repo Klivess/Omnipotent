@@ -191,6 +191,7 @@ public partial class KliveLLM
             entry.Note ?? string.Join("; ", entry.Changes.Take(6)));
         // A changed route deserves a fresh try of every router it names.
         Circuits.Reset();
+        Gates.ClearProviders();
         // A lane routed to the local model needs it loaded.
         if (RoutesToLocal(doc) && !localModelReady)
             _ = Task.Run(async () =>

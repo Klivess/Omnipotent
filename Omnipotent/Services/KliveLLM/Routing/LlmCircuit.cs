@@ -95,6 +95,11 @@ namespace Omnipotent.Services.KliveLLM
             public SemaphoreSlim Semaphore { get; }
         }
 
+        private readonly Func<DateTime> now;
+
+        /// <param name="now">Test seam: the clock the provider holds run on.</param>
+        public LlmGates(Func<DateTime>? now = null) => this.now = now ?? (() => DateTime.UtcNow);
+
         private readonly ConcurrentDictionary<string, Gate> parallel = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, Queue<DateTime>> rate = new(StringComparer.OrdinalIgnoreCase);
 
@@ -128,6 +133,112 @@ namespace Omnipotent.Services.KliveLLM
         }
 
         public int InUse(string key) => parallel.TryGetValue(key, out var g) ? g.Limit - g.Semaphore.CurrentCount : 0;
+
+        // ── a provider that refuses everything ──
+
+        /// <summary>
+        /// Background calls to one model on one router wait: a whole call to it was refused (rate limited to the end of its
+        /// attempts, no credit left, or a model it does not serve), and the next would be refused the same way. When the
+        /// time is up one call tries it; until that call reports back the others go on waiting.
+        /// </summary>
+        /// <param name="Step">How many probes in a row were refused, which decides how long the next wait is.</param>
+        /// <param name="Revision">The routing revision it was opened under. Any change to the routing ends it.</param>
+        public sealed record ProviderHold(string Reason, int Step, DateTime UntilUtc, long Revision, bool Probing);
+
+        /// <summary>How long to hold when the provider does not say, after the first refusal and each one that follows.</summary>
+        internal static readonly TimeSpan[] HoldSteps = { TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(15) };
+
+        private readonly Dictionary<string, ProviderHold> holds = new(StringComparer.OrdinalIgnoreCase);
+
+        private static string HoldKey(string router, string model) => router + "|" + model;
+
+        private ProviderHold? CurrentHold(string key, long revision)
+        {
+            if (!holds.TryGetValue(key, out var hold)) return null;
+            if (hold.Revision == revision) return hold;
+            if (hold.Revision < revision) holds.Remove(key);
+            return null;
+        }
+
+        private bool Closed(ProviderHold hold) => hold.Probing || now() < hold.UntilUtc;
+
+        /// <summary>The hold a background call would meet now, or null.</summary>
+        public ProviderHold? ProviderHeld(string router, string model, long revision)
+        {
+            lock (holds) return CurrentHold(HoldKey(router, model), revision) is { } hold && Closed(hold) ? hold : null;
+        }
+
+        /// <summary>As <see cref="ProviderHeld"/>, for a call about to be sent. With <paramref name="probe"/> true the caller
+        /// is the one call that tries a held provider again, and must end with <see cref="ClearProvider"/>,
+        /// <see cref="HoldProvider"/> or <see cref="EndProbe"/>.</summary>
+        public ProviderHold? EnterProvider(string router, string model, long revision, out bool probe)
+        {
+            probe = false;
+            lock (holds)
+            {
+                string key = HoldKey(router, model);
+                if (CurrentHold(key, revision) is not { } hold) return null;
+                if (Closed(hold)) return hold;
+                holds[key] = hold with { Probing = true };
+                probe = true;
+                return null;
+            }
+        }
+
+        /// <summary>Opens a hold, or lengthens it when the probe was refused too.</summary>
+        /// <param name="wait">What the provider asked for; null: the next of <see cref="HoldSteps"/>.</param>
+        public ProviderHold HoldProvider(string router, string model, string reason, TimeSpan? wait, long revision, bool probe)
+        {
+            lock (holds)
+            {
+                string key = HoldKey(router, model);
+                // The routing changed while this call ran, and the provider has been tried under the new one since.
+                if (holds.TryGetValue(key, out var newer) && newer.Revision > revision) return newer;
+                var earlier = CurrentHold(key, revision);
+                ProviderHold hold;
+                if (earlier != null && !probe && Closed(earlier))
+                {
+                    // Sent before the hold was opened: it says nothing new, unless the provider asked it for longer.
+                    DateTime until = now() + (wait ?? TimeSpan.Zero);
+                    hold = until > earlier.UntilUtc ? earlier with { UntilUtc = until } : earlier;
+                }
+                else
+                {
+                    int step = earlier == null ? 0 : Math.Min(earlier.Step + 1, HoldSteps.Length - 1);
+                    hold = new ProviderHold(reason, step, now() + (wait ?? HoldSteps[step]), revision, Probing: false);
+                }
+                holds[key] = hold;
+                return hold;
+            }
+        }
+
+        /// <summary>The provider served a call: nothing waits for it any more.</summary>
+        public void ClearProvider(string router, string model)
+        {
+            lock (holds) holds.Remove(HoldKey(router, model));
+        }
+
+        /// <summary>The probe ended without an answer to the question (a dropped connection, a cancelled job): the next call asks it.</summary>
+        public void EndProbe(string router, string model, long revision)
+        {
+            lock (holds)
+                if (CurrentHold(HoldKey(router, model), revision) is { } hold) holds[HoldKey(router, model)] = hold with { Probing = false };
+        }
+
+        /// <summary>Ends every hold, or those of one router.</summary>
+        public void ClearProviders(string? router = null)
+        {
+            lock (holds)
+                foreach (string key in holds.Keys.Where(k => router == null || k.StartsWith(router + "|", StringComparison.OrdinalIgnoreCase)).ToList())
+                    holds.Remove(key);
+        }
+
+        /// <summary>How long is left of a hold. A probe under way has no end that is known: a first step is assumed.</summary>
+        public TimeSpan Left(ProviderHold hold)
+        {
+            var left = hold.UntilUtc - now();
+            return left > TimeSpan.Zero ? left : HoldSteps[0];
+        }
 
         private sealed class Releaser : IDisposable
         {

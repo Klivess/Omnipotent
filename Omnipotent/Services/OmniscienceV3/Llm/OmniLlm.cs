@@ -63,7 +63,8 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
 
         /// <summary>
         /// Why KliveLLM refuses background model calls right now (paused from the KliveLLM page, over budget, not allowed to
-        /// spend), or null. While it is set the background lane takes no job (<see cref="LlmBackgroundGate"/>), and a job
+        /// spend, or a provider that refuses everything), or null.
+        /// While it is set the background lane takes no job (<see cref="LlmBackgroundGate"/>), and a job
         /// whose call was refused goes back to wait without the attempt being counted. Until 1 Dec 2026 a pause failed every
         /// call as an ordinary error, each job was retried until it was dead, and 25,937 background jobs died during one
         /// pause; nothing of it would have resumed when the pause was lifted.
@@ -171,6 +172,15 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
             {
                 if (HoldsItsWholePrompt(request)) Estimator.Calibrate(PromptText(request), result.PromptTokens);
                 return result;
+            }
+
+            // The provider refuses everything: this job opened KliveLLM's hold on it, or met it. The job waits well past the
+            // end of the hold (longer than the lane takes to notice it), so the call that tries the provider again is another
+            // job's: were this one refused for its own size, it would keep every smaller one waiting.
+            if (result.HeldFor is { } providerHeld && request.WorkClass != AIRouterWorkClass.Interactive)
+            {
+                string why = await RefreshHoldAsync(TimeSpan.Zero, ct).ConfigureAwait(false) ?? result.ErrorMessage ?? "the provider refuses these calls";
+                throw new JobFailureException(ErrorClass.Transient, $"Waiting: {why}") { DeferFor = providerHeld + HeldRetry };
             }
 
             // Refused by KliveLLM's own policy before anything was sent: background work waits for it to be lifted.

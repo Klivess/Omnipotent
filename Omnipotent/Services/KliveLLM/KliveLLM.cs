@@ -47,6 +47,8 @@ namespace Omnipotent.Services.KliveLLM
         SpendingNotAllowed,
         /// <summary>The router the service is assigned to does not exist, is switched off or cannot serve it.</summary>
         RouterUnavailable,
+        /// <summary>A background call not sent, because the provider refuses everything at the moment.</summary>
+        ProviderHeld,
     }
 
     /// <summary>
@@ -81,6 +83,8 @@ namespace Omnipotent.Services.KliveLLM
         public int? RequestedMaxTokens { get; }
         public int? AffordableMaxTokens { get; }
         public TimeSpan? RetryAfter { get; }
+        /// <summary>How long background calls to this model are held, when this refusal opened the hold or met it.</summary>
+        public TimeSpan? HeldFor { get; internal set; }
 
         public bool IsRetryable => Kind is RemoteLLMFailureKind.Network
             or RemoteLLMFailureKind.Timeout
@@ -2536,6 +2540,10 @@ namespace Omnipotent.Services.KliveLLM
             var trace = CurrentTrace;
             string laneKey = trace?.Caller.Key ?? lane.Key;
             string service = trace?.Caller.Service ?? lane.Service;
+            // With a fallback to go to, the circuit decides (see LlmCircuitBreaker).
+            bool holds = plan.Decision.Fallbacks.Count == 0 && trace?.WorkClass == nameof(AIRouterWorkClass.Background)
+                && await SwitchedOnAsync(ProviderHoldSwitch);
+            long revision = Routing.Peek.Revision;
             for (int i = 0; ; i++)
             {
                 var route = plan.Routes[i];
@@ -2547,9 +2555,12 @@ namespace Omnipotent.Services.KliveLLM
                     if (redirected) trace.Flags |= Telemetry.LlmCallFlags.Redirected;
                     if (route.Pin) trace.Flags |= Telemetry.LlmCallFlags.Pinned;
                 }
+                bool probe = holds && EnterProviderHold(route, model, revision);
                 try
                 {
                     var response = await send(route, model);
+                    Gates.ClearProvider(route.Router.Id, model);
+                    probe = false;
                     if (plan.Routes.Count > 1) Circuits.RecordSuccess(laneKey, route.Router.Id);
                     if (trace != null) trace.LastResponse = response;
                     return response;
@@ -2563,6 +2574,16 @@ namespace Omnipotent.Services.KliveLLM
                 {
                     Circuits.RecordFailure(laneKey, route.Router.Id, ex.Message);
                     throw;
+                }
+                catch (RemoteLLMException ex) when (holds && !cancellationToken.IsCancellationRequested && IsRefusingEverything(ex, route.Config!))
+                {
+                    await HoldProviderAsync(route, model, ex, revision, probe);
+                    probe = false;
+                    throw;
+                }
+                finally
+                {
+                    if (probe) Gates.EndProbe(route.Router.Id, model, revision);
                 }
             }
         }
