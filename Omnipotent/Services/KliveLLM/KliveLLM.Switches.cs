@@ -11,6 +11,9 @@ public partial class KliveLLM
     /// <summary>Leave out a tools list with nothing in it, on added routers and OpenAI.</summary>
     internal const string OmitEmptyToolsSwitch = "KliveLLM_OmitEmptyTools";
 
+    /// <summary>On the buffered path, set AIRouter's shared pause after a 429 before the refused call hands its slot on.</summary>
+    internal const string PauseBeforeReleaseSwitch = "KliveLLM_PauseBeforeSlotRelease";
+
     private readonly ConcurrentDictionary<string, bool> lastReadSwitches = new(StringComparer.Ordinal);
 
     /// <summary>Test seam: answers for the switches instead of the settings service.</summary>

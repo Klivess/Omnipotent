@@ -3464,6 +3464,7 @@ namespace Omnipotent.Services.KliveLLM
                 HttpResponseMessage response;
                 string responseContent;
                 string? responseCacheStatus = null;
+                TimeSpan? coolOffSet = null; // the shared AIRouter pause, once this attempt has set it
                 // Every ATTEMPT is another request against the per-minute windows, so admission is
                 // re-acquired per attempt rather than once per call. The lease holds the parallel slot
                 // only for the HTTP exchange; its window entry outlives disposal for the full minute.
@@ -3504,6 +3505,15 @@ namespace Omnipotent.Services.KliveLLM
                         responseContent = await response.Content.ReadAsStringAsync(cancellationToken);
                     }
                     responseCacheStatus = ReadHeader(response, "X-OpenRouter-Cache-Status");
+                    // The pause is set while this call still holds its slot. Handing the slot back dispatches the next
+                    // caller at once, and set after that, the pause let one more request leave to be refused as well.
+                    if (remoteProvider.Provider == LLMProvider.AIRouter && !response.IsSuccessStatusCode
+                        && ((int)response.StatusCode == 429 || IsUpstreamRateLimitBody(responseContent))
+                        && await SwitchedOnAsync(PauseBeforeReleaseSwitch))
+                    {
+                        coolOffSet = ResolveAIRouterCoolOff(GetProviderRetryAfter(response));
+                        FairUse.Penalize(coolOffSet.Value);
+                    }
                 }
                 // A deliberate cancellation (manual Stop / stall watchdog) surfaces as an
                 // OperationCanceledException tied to our token — it is NOT a transient blip, so
@@ -3567,8 +3577,8 @@ namespace Omnipotent.Services.KliveLLM
                         // the original retry time. Public per-minute limits do not bound every 429.
                         if (rateLimited && remoteProvider.Provider == LLMProvider.AIRouter)
                         {
-                            var coolOff = ResolveAIRouterCoolOff(GetProviderRetryAfter(response));
-                            FairUse.Penalize(coolOff);
+                            var coolOff = coolOffSet ?? ResolveAIRouterCoolOff(GetProviderRetryAfter(response));
+                            if (coolOffSet == null) FairUse.Penalize(coolOff);
                             maxAttempts = Math.Max(maxAttempts, AIRouterRateLimitMaxAttempts);
                             if (attempt < maxAttempts && coolOff <= AIRouterMaxCoolOff)
                             {
