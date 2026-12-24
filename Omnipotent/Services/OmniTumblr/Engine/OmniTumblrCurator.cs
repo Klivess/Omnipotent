@@ -239,7 +239,11 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 return 0;
             }
             if (!CanLookUp || !await model.IsAvailableAsync(ct)) return 0; // nothing goes out unscreened; try again next pass
-            if (StopWhenRefused() && await model.RefusalAsync(ct) != null) return 0;
+            if (StopWhenRefused() && await model.RefusalAsync(ct) is string refused)
+            {
+                Shortfall(view, refused, now, "no reblogs are being picked");
+                return 0;
+            }
 
             var picks = await PickAsync(view, view.FreeSlots.Count, ct);
             if (picks.Count == 0)
@@ -463,11 +467,11 @@ namespace Omnipotent.Services.OmniTumblr.Engine
         }
 
         /// <summary>Says once a day why a blog's reblog times are going unfilled.</summary>
-        private void Shortfall(BlogView view, string why, DateTime now)
+        private void Shortfall(BlogView view, string why, DateTime now, string what = "found nothing to reblog")
         {
             if (lastShortfallEventUtc.TryGetValue(view.BlogId, out var last) && now - last < TimeSpan.FromHours(24)) return;
             lastShortfallEventUtc[view.BlogId] = now;
-            store.Mutate(s => s.AddEvent(EventLevel.Warning, "reblog.none", $"@{view.Name}: found nothing to reblog. {why}", view.BlogId, utc: now));
+            store.Mutate(s => s.AddEvent(EventLevel.Warning, "reblog.none", $"@{view.Name}: {what}. {why}", view.BlogId, utc: now));
         }
 
         // ─────────────────────────────── Screening ───────────────────────────────

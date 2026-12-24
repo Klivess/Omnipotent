@@ -1,7 +1,13 @@
+using Newtonsoft.Json;
 using Omnipotent.Services.KliveLLM;
+using Omnipotent.Services.OmniTumblr;
 using Omnipotent.Services.OmniTumblr.Engine;
 using Omnipotent.Services.OmniTumblr.Models;
+using System.Collections.Specialized;
+using System.Reflection;
 using Xunit;
+using KliveApi = Omnipotent.Services.KliveAPI.KliveAPI;
+using OmniTumblrService = Omnipotent.Services.OmniTumblr.OmniTumblr;
 
 namespace Omnipotent.Tests.OmniTumblr
 {
@@ -156,11 +162,43 @@ namespace Omnipotent.Tests.OmniTumblr
             Assert.Equal("when the build finally passes", h.Post(planned.PostId).Caption);
         }
 
-        [Fact]
-        public async Task NoReblogIsSearchedForOrScreened_WhileRefused_AndASwapSaysWhy()
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)] // the switch off: as before
+        public async Task ARefusedPreview_AnswersTheSame_ButCutsNoFramesFirst(bool stop)
         {
-            var day = new DateTime(2026, 11, 10, 0, 0, 0, DateTimeKind.Utc);
-            using var h = new Harness(day);
+            using var h = new Harness(DateTime.UtcNow);
+            string blogId = h.AddBlog(h.Connect(), b => b.Strategy.Source = ContentSourceKind.MemeScraper);
+            h.AddReel("a");
+            h.Captioner.StopWhenRefused = () => stop;
+            h.Captioner.Wait = (_, _) => Task.CompletedTask;
+            h.Model.Refusal = Reason;
+            var service = new OmniTumblrService();
+            void Set(string property, object value) =>
+                typeof(OmniTumblrService).GetProperty(property, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.SetValue(service, value);
+            Set(nameof(OmniTumblrService.Store), h.Store);
+            Set(nameof(OmniTumblrService.ContentSources), h.Content);
+            Set(nameof(OmniTumblrService.Captioner), h.Captioner);
+            Set(nameof(OmniTumblrService.MediaTools), h.Media);
+            Set(nameof(OmniTumblrService.Planner), h.Planner);
+            var request = new KliveApi.UserRequest
+            {
+                userMessageContent = JsonConvert.SerializeObject(new { blogId }),
+                userParameters = new NameValueCollection(),
+                capture = new KliveApi.CapturedResponse(),
+            };
+
+            var error = await Assert.ThrowsAnyAsync<Exception>(() => (Task)typeof(OmniTumblrRoutes)
+                .GetMethod("CaptionPreview", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(new OmniTumblrRoutes(service, null), new object[] { request })!);
+
+            Assert.Equal("AI caption failed: " + Reason, error.Message);
+            Assert.Equal(System.Net.HttpStatusCode.BadGateway, error.GetType().GetProperty("Code")?.GetValue(error));
+            Assert.Equal(stop ? 0 : 1, h.Media.FrameRequests);
+            Assert.Equal(stop ? 0 : 3, h.Model.Calls.Count);
+        }
+
+        private static string BlogWithSomethingToReblog(Harness h, DateTime day)
+        {
             string blogId = h.AddBlog(h.Connect(), b =>
             {
                 b.Autopilot = true;
@@ -171,11 +209,40 @@ namespace Omnipotent.Tests.OmniTumblr
             h.Clock.Now = OmniTumblrCurator.SlotsOn(h.Blog(blogId).Strategy.Reblogs, TimeZoneInfo.Utc, blogId, day)[0].AddHours(-1);
             h.Model.Default = "{\"verdict\": \"reblog\", \"reason\": \"A harmless relatable meme.\"}";
             h.AddCandidate("memes", "good", "funnyperson", notes: 500, ageHours: 8);
+            return blogId;
+        }
+
+        private static List<string> EmptyReblogEvents(Harness h) => h.Store.Read(s => s.Events.Where(e => e.Kind == "reblog.none").Select(e => e.Message).ToList());
+
+        [Fact]
+        public async Task WithTheSwitchOff_ARefusedLaneStillSearchesAndScreens()
+        {
+            var day = new DateTime(2026, 11, 10, 0, 0, 0, DateTimeKind.Utc);
+            using var h = new Harness(day);
+            string blogId = BlogWithSomethingToReblog(h, day);
+            h.Curator.StopWhenRefused = () => false;
+            h.Model.Refusal = Reason;
+
+            Assert.Equal(0, await h.Curator.CurateBlogAsync(blogId, CancellationToken.None));
+
+            Assert.Contains(h.Api.Calls, c => c.StartsWith("tagged:"));
+            Assert.Single(h.Model.Calls);
+            Assert.Contains("found nothing to reblog", Assert.Single(EmptyReblogEvents(h)));
+        }
+
+        [Fact]
+        public async Task NoReblogIsSearchedForOrScreened_WhileRefused_AndTheEventsAndASwapSayWhy()
+        {
+            var day = new DateTime(2026, 11, 10, 0, 0, 0, DateTimeKind.Utc);
+            using var h = new Harness(day);
+            string blogId = BlogWithSomethingToReblog(h, day);
 
             h.Model.Refusal = Reason;
             Assert.Equal(0, await h.Curator.CurateBlogAsync(blogId, CancellationToken.None));
+            Assert.Equal(0, await h.Curator.CurateBlogAsync(blogId, CancellationToken.None));
             Assert.Empty(h.Model.Calls);
             Assert.DoesNotContain(h.Api.Calls, c => c.StartsWith("tagged:"));
+            Assert.Equal("@memeblog: no reblogs are being picked. " + Reason, Assert.Single(EmptyReblogEvents(h))); // once a day
 
             h.Model.Refusal = null;
             Assert.Equal(1, await h.Curator.CurateBlogAsync(blogId, CancellationToken.None));
