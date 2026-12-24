@@ -195,6 +195,48 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Equal(0, machine.Starts);
         }
 
+        // It was called broken after 8 seconds, with the picture on its way.
+        [Fact]
+        public async Task ARunningComputerIsWaitedForWhileItsFirstPictureIsOnTheWay()
+        {
+            using var daemon = new ComputerDaemonTests.FakeDaemon { ScreenshotDelay = TimeSpan.FromSeconds(11) };
+            Computer('a', "running", daemonPort: daemon.Port);
+            var ready = await manager.EnsureDesktopReadyAsync(new Steward { StewardID = Steward }, "commander", StewardSettings.Defaults.DesktopImage);
+            Assert.True(ready.Ok, ready.Summary);
+            Assert.Equal("computerd", ready.Capabilities["frame-route"]);
+            Assert.Equal(1, daemon.ScreenshotCalls);
+        }
+
+        [Theory]
+        // Seconds at which the first VNC attempt and the first picture of the control program fail, and the end of the watch.
+        [InlineData(0, 27, true, 27)]
+        [InlineData(17, 27, true, 27)]
+        [InlineData(17, 2, true, 25)]   // 8 seconds after the last thing that changed
+        [InlineData(0, 1, true, 8)]     // both failed at once: later attempts are no reason to wait
+        [InlineData(0, 999, true, 30)]  // never answers and never fails
+        [InlineData(0, 27, false, 8)]   // the control program is silent, or the display is down
+        public void OnlyTheFirstPictureHoldsUpTheVerdictOnARunningComputer(int vncFails, int pictureFails, bool answersAndHasDisplay, int over)
+        {
+            var watch = ContainerDesktopManager.StartWatch.Awake;
+            double clock = 0;
+            while (!watch.IsOver(TimeSpan.FromSeconds(clock), lastAnswer: TimeSpan.FromSeconds(clock), lastChange: TimeSpan.FromSeconds(clock >= vncFails ? vncFails : 0),
+                answers: true, firstPicture: answersAndHasDisplay && (clock < vncFails || clock < pictureFails))) clock += 0.25;
+            Assert.Equal(over, clock);
+        }
+
+        [Fact]
+        public void TheOtherLimitsOfAWatchDoNotWaitForAPicture()
+        {
+            static TimeSpan S(int seconds) => TimeSpan.FromSeconds(seconds);
+            var awake = ContainerDesktopManager.StartWatch.Awake;
+            Assert.True(awake.IsOver(S(90), S(90), S(90), answers: true, firstPicture: true));
+            Assert.True(awake.IsOver(S(60), S(0), S(0), answers: false, firstPicture: true));
+            Assert.False(awake.IsOver(S(59), S(0), S(0), answers: false, firstPicture: false));
+            var starting = ContainerDesktopManager.StartWatch.Starting;
+            Assert.False(starting.IsOver(S(59), S(59), S(0), answers: true, firstPicture: false));
+            Assert.True(starting.IsOver(S(60), S(60), S(0), answers: true, firstPicture: true));
+        }
+
         [Fact]
         public async Task AComputerThatStoppedByItselfIsStartedAgainWithinSeconds()
         {

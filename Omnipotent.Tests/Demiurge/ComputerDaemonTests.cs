@@ -339,6 +339,8 @@ namespace Omnipotent.Tests.Demiurge
             /// <summary>Refuses /input with this status.</summary>
             public volatile int RefuseInput;
             public int ScreenshotCalls;
+            /// <summary>How long a picture takes.</summary>
+            public TimeSpan ScreenshotDelay { get; init; }
             public readonly List<string> InputEvents = new();
 
             public FakeDaemon()
@@ -402,6 +404,7 @@ namespace Omnipotent.Tests.Demiurge
                             return;
                         case "/screenshot":
                             Interlocked.Increment(ref ScreenshotCalls);
+                            if (ScreenshotDelay > TimeSpan.Zero) Thread.Sleep(ScreenshotDelay);
                             var frame = new byte[Width * Height * 4];
                             for (int i = 3; i < frame.Length; i += 4) frame[i] = 255;
                             context.Response.StatusCode = 200;
