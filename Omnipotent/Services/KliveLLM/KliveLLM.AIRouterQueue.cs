@@ -7,6 +7,7 @@ public partial class KliveLLM
     private (string Setting, Action<bool> Apply)[] AIRouterQueueSwitches() => new (string, Action<bool>)[]
     {
         ("AIRouterSeparatePermits", FairUse.SetSeparatePermits),
+        ("AIRouterLifetimeByGapBand", FairUse.SetLifetimeByBand),
     };
 
     private async Task ReadAIRouterQueueSwitchesAsync()

@@ -175,5 +175,64 @@ namespace Omnipotent.Tests.KliveLLM
             else Assert.Empty(clock.Settle());
             next.Dispose();
         }
+
+        // ── the cache lifetime, judged by gap band ──
+
+        /// <summary>600 continuations of one conversation, 20, 50 and 100 s apart in turn, on a provider that keeps a
+        /// prefix this long; one in 32 misses whatever its age.</summary>
+        private static PrefixSurvivalMeter Watched(int keptSeconds)
+        {
+            var meter = new PrefixSurvivalMeter();
+            int[] gaps = { 20, 50, 100 };
+            for (int i = 0; i < 600; i++)
+            {
+                int gap = gaps[i % 3];
+                bool hit = gap <= keptSeconds && i % 32 != 31;
+                meter.RecordOutcome("commander", TimeSpan.FromSeconds(gap), 50_000, hit ? 49_900 : 0, wasResident: true,
+                    outsideCohort: false, TimeSpan.FromSeconds(5), T0.AddSeconds(i * 5));
+            }
+            return meter;
+        }
+
+        [Fact]
+        public void MissesOfEveryAge_DoNotShortenTheLifetimeTheQueueSchedulesOn()
+        {
+            var meter = Watched(keptSeconds: 300);
+            Assert.Equal(TimeSpan.FromSeconds(120), meter.BandLifetime()); // its cap, though the provider keeps longer
+            Assert.Equal(TimeSpan.FromSeconds(120), meter.VerifiedLifetime());
+            // Prompt assembly goes by this one, so it must read as it always did.
+            Assert.Equal(PrefixSurvivalMeter.MinLifetime, meter.EffectiveLifetime());
+        }
+
+        [Theory]
+        [InlineData(60, 60)] // 100 s apart: gone
+        [InlineData(10, 45)] // gone at once: the shortest there is
+        public void ABandThatReallyMisses_ShortensIt(int keptSeconds, int lifetimeSeconds)
+        {
+            var meter = Watched(keptSeconds);
+            Assert.Equal(TimeSpan.FromSeconds(lifetimeSeconds), meter.BandLifetime());
+            Assert.Equal(TimeSpan.FromSeconds(lifetimeSeconds), meter.VerifiedLifetime());
+        }
+
+        [Fact]
+        public void SixResidentMissesInARow_HalveIt_LikeBefore()
+        {
+            var meter = Watched(keptSeconds: 300);
+            for (int i = 0; i < 6; i++)
+                meter.RecordOutcome("commander", TimeSpan.FromSeconds(20), 50_000, 0, wasResident: true,
+                    outsideCohort: false, TimeSpan.FromSeconds(5), T0.AddSeconds(3_000 + i));
+            Assert.Equal(TimeSpan.FromSeconds(60), meter.BandLifetime());
+        }
+
+        [Fact]
+        public void TheBudgetForLiveConversations_FollowsTheSwitch()
+        {
+            var limiter = new AIRouterFairUseLimiter(3, 240, 10_000_000, clock.Now, clock.DelayAsync, Watched(keptSeconds: 300));
+            int byBand = limiter.ConversationBudget();
+            Assert.Equal(120, limiter.Describe().EffectiveLifetimeSeconds);
+            limiter.SetLifetimeByBand(false);
+            Assert.Equal(45, limiter.Describe().EffectiveLifetimeSeconds);
+            Assert.True(limiter.ConversationBudget() < byBand, $"{limiter.ConversationBudget()} against {byBand}");
+        }
     }
 }

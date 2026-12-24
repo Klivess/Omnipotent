@@ -112,6 +112,31 @@
         private DateTime lifetimeRaisedAtUtc = DateTime.MinValue;
         private int consecutiveRaiseVotes;
 
+        // The second estimate, judged gap band by gap band. The queue schedules on it. The first one above stays as it
+        // was because it also decides when a session's brief is written again, which changes what the model reads.
+
+        /// <summary>The most the second estimate may reach. Continuations up to 120 s apart were seen to be served from
+        /// cache; for longer gaps there are too few samples to stand on.</summary>
+        internal static readonly TimeSpan MaxBandLifetime = TimeSpan.FromSeconds(120);
+
+        /// <summary>Gaps up to this are the yardstick: what misses there does not miss because of its age.</summary>
+        private const double YardstickSeconds = 30;
+
+        /// <summary>A yardstick worse than this is the provider dropping prefixes at once, not a background rate of misses.</summary>
+        private const double WorstYardstick = 0.90;
+
+        /// <summary>How far below the yardstick a band's survival must lie, beyond what so few samples can do by chance.</summary>
+        private const double BandMargin = 0.05;
+
+        /// <summary>Chance is reckoned with at least 3% of misses: a yardstick without one has seen too little to rule them out.</summary>
+        private const double LuckiestYardstick = 0.97;
+
+        private TimeSpan bandLifetime = DefaultLifetime;
+        private TimeSpan bandVerified = MinLifetime;
+        private DateTime bandRaisedAtUtc = DateTime.MinValue;
+        private int bandRaiseVotes;
+        private long bandDeadZoneDispatches;
+
         // Slot occupancy, split by whether the request was served from cache. The gap between the two
         // is the prefill penalty, and it is what makes the collapse loop run in both directions.
         private double warmServiceMs = 45_000;
@@ -143,9 +168,23 @@
             get { lock (sync) { return samples >= MinSamplesToSchedule; } }
         }
 
+        /// <summary>The lifetime judged by the whole fleet's share of hits.</summary>
         internal TimeSpan EffectiveLifetime()
         {
             lock (sync) { return lifetime; }
+        }
+
+        /// <summary>The lifetime judged by gap band, which the queue schedules on.</summary>
+        internal TimeSpan BandLifetime()
+        {
+            lock (sync) { return bandLifetime; }
+        }
+
+        /// <summary>The longest gap at which prefixes were seen to survive, without the band beyond it that
+        /// <see cref="BandLifetime"/> may be trying out.</summary>
+        internal TimeSpan VerifiedLifetime()
+        {
+            lock (sync) { return bandVerified < bandLifetime ? bandVerified : bandLifetime; }
         }
 
         /// <summary>Biased upward from the mean so a variance spike shrinks the cohort rather than
@@ -193,15 +232,18 @@
             lock (sync) { return Math.Clamp(nonResidentShare, 0d, 0.9d); }
         }
 
-        internal SurvivalSnapshot Describe()
+        /// <param name="byBand">Describe the lifetime judged by gap band instead of the fleet-wide one.</param>
+        internal SurvivalSnapshot Describe(bool byBand = false)
         {
             lock (sync)
             {
+                TimeSpan shown = byBand ? bandLifetime : lifetime;
                 string source = samples < MinSamplesToSchedule ? "default"
-                    : lifetime >= LifetimeCeiling() ? "capped-by-brief-idle"
+                    : byBand && shown >= MaxBandLifetime ? "measured, at its cap"
+                    : shown >= LifetimeCeiling() ? "capped-by-brief-idle"
                     : "measured";
-                return new SurvivalSnapshot(samples, reusableSamples, reusableHits, deadZoneDispatches,
-                    lifetime, source,
+                return new SurvivalSnapshot(samples, reusableSamples, reusableHits, byBand ? bandDeadZoneDispatches : deadZoneDispatches,
+                    shown, source,
                     TimeSpan.FromMilliseconds(warmServiceMs), TimeSpan.FromMilliseconds(coldServiceMs),
                     nonResidentShare);
             }
@@ -288,6 +330,7 @@
                 // is precisely what the 99% target forbids. It is counted separately because it is
                 // the single number that says whether the scheduler is doing its job.
                 if (gap > lifetime && gap < KliveLLM.BriefSessionIdleLimit) deadZoneDispatches++;
+                if (gap > bandLifetime && gap < KliveLLM.BriefSessionIdleLimit) bandDeadZoneDispatches++;
 
                 if (wasResident)
                 {
@@ -296,14 +339,67 @@
                     {
                         // Do not wait an hour for the decay to notice. Halve immediately, re-earn upward.
                         lifetime = ClampLifetime(TimeSpan.FromMilliseconds(lifetime.TotalMilliseconds / 2));
+                        bandLifetime = ClampLifetime(TimeSpan.FromMilliseconds(bandLifetime.TotalMilliseconds / 2));
                         residentMissStreak = 0;
                         consecutiveRaiseVotes = 0;
+                        bandRaiseVotes = 0;
                         return;
                     }
                 }
 
                 Reestimate(nowUtc);
+                ReestimateByBand(nowUtc);
             }
+        }
+
+        /// <summary>
+        /// The same walk as <see cref="Reestimate"/>, with one difference in what counts as evidence. A few percent of
+        /// continuations miss whatever their age, and against a flat 99% bar those alone held the lifetime at its floor
+        /// while every prefix up to two minutes old was still being served. So a band convicts itself only when it
+        /// survives clearly worse than the bands under 30 s do. Without such samples the yardstick is a perfect one,
+        /// which errs towards a shorter lifetime.
+        /// </summary>
+        private void ReestimateByBand(DateTime nowUtc)
+        {
+            if (samples < MinSamplesToSchedule) return;
+
+            double shortWeight = 0, shortHits = 0;
+            int band = 0;
+            for (; BucketEdgesSeconds[band] <= YardstickSeconds; band++) { shortWeight += bucketWeight[band]; shortHits += bucketHits[band]; }
+            double yardstick = shortWeight < MinBucketWeight ? 1d : shortHits / shortWeight;
+            if (yardstick < WorstYardstick)
+            {
+                bandVerified = bandLifetime = MinLifetime;
+                bandRaiseVotes = 0;
+                return;
+            }
+
+            double luck = Math.Min(yardstick, LuckiestYardstick);
+            bool failed = false;
+            bandVerified = MinLifetime;
+            for (; band < BucketEdgesSeconds.Length && BucketEdgesSeconds[band] <= MaxBandLifetime.TotalSeconds; band++)
+            {
+                if (bucketWeight[band] < MinBucketWeight) continue;
+                double chance = 3d * Math.Sqrt(luck * (1d - luck) / bucketWeight[band]);
+                if (bucketHits[band] / bucketWeight[band] < yardstick - BandMargin - chance) { failed = true; break; }
+                bandVerified = TimeSpan.FromSeconds(BucketEdgesSeconds[band]);
+            }
+            if (failed)
+            {
+                // No way up while the evidence lasts, not even to the band below: that puts turns right at the edge.
+                if (bandVerified < bandLifetime) bandLifetime = bandVerified;
+                bandRaiseVotes = 0;
+                return;
+            }
+
+            TimeSpan target = bandVerified > bandLifetime ? bandVerified : NextBucketUp(bandLifetime);
+            if (target > MaxBandLifetime) target = MaxBandLifetime;
+            if (target <= bandLifetime) { bandRaiseVotes = 0; return; }
+            if (++bandRaiseVotes < 3) return;
+            if (nowUtc - bandRaisedAtUtc < bandLifetime) return;
+            bandLifetime = target;
+            bandRaisedAtUtc = nowUtc;
+            bandRaiseVotes = 0;
         }
 
         private void Reestimate(DateTime nowUtc)

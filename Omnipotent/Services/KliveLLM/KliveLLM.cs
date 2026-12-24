@@ -271,9 +271,11 @@ namespace Omnipotent.Services.KliveLLM
             => sharedAIRouterFairUse.Describe();
 
         /// <summary>
-        /// The measured prefix lifetime the shared envelope is scheduling against, or null while the
-        /// curve is still guessing. Prompt assembly needs this to tell a continuation whose prefix is
-        /// still alive from one whose prefix the provider dropped minutes ago.
+        /// The measured prefix lifetime prompt assembly goes by, or null while the curve is still
+        /// guessing. It needs this to tell a continuation whose prefix is still alive from one whose
+        /// prefix the provider dropped minutes ago. Not the figure the queue schedules on
+        /// (<see cref="PrefixSurvivalMeter.BandLifetime"/>): following that one would change what the
+        /// model is sent.
         /// </summary>
         internal static TimeSpan? AIRouterMeasuredPrefixLifetime()
             => PrefixSurvivalMeter.Shared.HasEnoughEvidence

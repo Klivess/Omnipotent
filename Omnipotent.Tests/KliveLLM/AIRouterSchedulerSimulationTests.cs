@@ -95,6 +95,45 @@ namespace Omnipotent.Tests.KliveLLM
             Assert.True(solo.ReusableEfficiency >= 0.99);
         }
 
+        [Fact]
+        public void AFewMissesOfAnyAge_NoLongerHoldNewConversationsBack()
+        {
+            // The provider keeps a prefix for five minutes, and 3% of continuations miss whatever their age. The
+            // fleet-wide 99% bar reads that as a cache that dies at once and keeps only the smallest group warm.
+            var trace = SimulationOptions.Default with
+            {
+                Conversations = 11, BaseService = TimeSpan.FromSeconds(30), PrefillPenalty = TimeSpan.FromSeconds(60),
+                ProviderCacheLifetime = TimeSpan.FromMinutes(5), RandomMissShare = 0.03,
+            };
+            var before = Simulation.Run(trace with { LifetimeByBand = false }, AIRouterSchedulerMode.Enforce);
+            var after = Simulation.Run(trace, AIRouterSchedulerMode.Enforce);
+            output.WriteLine($"fleet-wide share: {before}; {before.Curve}");
+            output.WriteLine($"by gap band     : {after}; {after.Curve}");
+
+            Assert.True(after.MeanFirstTurnWait < before.MeanFirstTurnWait,
+                $"first turns waited {after.MeanFirstTurnWait:0}s on average, {before.MeanFirstTurnWait:0}s before");
+            Assert.True(after.ReusableEfficiency > before.ReusableEfficiency - 0.01);
+            Assert.True(after.CompletedTurns >= before.CompletedTurns);
+        }
+
+        [Fact]
+        public void AProviderThatKeepsAPrefixForOnlyAMinute_BringsTheLifetimeDown_WithoutACollapse()
+        {
+            var trace = SimulationOptions.Default with
+            {
+                Conversations = 11, BaseService = TimeSpan.FromSeconds(20), PrefillPenalty = TimeSpan.FromSeconds(30),
+                ProviderCacheLifetime = TimeSpan.FromSeconds(60), RandomMissShare = 0.03,
+            };
+            var before = Simulation.Run(trace with { LifetimeByBand = false }, AIRouterSchedulerMode.Enforce);
+            var after = Simulation.Run(trace, AIRouterSchedulerMode.Enforce);
+            output.WriteLine($"fleet-wide share: {before}; {before.Curve}");
+            output.WriteLine($"by gap band     : {after}; {after.Curve}");
+
+            Assert.True(after.FinalLifetime <= TimeSpan.FromSeconds(60), $"still schedules on {after.FinalLifetime.TotalSeconds:0}s");
+            Assert.True(after.CompletedTurns >= before.CompletedTurns * 0.85,
+                $"{after.CompletedTurns} turns against {before.CompletedTurns}");
+        }
+
         // ── The model ──────────────────────────────────────────────────────────────────────────
 
         private readonly record struct SimulationOptions(
@@ -107,7 +146,9 @@ namespace Omnipotent.Tests.KliveLLM
             TimeSpan MaxIdleGap,
             TimeSpan BaseService,
             TimeSpan PrefillPenalty,
-            TimeSpan ProviderCacheLifetime)
+            TimeSpan ProviderCacheLifetime,
+            double RandomMissShare = 0d,
+            bool LifetimeByBand = true)
         {
             /// <summary>
             /// Shaped after the real thing: streaming Commander/worker turns that hold a slot for their
@@ -141,12 +182,18 @@ namespace Omnipotent.Tests.KliveLLM
             internal int LeastServedConversation;
             internal double MeanTurnsPerConversation;
             internal string Curve = "";
+            internal int FirstTurns;
+            internal double FirstTurnWaitSeconds;
+            internal TimeSpan FinalLifetime;
+
+            internal double MeanFirstTurnWait => FirstTurns > 0 ? FirstTurnWaitSeconds / FirstTurns : 0d;
 
             internal double ReusableEfficiency => ReusableSamples > 0 ? (double)ReusableHits / ReusableSamples : 1d;
 
             public override string ToString()
                 => $"{CompletedTurns} turns, efficiency {ReusableEfficiency:P2} " +
-                   $"({ReusableHits}/{ReusableSamples}), dead-zone {DeadZoneDispatches}, parked {ParkedDispatches}";
+                   $"({ReusableHits}/{ReusableSamples}), dead-zone {DeadZoneDispatches}, parked {ParkedDispatches}, " +
+                   $"first turns waited {MeanFirstTurnWait:0}s";
         }
 
         private sealed class Conversation
@@ -191,6 +238,7 @@ namespace Omnipotent.Tests.KliveLLM
             internal static Result Run(SimulationOptions options, AIRouterSchedulerMode mode)
             {
                 var rng = new Random(20260914);
+                var misses = new Random(20260914);
                 var result = new Result();
                 var clock = new LimiterClock(Start);
                 var meter = new PrefixSurvivalMeter();
@@ -203,6 +251,7 @@ namespace Omnipotent.Tests.KliveLLM
                 var limiter = new AIRouterFairUseLimiter(options.Slots, AIRouterFairUseLimiter.PolicyMaxRequestsPerMinute,
                     AIRouterFairUseLimiter.PolicyMaxTokensPerMinute, clock.Now, clock.DelayAsync, meter);
                 limiter.SetMode(mode);
+                limiter.SetLifetimeByBand(options.LifetimeByBand);
 
                 // The provider's radix cache: when each prefix was last written, and therefore whether
                 // it is still there. Nothing tells us this in production, which is the whole reason the
@@ -236,7 +285,7 @@ namespace Omnipotent.Tests.KliveLLM
                         queue.Remove(pending);
                         Slot free = Array.Find(slots, s => s.Occupant == null)
                             ?? throw new Xunit.Sdk.XunitException("the limiter admitted more requests than it has slots");
-                        Dispatch(pending, free, providerCache, options, clock.UtcNow, result);
+                        Dispatch(pending, free, providerCache, options, misses, clock.UtcNow, result);
                     }
                 }
 
@@ -314,7 +363,8 @@ namespace Omnipotent.Tests.KliveLLM
                 }
                 result.MeanTurnsPerConversation = (double)result.CompletedTurns / conversations.Count;
                 result.FinalK = limiter.Describe().WarmCohortSize;
-                var curve = meter.Describe();
+                var curve = meter.Describe(options.LifetimeByBand);
+                result.FinalLifetime = curve.Lifetime;
                 result.Curve = $"T_eff={curve.Lifetime.TotalSeconds:0}s ({curve.LifetimeSource}), " +
                     $"S_warm={curve.WarmServiceTime.TotalSeconds:0}s, S_cold={curve.ColdServiceTime.TotalSeconds:0}s, " +
                     $"beta={curve.NonResidentSlotShare:P0}, K={result.FinalK}";
@@ -322,14 +372,14 @@ namespace Omnipotent.Tests.KliveLLM
             }
 
             private static void Dispatch(Pending pending, Slot slot, Dictionary<string, DateTime> providerCache,
-                SimulationOptions options, DateTime now, Result result)
+                SimulationOptions options, Random misses, DateTime now, Result result)
             {
                 Conversation conversation = pending.Conversation;
                 string key = conversation.Key;
 
                 bool providerHasIt = providerCache.TryGetValue(key, out DateTime writtenAt)
                     && now - writtenAt <= options.ProviderCacheLifetime;
-                bool hit = pending.Reusable && providerHasIt;
+                bool hit = pending.Reusable && providerHasIt && misses.NextDouble() >= options.RandomMissShare;
 
                 if (pending.Reusable)
                 {
@@ -337,6 +387,11 @@ namespace Omnipotent.Tests.KliveLLM
                     if (hit) result.ReusableHits++;
                     else if (now - conversation.LastDispatchAt < Omnipotent.Services.KliveLLM.KliveLLM.BriefSessionIdleLimit)
                         result.DeadZoneDispatches++;
+                }
+                else
+                {
+                    result.FirstTurns++;
+                    result.FirstTurnWaitSeconds += (now - pending.EnqueuedAt).TotalSeconds;
                 }
                 if (now - pending.EnqueuedAt > TimeSpan.FromSeconds(5)) result.ParkedDispatches++;
 

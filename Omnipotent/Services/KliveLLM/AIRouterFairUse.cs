@@ -107,6 +107,10 @@
         /// prefill is over. Off: they share one, and both are held until the answer is complete.</summary>
         private bool separatePermits = true;
 
+        /// <summary>On: the queue schedules on the lifetime judged by gap band. Off: on the one that a few misses of
+        /// any age pull down for the whole fleet.</summary>
+        private bool lifetimeByBand = true;
+
         /// <summary>Live conversations (owner id → expiry) currently holding a slot back from the
         /// fleet. Any number of owners hold the same one slot: it is "keep one free for Klives",
         /// not "one per open tab".</summary>
@@ -180,7 +184,7 @@
             lock (sync)
             {
                 Prune(now);
-                var curve = survival.Describe();
+                var curve = survival.Describe(lifetimeByBand);
                 return new Snapshot(
                     InFlight: inFlight,
                     RequestsInWindow: window.Count,
@@ -254,6 +258,9 @@
         /// <summary>The slots background work may use right now.</summary>
         private int BackgroundParallelLocked(DateTime now) => maxParallel - ReservedSlotsLocked(now);
 
+        /// <summary>The cache lifetime every scheduling decision is made with.</summary>
+        private TimeSpan SchedulingLifetimeLocked() => lifetimeByBand ? survival.BandLifetime() : survival.EffectiveLifetime();
+
         /// <summary>
         /// Is there work for this conversation family currently queued, or admitted within the last
         /// <see cref="InFlightPatience"/>?
@@ -303,7 +310,7 @@
             lock (sync)
             {
                 if (!survival.HasEnoughEvidence) return 0;
-                var curve = survival.Describe();
+                var curve = survival.Describe(lifetimeByBand);
                 double service = Math.Max(1d, survival.ExpectedServiceTime().TotalSeconds);
                 double usable = Math.Clamp(1d - curve.NonResidentSlotShare, 0.1d, 1d);
                 // Background work can only use the unreserved slots, so the fleet budget is costed on those.
@@ -319,6 +326,8 @@
 
         internal void SetSeparatePermits(bool on) { lock (sync) { separatePermits = on; DispatchLocked(); } }
 
+        internal void SetLifetimeByBand(bool on) { lock (sync) { lifetimeByBand = on; DispatchLocked(); } }
+
         /// <summary>
         /// The one line that tells Klives the truth about capacity: how many conversations can be kept
         /// warm, how many there actually are, and therefore how oversubscribed the key is. Returned at
@@ -331,7 +340,7 @@
             lock (sync)
             {
                 DateTime now = nowUtc();
-                var curve = survival.Describe();
+                var curve = survival.Describe(lifetimeByBand);
                 int k = residency.K;
                 bool changed = k != lastReportedK;
                 if (!changed && now - lastCapacityReportUtc < CapacityReportInterval) return null;
@@ -454,7 +463,7 @@
             DateTime now = nowUtc();
             Prune(now);
             ExpireGraces(now);
-            TimeSpan lifetime = survival.EffectiveLifetime();
+            TimeSpan lifetime = SchedulingLifetimeLocked();
             TimeSpan warmService = survival.WarmServiceTime();
             // The waiting set is what tells residency which conversations are mid-wake, so it never
             // expires or evicts one whose next turn is already queued. The cohort is sized on the slots
@@ -497,7 +506,7 @@
                 // Observe: record the decision that WOULD have been taken, then dispatch anyway.
                 if (bestWouldPark) wouldHavePark++;
                 waiters.Remove(best);
-                best.Grant(AdmitLocked(best, now, bestPastDeadline, lifetime));
+                best.Grant(AdmitLocked(best, now, bestPastDeadline));
             }
         }
 
@@ -517,7 +526,7 @@
             return free - HeldForOthersLocked(info.PrefixKey, now) < 2;
         }
 
-        private AIRouterFairUseLease AdmitLocked(Waiter self, DateTime now, bool pastDeadline, TimeSpan lifetime)
+        private AIRouterFairUseLease AdmitLocked(Waiter self, DateTime now, bool pastDeadline)
         {
             var node = window.AddLast(new WindowEntry(now, self.Reserved));
             windowTokens += self.Reserved;
@@ -529,8 +538,9 @@
             residency.OnDispatch(self.Info, now, pastDeadline);
             // A speech call has no prefill, so it must not hold the one cold-prefill permit. Nor does a
             // continuation whose prefix the provider still has, though it lost its seat in the cohort.
+            TimeSpan stillCached = lifetimeByBand ? survival.VerifiedLifetime() : survival.EffectiveLifetime();
             bool cold = !wasResident && !self.Info.IsPrefixless
-                && !(separatePermits && gap is { } idle && idle <= lifetime);
+                && !(separatePermits && gap is { } idle && idle <= stillCached);
             if (cold) coldInFlight++;
             CountSlackLocked(self.Info, +1);
             if (AIRouterResidencyScheduler.IsLive(self.Info.Class)) liveInFlight++;
