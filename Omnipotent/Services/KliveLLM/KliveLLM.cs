@@ -2605,14 +2605,19 @@ namespace Omnipotent.Services.KliveLLM
             return await SendWithFallbackAsync(plan, who, cancellationToken, requested, async (route, primaryModel) =>
             {
                 RemoteLLMProviderConfiguration remoteProvider = route.Config!;
+                // Added routers and OpenAI refuse an empty tools array ("omit the field entirely"): every call that offers no
+                // tools failed there. AIRouter and OpenRouter take one, and keep the bytes they have always been sent.
+                bool omitTools = tools is { Count: 0 }
+                    && remoteProvider.Provider is LLMProvider.CustomOpenAI or LLMProvider.OpenAI
+                    && await SwitchedOnAsync(OmitEmptyToolsSwitch);
                 HFWrapper.HFLLMInferenceRequest payload = new HFWrapper.HFLLMInferenceRequest()
                 {
                     model = primaryModel,
                     stream = false,
                     max_tokens = maxTokensOverride,
-                    // Sent as given, an empty list included: no caller's request bytes change here. A caller
-                    // that must not send an empty array passes none (the gateway does), and the key is left out.
-                    tools = tools,
+                    // Otherwise sent as given, an empty list included. A caller that must never send an empty
+                    // array passes none (the gateway does), and the key is left out.
+                    tools = omitTools ? null : tools,
                     tool_choice = toolChoice,
                     response_format = responseFormat,
                 };
