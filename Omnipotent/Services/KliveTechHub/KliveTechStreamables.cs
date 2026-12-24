@@ -456,6 +456,10 @@ namespace Omnipotent.Services.KliveTechHub
             if (liveMessage != null)
             {
                 PublishStreamLiveMessage(gadget.gadgetID, sample.StreamID, liveMessage);
+                if (string.Equals(sample.StreamID, BatteryStreamID, StringComparison.OrdinalIgnoreCase))
+                {
+                    _ = ApplyBatteryReading(gadget, sample.Value);
+                }
             }
         }
 
