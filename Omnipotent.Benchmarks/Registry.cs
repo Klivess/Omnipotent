@@ -86,5 +86,18 @@ public static class Registry
         () => new OmniLlmQuestionBenchmark(),
         () => new RefusedCaptionBenchmark(),
         () => new RefusedLabellerBenchmark(),
+        () => new AIRouterMessageWaitBenchmark(),
+        () => new ComputerWakeBenchmark(false),
+        () => new ComputerWakeBenchmark(true),
+        () => new SlowFirstPictureBenchmark(),
+        () => new GrepWorkspaceBenchmark(),
+        () => new KliveAgentScriptBenchmark(),
+        () => new KliveAgentBlockedScriptBenchmark(),
+        () => new StewardLogSearchBenchmark(1),
+        () => new StewardLogSearchBenchmark(31),
+        () => new StewardLogSearchBenchmark(1, 3),
+        () => new StewardLogCatchUpBenchmark(),
+        () => new ToolCallBookkeepingBenchmark(),
+        () => new V2ToolCallBenchmark(),
     ];
 }

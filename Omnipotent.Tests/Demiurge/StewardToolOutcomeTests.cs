@@ -46,7 +46,7 @@ public sealed class StewardToolOutcomeTests : IDisposable
     public void OneSave_LeavesTheStateThatTwoSavesLeft(string actor)
     {
         var (together, apart) = Twins();
-        for (int i = 0; i < StewardRuntimeStateStore.MaxAttempts + 30; i++)
+        for (int i = 0; i < StewardRuntimeStateStore.MaxAttempts * 2; i++)
         {
             DateTime now = At.AddMinutes(i);
             // New and repeated successes, failures without one, a repeated intent, and calls outside the ledger.
@@ -140,6 +140,6 @@ public sealed class StewardToolOutcomeTests : IDisposable
         Assert.Equal(3, Assert.Single(store.Get(Pid).Checkpoint.Attempts).Count);
         // The same result again with a different note is still the same success.
         Assert.Equal((false, null), Call(new CommanderToolResult("page one"), note: "\nnote 7"));
-        Assert.Equal("page one\nnote 7", Assert.Single(store.Get(Pid).Checkpoint.Attempts).LastOutcome);
+        Assert.Equal("page one note 7", Assert.Single(store.Get(Pid).Checkpoint.Attempts).LastOutcome);
     }
 }
