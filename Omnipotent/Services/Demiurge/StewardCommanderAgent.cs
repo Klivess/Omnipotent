@@ -612,12 +612,12 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
                     }, "path")),
 
                 // ── stimulus hooks: shape what wakes you ──
-                Tool("create_stimulus_hook", "Subscribe to a durable stimulus source so events wake you (or a sub-agent). Sources: timer {intervalSeconds, firstRunUtc?}; timers are wall-clock anchored across restarts and emit one catch-up wake after downtime. Other sources: webhook {}, file-watch {path relative to /project}, screen-diff {agentID?, intervalSeconds?, threshold?}, script {script, pollSeconds}, email {to?, from?, subjectContains?, mailbox?, bodyContains?}, discord {channelId?, authorId?, contains?} (messages from people, other bots and webhooks; KliveBot's own never count), process-exit {processName?|pid?, pollSeconds?}. Spec filters are optional; the recognition criterion still triages what actually counts.",
+                Tool("create_stimulus_hook", "Subscribe to a durable stimulus source so events wake you (or a sub-agent). Sources: timer {intervalSeconds, firstRunUtc?}; timers are wall-clock anchored across restarts and emit one catch-up wake after downtime. Other sources: webhook {}, file-watch {path relative to /project}, screen-diff {agentID?, intervalSeconds?, threshold?}, script {script, pollSeconds}, email {to?, from?, subjectContains?, mailbox?, bodyContains?}, discord {channelId?, authorId?, contains?} (messages from people, other bots and webhooks; KliveBot's own never count), process-exit {processName?|pid?, pollSeconds?}. Spec filters are optional; the recognition criterion still triages what actually counts. Timers are not triaged: each one wakes its agent, the criterion is shown to it as what the timer is for, and while it waits a newer firing replaces the older one.",
                     Obj(new
                     {
                         sourceKind = Str("timer | webhook | file-watch | screen-diff | script | email | discord | process-exit"),
                         sourceSpec = new { type = "object", description = "Source-specific spec object (see tool description). For timer, intervalSeconds defaults to 3600 and firstRunUtc is optional ISO-8601 UTC." },
-                        criterion = Str("Natural-language recognition criterion: when does a raw event count? Empty = always deliver."),
+                        criterion = Str("Natural-language recognition criterion: when does a raw event count? Empty = always deliver. For a timer: what the timer is for."),
                         destinationAgentID = Str("Which agent the confirmed stimulus wakes (default: you)."),
                     }, "sourceKind")),
 

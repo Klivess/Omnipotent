@@ -52,6 +52,7 @@ namespace Omnipotent.Services.Demiurge
         private readonly ConcurrentDictionary<string, ConcurrentQueue<InstantReplyNote>> instantReplies = new(StringComparer.Ordinal);
 
         private readonly StewardStimulusReceipts stimulusReceipts = new();
+        private readonly StewardTimerTurns timerTurns = new();
 
         /// <summary>Model turns sent at interactive priority after Klives speaks, until the Commander answers
         /// him. Bounded: a wake can run for hours and must not hold the front of the queue that long.</summary>
@@ -282,11 +283,13 @@ namespace Omnipotent.Services.Demiurge
         /// the queue then offers the stimulus again. A wake that already carries the stimulus (it was held for
         /// capacity and has since been resumed) is its receipt, and no other is started.
         /// </summary>
-        public string? WakeForStimulus(Steward steward, string trigger)
+        /// <param name="timer">The envelope when the stimulus is a timer, which takes turns with the inbox.</param>
+        public string? WakeForStimulus(Steward steward, string trigger, Stimulus.StimulusEnvelope? timer = null)
         {
             if (steward.Status is not (StewardStatus.Active or StewardStatus.Planning)) return null;
             lock (WakeGate(steward.StewardID))
             {
+                if (timer != null && !stimulusReceipts.Holds(steward.StewardID, trigger)) timerTurns.Waits(timer, trigger);
                 string? receipt = WakeForStimulusLocked(steward, trigger);
                 // A refusal by a running wake ends with that wake, so it is not remembered past it.
                 if (receipt == null && !activeWakeCts.ContainsKey(steward.StewardID))
@@ -307,11 +310,14 @@ namespace Omnipotent.Services.Demiurge
         /// The queue offers everything it holds again every 2 s, and each full attempt reads and parses the
         /// Steward's state file: 280 waiting timers cost about 880 MB of garbage a second. The stimulus stays in the queue.
         /// </summary>
-        public bool WouldRefuseStimulus(string stewardID, string trigger)
+        public bool WouldRefuseStimulus(string stewardID, string trigger, Stimulus.StimulusEnvelope? timer = null)
         {
             bool refusedJustNow = refusedAt.TryGetValue(stewardID, out long at)
                 && System.Diagnostics.Stopwatch.GetElapsedTime(at) < RefusalHolds;
-            return (refusedJustNow || activeWakeCts.ContainsKey(stewardID)) && !stimulusReceipts.Holds(stewardID, trigger);
+            bool refuses = (refusedJustNow || activeWakeCts.ContainsKey(stewardID)) && !stimulusReceipts.Holds(stewardID, trigger);
+            // The wake that ends next picks what follows it before the queue offers this again.
+            if (refuses && timer != null) timerTurns.Waits(timer, trigger);
+            return refuses;
         }
 
         private string? WakeForStimulusLocked(Steward steward, string trigger)
@@ -439,14 +445,22 @@ namespace Omnipotent.Services.Demiurge
             // survive a provider failure/cancellation so it can be replayed; the old exact-match
             // removal acknowledged it before the model had even seen it.
             // A wake let in for his message carries that one, so that its failures count against it.
-            var claimed = parent.RuntimeState.TryClaimNextTrigger(steward.StewardID, wakeID, acquired.Lease.Generation,
-                preferTriggerID: hisMessage?.TriggerID);
-            string effectiveTrigger = claimed.Claimed && claimed.Trigger != null
+            // Every second wake goes to a waiting timer, never one for Klives or a watchdog recovery: an inbox with
+            // hundreds of old items used to go first each time, so no timer ever got a wake. The queue still holds
+            // the timer and finds this wake to be its receipt when it offers it again.
+            string? timerTrigger = klivesWaiting || hisMessage != null
+                || triggerDescription.StartsWith("[watchdog recovery]", StringComparison.Ordinal)
+                    ? null : timerTurns.Next(steward.StewardID, DateTime.UtcNow);
+            var claimed = timerTrigger != null
+                ? new StewardWakeTriggerClaimResult(false, runtime, null, "A timer has this turn.")
+                : parent.RuntimeState.TryClaimNextTrigger(steward.StewardID, wakeID, acquired.Lease.Generation,
+                    preferTriggerID: hisMessage?.TriggerID);
+            string effectiveTrigger = timerTrigger ?? (claimed.Claimed && claimed.Trigger != null
                 ? claimed.Trigger.Payload
-                : triggerDescription;
+                : triggerDescription);
             string? claimedTriggerID = claimed.Claimed ? claimed.Trigger?.TriggerID : null;
-            // Let in for his message, the wake does not carry what it was called with. A refusal would have kept that.
-            if (hisMessage != null && queueIfBusy && !string.Equals(effectiveTrigger, triggerDescription, StringComparison.Ordinal))
+            // Let in for his message or a timer, the wake does not carry what it was called with. A refusal would have kept that.
+            if ((hisMessage != null || timerTrigger != null) && queueIfBusy && !string.Equals(effectiveTrigger, triggerDescription, StringComparison.Ordinal))
                 HoldTrigger(steward.StewardID, triggerDescription, fromKlives);
             // Its in-memory twin is still there if the wake it was queued behind made no model call. Left in, it
             // would start another wake after this one.
@@ -502,6 +516,7 @@ namespace Omnipotent.Services.Demiurge
             }
 
             stimulusReceipts.Started(steward.StewardID, wakeID, effectiveTrigger);
+            timerTurns.Started(steward.StewardID, effectiveTrigger);
             var start = parent.Timings?.BeginDetached(StewardTimingKinds.AgentStart, steward.StewardID, "commander");
             if (start != null)
             {

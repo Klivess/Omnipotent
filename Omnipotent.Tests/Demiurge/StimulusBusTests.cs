@@ -412,6 +412,8 @@ namespace Omnipotent.Tests.Demiurge
             string marker = "criterion-" + Guid.NewGuid().ToString("N");
             var ranAs = new TaskCompletionSource<WorkTag?>(TaskCreationOptions.RunContinuationsAsynchronously);
             var log = new StewardEventLogStore(_ => { });
+            // A timer is not triaged: its delivery is written to the event log instead.
+            log.EventAppended += e => { if (kind == "timer" && e.Text.Contains(marker)) ranAs.TrySetResult(WorkMeter.Current); };
             var hooks = new StimulusHookStore(log);
             var stewards = new StewardStore(_ => { });
             var triage = new StimulusAgent((_, prompt) => { if (prompt.Contains(marker)) ranAs.TrySetResult(WorkMeter.Current); return Task.FromResult<string?>("IGNORE: x"); }, _ => { });

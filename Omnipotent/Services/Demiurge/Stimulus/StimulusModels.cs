@@ -73,6 +73,8 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         public DateTime? ExpiresAt { get; set; }
         /// <summary>Set after triage: the Stimulus Agent's one-line verdict delivered alongside the payload.</summary>
         public string? Verdict { get; set; }
+        /// <summary>A timer going off is itself the event: it is never triaged, and while it waits only its newest firing is kept.</summary>
+        internal bool IsTimer => SourceKind.Equals("timer", StringComparison.OrdinalIgnoreCase);
         /// <summary>Agent this envelope is addressed to; stamped by the queue at enqueue time.</summary>
         public string DestinationAgentID { get; set; } = "commander";
         /// <summary>Machine-readable wake semantics. Payload remains evidence for the model; these

@@ -726,7 +726,7 @@ namespace Omnipotent.Services.Demiurge
             // messages to a live agent are steering, which a running wake accepts.
             bool steering = directed && (toCommander || agent != null);
             if (!steering && (agent == null
-                    ? CommanderRunner.WouldRefuseStimulus(steward.StewardID, trigger)
+                    ? CommanderRunner.WouldRefuseStimulus(steward.StewardID, trigger, env.IsTimer ? env : null)
                     : SubAgentRunner.WouldRefuseStimulus(steward.StewardID, agent.AgentID, trigger)))
                 return Task.FromResult<string?>(null);
 
@@ -753,7 +753,7 @@ namespace Omnipotent.Services.Demiurge
             if (agent == null)
                 return Task.FromResult(toCommander && directed
                     ? CommanderRunner.DeliverAgentMessage(steward, trigger)
-                    : CommanderRunner.WakeForStimulus(steward, trigger));
+                    : CommanderRunner.WakeForStimulus(steward, trigger, env.IsTimer ? env : null));
             // Directed messages are live steering: if the worker is already running, fold the
             // message into that wake and return its receipt so the durable envelope is claimed.
             // Other stimulus kinds remain queued until they can start their own bounded wake.

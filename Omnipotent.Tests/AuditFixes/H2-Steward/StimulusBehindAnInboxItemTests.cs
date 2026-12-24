@@ -136,6 +136,56 @@ namespace Omnipotent.Tests.AuditFixes.H2_Steward
             Assert.Collection(Wakes(), w => Assert.Contains("held instruction", w.Text), w => Assert.Contains("webhook", w.Text));
         }
 
+        private StimulusEnvelope Timer(string hookID, string payload)
+        {
+            var env = Envelope("timer", payload);
+            env.HookID = hookID;
+            return env;
+        }
+
+        [Fact]
+        public async Task Timers_TakeTurnsWithTheInbox()
+        {
+            WireModel();
+            foreach (string item in new[] { "one", "two", "three" }) Hold("held " + item);
+            await svc.StimulusQueue.EnqueueAsync(Timer("a", "timer A"), "commander");
+            await svc.StimulusQueue.EnqueueAsync(Timer("b", "timer B"), "commander");
+            Assert.True(SpinWait.SpinUntil(() => { lock (asked) return asked.Count > 0; }, TimeSpan.FromSeconds(30)));
+            await Task.Delay(TimeSpan.FromSeconds(3)); // the queue offers both every 2 s
+
+            answers.SetResult();
+
+            Assert.True(SpinWait.SpinUntil(() => Wakes().Count >= 5, TimeSpan.FromSeconds(60)));
+            await Task.Delay(TimeSpan.FromSeconds(5)); // two retries' worth
+            Assert.Collection(Wakes(), w => Assert.Contains("timer A", w.Text), w => Assert.Contains("held one", w.Text),
+                w => Assert.Contains("timer B", w.Text), w => Assert.Contains("held two", w.Text), w => Assert.Contains("held three", w.Text));
+        }
+
+        [Fact]
+        public async Task AWakeKlivesWaitsFor_DoesNotGoToATimer()
+        {
+            FillTheFleet();
+            Hold("Finish the held instruction.");
+            Assert.Null(await Deliver(Timer("a", "timer A")));
+
+            Assert.NotNull(svc.CommanderRunner.Wake(steward, "Klives pressed resume.", urgent: true));
+
+            Assert.Contains("held instruction", Wakes()[0].Text);
+        }
+
+        [Fact]
+        public async Task AWakeThatGoesToATimer_KeepsWhatItWasStartedWith()
+        {
+            FillTheFleet();
+            Assert.Null(await Deliver(Timer("a", "timer A")));
+            svc.WakeAdmission.Configure(cap: 3);
+
+            Assert.NotNull(svc.CommanderRunner.Wake(steward, "Something else to do."));
+
+            Assert.Contains("timer A", Wakes()[0].Text);
+            Assert.Contains(svc.RuntimeState.ListPendingTriggers(steward.StewardID), t => t.Payload == "Something else to do.");
+        }
+
         [Theory]
         [InlineData("webhook", "commander")]
         [InlineData("inter-agent", "commander")]
@@ -205,15 +255,15 @@ namespace Omnipotent.Tests.AuditFixes.H2_Steward
 
             using (new FileStream(svc.RuntimeState.GetStatePath(steward.StewardID), FileMode.Open, FileAccess.Read, FileShare.None))
                 for (int i = 0; i < 20; i++) // a read of the locked file would throw
-                    Assert.Null(await Deliver(Envelope("timer", $"timer number {i};")));
+                    Assert.Null(await Deliver(Envelope("file-watch", $"file number {i};")));
 
-            for (int i = 0; i < 4; i++) await svc.StimulusQueue.EnqueueAsync(Envelope("timer", $"timer number {i};"), "commander");
+            for (int i = 0; i < 4; i++) await svc.StimulusQueue.EnqueueAsync(Envelope("file-watch", $"file number {i};"), "commander");
             if (!awake) FreeThePermit();
             answers.TrySetResult();
             string journal = Path.Combine(Omnipotent.Data_Handling.OmniPaths.GetPath(
                 Omnipotent.Data_Handling.OmniPaths.GlobalPaths.DemiurgeStimulusDirectory), steward.StewardID + "__h.queue.jsonl");
             Assert.True(SpinWait.SpinUntil(() => !File.Exists(journal), TimeSpan.FromSeconds(60)));
-            for (int i = 0; i < 4; i++) Assert.Single(Wakes(), w => w.Text.Contains($"timer number {i};"));
+            for (int i = 0; i < 4; i++) Assert.Single(Wakes(), w => w.Text.Contains($"file number {i};"));
         }
 
         [Theory]

@@ -38,6 +38,12 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         /// </summary>
         public async Task<TriageResult> EvaluateAsync(StimulusEnvelope env, string recognitionCriterion, string? emailContext = null)
         {
+            // A timer fires because the agent asked for that moment, and its payload says only which moment it
+            // is, so there is nothing to judge. The criterion says what the timer is for: the woken agent gets it.
+            if (env.IsTimer)
+                return new TriageResult(true, string.IsNullOrWhiteSpace(recognitionCriterion)
+                    ? "Timer; always delivered." : "What this timer is for: " + recognitionCriterion.Trim());
+
             // No criterion means "always relevant" — deliver as-is.
             if (string.IsNullOrWhiteSpace(recognitionCriterion))
             {

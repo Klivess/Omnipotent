@@ -20,7 +20,8 @@ namespace Omnipotent.Services.Demiurge.Stimulus
     ///     between unrelated agents.
     ///   * Supersession: for SupersedingByKey envelopes, a newer one with the same key overwrites
     ///     the pending record (skipping a fresh append) and carries a short TTL, so a
-    ///     high-frequency sensor never persists garbage or replays stale frames.
+    ///     high-frequency sensor never persists garbage or replays stale frames. A timer's firings
+    ///     replace each other the same way, by hook and without a TTL.
     ///
     /// In-process/single-host for V1 (matches the doc's "pool later"); a real broker is a
     /// documented V2 concern only if Demiurge spans multiple Omnipotent instances.
@@ -117,7 +118,11 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                 ? Path.Combine(dir, $"{stewardID}__{hookID}.queue.jsonl")
                 : throw new ArgumentException("Stimulus envelope steward and hook IDs must be plain identifiers.");
         private static string DestKey(string stewardID, string agentID) => $"{stewardID}/{agentID}";
-        private static string SupersedeKey(string stewardID, string sourceKey) => $"{stewardID}|{sourceKey}";
+        /// <summary>The slot in which a newer envelope replaces this one, or null when none does.</summary>
+        private static string? SupersedeKey(StimulusEnvelope env) =>
+            env.IsTimer ? $"{env.StewardID}|timer:{env.HookID}"
+            : env.Durability == StimulusDurability.SupersedingByKey && !string.IsNullOrEmpty(env.SupersessionKey)
+                ? $"{env.StewardID}|{env.SupersessionKey}" : null;
 
         private sealed class QueueLine
         {
@@ -137,9 +142,8 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             env.DestinationAgentID = destinationAgentID;
             string path = QueuePath(env.StewardID, env.HookID);
 
-            if (env.Durability == StimulusDurability.SupersedingByKey && !string.IsNullOrEmpty(env.SupersessionKey))
+            if (SupersedeKey(env) is { } sk)
             {
-                string sk = SupersedeKey(env.StewardID, env.SupersessionKey);
                 lock (GateFor(path))
                 {
                     if (supersedePending.TryGetValue(sk, out var pendingId))
@@ -387,17 +391,13 @@ namespace Omnipotent.Services.Demiurge.Stimulus
 
         private void ClearSupersedePending(StimulusEnvelope env)
         {
-            if (env.Durability == StimulusDurability.SupersedingByKey && !string.IsNullOrEmpty(env.SupersessionKey))
-            {
-                string sk = SupersedeKey(env.StewardID, env.SupersessionKey);
+            if (SupersedeKey(env) is { } sk)
                 supersedePending.TryRemove(new KeyValuePair<string, string>(sk, env.EnvelopeID));
-            }
         }
 
         private bool IsSuperseded(StimulusEnvelope env) =>
-            env.Durability == StimulusDurability.SupersedingByKey
-            && !string.IsNullOrEmpty(env.SupersessionKey)
-            && supersedePending.TryGetValue(SupersedeKey(env.StewardID, env.SupersessionKey), out var pendingId)
+            SupersedeKey(env) is { } sk
+            && supersedePending.TryGetValue(sk, out var pendingId)
             && !string.Equals(pendingId, env.EnvelopeID, StringComparison.Ordinal);
 
         private static bool IsClaimed(string envelopeID)
@@ -538,6 +538,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             if (!Directory.Exists(dir)) return;
             int replayed = 0;
             int unreadable = 0;
+            int olderTimers = 0;
             var pendingDispatch = new List<(StimulusEnvelope env, string destinationAgentID)>();
             foreach (var file in Directory.GetFiles(dir, "*.queue.jsonl"))
             {
@@ -559,6 +560,11 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                             try { parsed[i] = JsonConvert.DeserializeObject<QueueLine>(lines[i]); } catch { }
                             if (parsed[i]?.Delivered == true) deliveredIDs.Add(parsed[i]!.Envelope.EnvelopeID);
                         }
+                        // Timers waited here without replacing each other until December 2026, thousands of them.
+                        var newestTimers = parsed
+                            .Where(l => l is { Delivered: false } && l.Envelope.IsTimer && !deliveredIDs.Contains(l.Envelope.EnvelopeID))
+                            .GroupBy(l => l!.Envelope.HookID, StringComparer.Ordinal)
+                            .Select(g => g.Reverse().MaxBy(l => l!.Envelope.CreatedAt)).ToHashSet();
                         Journals.TryRemove(Path.GetFullPath(file), out _);
                         for (int i = 0; i < lines.Length; i++)
                         {
@@ -577,6 +583,12 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                                 changed = true;
                                 continue;
                             }
+                            if (ql.Envelope.IsTimer && !newestTimers.Contains(ql))
+                            {
+                                changed = true;
+                                olderTimers++;
+                                continue;
+                            }
 
                             // A process restart means an old claimed wake was interrupted. Persist
                             // the cleared claim before dispatch so another crash cannot resurrect it.
@@ -588,8 +600,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                             }
                             else kept.Add(raw);
 
-                            if (ql.Envelope.Durability == StimulusDurability.SupersedingByKey && !string.IsNullOrEmpty(ql.Envelope.SupersessionKey))
-                                supersedePending[SupersedeKey(ql.Envelope.StewardID, ql.Envelope.SupersessionKey)] = ql.Envelope.EnvelopeID;
+                            if (SupersedeKey(ql.Envelope) is { } sk) supersedePending[sk] = ql.Envelope.EnvelopeID;
                             pendingDispatch.Add((ql.Envelope, ql.DestinationAgentID));
                             replayed++;
                         }
@@ -608,6 +619,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             foreach (var item in pendingDispatch)
                 _ = DispatchReplayAsync(item.env, item.destinationAgentID);
             if (replayed > 0) log($"Stimulus bus replayed {replayed} undelivered envelope(s) on boot.");
+            if (olderTimers > 0) log($"Stimulus bus dropped {olderTimers} older timer firing(s): only the newest of each timer is kept.");
             if (unreadable > 0) log($"Stimulus bus preserved {unreadable} unreadable durable record(s) for operator recovery.");
         }
 
