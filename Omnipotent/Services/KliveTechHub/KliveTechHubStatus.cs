@@ -1146,6 +1146,7 @@ namespace Omnipotent.Services.KliveTechHub
             }
 
             rememberedDevices.TryRemove(address, out _);
+            savedDevices.TryRemove(address, out _);
             if (live != null)
             {
                 gadgetsByAddress.TryRemove(address, out _);

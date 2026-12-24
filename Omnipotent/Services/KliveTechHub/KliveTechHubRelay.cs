@@ -686,14 +686,10 @@ namespace Omnipotent.Services.KliveTechHub
                 gadgetsByAddress[deviceId] = gadget;
             }
 
-            try
-            {
-                await RememberKliveTechDevice(gadget);
-            }
-            catch (Exception ex)
-            {
-                await ServiceLogError(ex, $"Could not remember relayed gadget {gadget.name}.");
-            }
+            // Not awaited. This runs in the hub's receive loop, and its pings are only answered while that
+            // loop reads: waiting for a busy disk here made the hub drop the link and connect again, which
+            // saved the same files again.
+            _ = RememberRelayedGadgetAsync(gadget);
 
             CancellationToken connectionToken = gadget.ConnectionCancellation.Token;
             gadget.ActionDiscoveryTask = Task.Run(
@@ -730,6 +726,18 @@ namespace Omnipotent.Services.KliveTechHub
             if (announce && firstConnection)
             {
                 _ = NotifyGadgetFound(gadget.name);
+            }
+        }
+
+        private async Task RememberRelayedGadgetAsync(KliveTechGadget gadget)
+        {
+            try
+            {
+                await RememberKliveTechDevice(gadget);
+            }
+            catch (Exception ex)
+            {
+                await ServiceLogError(ex, $"Could not remember relayed gadget {gadget.name}.");
             }
         }
 
