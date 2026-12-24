@@ -1421,7 +1421,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 // Docker Desktop's WSL2 backend often returns from StartContainerAsync before the
                 // ephemeral host port is wired into the port proxy, so a single inspect races and
                 // sees no binding. Poll until Docker reports it (usually well under a second).
-                int hostPort = await WaitForHostPortAsync(docker, create.ID, ct)
+                int hostPort = await WaitForHostPortAsync(docker, create.ID, ScreenPortBudget, ct)
                     ?? throw new InvalidOperationException(
                         $"Container {create.ID[..12]} started but no host port was bound for VNC after waiting " +
                         $"(container state: {await DescribeStateAsync(docker, create.ID, ct)}).");
@@ -1505,12 +1505,43 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// has taken 81 seconds on the loaded server; giving up at 45 left it running with nobody knowing.</summary>
         internal static readonly TimeSpan ResumeBudget = TimeSpan.FromMinutes(4);
 
+        /// <summary>How long Docker may take to publish the screen port of a computer it has just started.</summary>
+        internal TimeSpan ScreenPortBudget { get; set; } = TimeSpan.FromSeconds(40);
+        /// <summary>The same for one that was already running, where the port should have been there.</summary>
+        internal TimeSpan RunningPortBudget { get; set; } = TimeSpan.FromSeconds(5);
+        /// <summary>A computer up for less than this may still be getting its ports from a start its caller gave up on.</summary>
+        internal static readonly TimeSpan PortsSettleWithin = TimeSpan.FromSeconds(60);
+
+        /// <summary>
+        /// Whether a computer should be stopped before it is started: it is recorded as asleep yet has run for a
+        /// while, so nothing can be using it. One that is awake is in use and is never stopped here, and neither is
+        /// one whose start time is unknown.
+        /// </summary>
+        internal static bool MayRestartUnreachable(bool suspended, string? startedAt, DateTimeOffset now) =>
+            suspended && DateTimeOffset.TryParse(startedAt, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AssumeUniversal, out var started) && now - started > PortsSettleWithin;
+
+        /// <summary>
+        /// Wakes a computer. One that Docker runs without a screen port used to be waited for and given up on at
+        /// every try, for ever; it is stopped and started again, once per call. The caller holds the owner's
+        /// provisioning gate.
+        /// </summary>
         public async Task ResumeContainerAsync(DesktopContainerRecord record, CancellationToken ct = default)
         {
             await WithDeadlineAsync(async token =>
             {
                 var docker = await GetClientAsync(token);
                 var inspect = await docker.Containers.InspectContainerAsync(record.ContainerID, token);
+                bool unreachable = inspect.State.Running && ResolveHostPort(inspect) == null
+                    && MayRestartUnreachable(record.Suspended, inspect.State.StartedAt, DateTimeOffset.UtcNow)
+                    && await WaitForHostPortAsync(docker, record.ContainerID, RunningPortBudget, token) == null;
+                if (unreachable)
+                {
+                    log($"Computer {ShortID(record.ContainerID)} runs but has no screen port, so it is stopped and started again. Before: {DescribeWiring(inspect)}.");
+                    await docker.Containers.StopContainerAsync(record.ContainerID, new ContainerStopParameters { WaitBeforeKillSeconds = 15 }, token);
+                    StewardTimingRun.Mark("stopping it, no screen port");
+                    inspect = await docker.Containers.InspectContainerAsync(record.ContainerID, token);
+                }
                 if (!inspect.State.Running)
                 {
                     await TryMoveToDesktopNetworkAsync(docker, record.ContainerID, token);
@@ -1527,7 +1558,13 @@ namespace Omnipotent.Services.Demiurge.Containers
                     await docker.Containers.StartContainerAsync(record.ContainerID, new ContainerStartParameters(), token);
                 }
                 StewardTimingRun.Mark("start container");
-                await ReadPortsAsync(docker, record, token);
+                try { await ReadPortsAsync(docker, record, ScreenPortBudget, token); }
+                finally
+                {
+                    if (unreachable)
+                        try { log($"Computer {ShortID(record.ContainerID)} after that restart: {DescribeWiring(await docker.Containers.InspectContainerAsync(record.ContainerID, token))}."); }
+                        catch (Exception ex) { log($"Computer {ShortID(record.ContainerID)} could not be looked at after that restart: {ex.Message}"); }
+                }
                 StewardTimingRun.Mark("network ports");
                 record.LastUsedAt = DateTime.UtcNow;
                 registry.Update(record);
@@ -1535,10 +1572,20 @@ namespace Omnipotent.Services.Demiurge.Containers
             }, ResumeBudget, "waking the computer", ct);
         }
 
-        /// <summary>Takes a running container's current ports into its record, which makes it awake.</summary>
-        private async Task ReadPortsAsync(DockerClient docker, DesktopContainerRecord record, CancellationToken ct)
+        /// <summary>A container's networks and published ports, for the log.</summary>
+        private static string DescribeWiring(ContainerInspectResponse inspect)
         {
-            int port = await WaitForHostPortAsync(docker, record.ContainerID, ct)
+            string networks = string.Join(", ", inspect.NetworkSettings?.Networks?.Select(n =>
+                $"{n.Key} {(string.IsNullOrEmpty(n.Value?.IPAddress) ? "without an address" : n.Value.IPAddress)}") ?? Array.Empty<string>());
+            string ports = string.Join(", ", inspect.NetworkSettings?.Ports?.Select(p =>
+                $"{p.Key} {(p.Value is { Count: > 0 } ? "on " + p.Value[0].HostPort : "unpublished")}") ?? Array.Empty<string>());
+            return $"{inspect.State?.Status ?? "unknown"} since {inspect.State?.StartedAt ?? "?"}, networks: {(networks.Length == 0 ? "none" : networks)}, ports: {(ports.Length == 0 ? "none" : ports)}";
+        }
+
+        /// <summary>Takes a running container's current ports into its record, which makes it awake.</summary>
+        private async Task ReadPortsAsync(DockerClient docker, DesktopContainerRecord record, TimeSpan budget, CancellationToken ct)
+        {
+            int port = await WaitForHostPortAsync(docker, record.ContainerID, budget, ct)
                 ?? throw new InvalidOperationException($"The computer has no screen port (container state: {await DescribeStateAsync(docker, record.ContainerID, ct)}).");
             var inspect = await docker.Containers.InspectContainerAsync(record.ContainerID, ct);
             record.VncHostPort = port;
@@ -1595,7 +1642,8 @@ namespace Omnipotent.Services.Demiurge.Containers
                     {
                         await WithDeadlineAsync(async token =>
                         {
-                            await ReadPortsAsync(await GetClientAsync(token), record, token);
+                            // One look: this runs every minute, so a port that is late is picked up next time.
+                            await ReadPortsAsync(await GetClientAsync(token), record, TimeSpan.Zero, token);
                             return true;
                         }, LookupBudget, "reading a computer's ports", ct);
                         record.LastUsedAt = DateTime.UtcNow; // from here it goes to sleep again like any other
@@ -1720,7 +1768,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 await WithDeadlineAsync(async token =>
                 {
                     await docker.Containers.StartContainerAsync(replacementID, new ContainerStartParameters(), token);
-                    int port = await WaitForHostPortAsync(docker, replacementID, token)
+                    int port = await WaitForHostPortAsync(docker, replacementID, ScreenPortBudget, token)
                         ?? throw new InvalidOperationException($"the replacement exited ({await DescribeStateAsync(docker, replacementID, token)})");
                     while (!await AnswersVncAsync(port, token)) await Task.Delay(500, token);
                     return true;
@@ -2150,12 +2198,13 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// <summary>
         /// Polls the container's inspect until Docker reports the ephemeral VNC host-port binding,
         /// working around the WSL2 backend race where StartContainerAsync returns early. Returns
-        /// null if the binding never appears within the window, or if the container exits first.
+        /// null if the binding does not appear within <paramref name="budget"/> (none looks once), or if the
+        /// container exits first.
         /// </summary>
-        private static async Task<int?> WaitForHostPortAsync(DockerClient docker, string containerID, CancellationToken ct)
+        private static async Task<int?> WaitForHostPortAsync(DockerClient docker, string containerID, TimeSpan budget, CancellationToken ct)
         {
             var waited = System.Diagnostics.Stopwatch.StartNew();
-            while (waited.Elapsed < TimeSpan.FromSeconds(40))
+            while (true)
             {
                 var inspect = await docker.Containers.InspectContainerAsync(containerID, ct);
                 int? port = ResolveHostPort(inspect);
@@ -2165,9 +2214,9 @@ namespace Omnipotent.Services.Demiurge.Containers
                 if (inspect.State is { Running: false, Restarting: false })
                     return null;
 
+                if (waited.Elapsed >= budget) return null;
                 await Task.Delay(waited.Elapsed < TimeSpan.FromSeconds(5) ? 250 : 1000, ct);
             }
-            return null;
         }
 
         /// <summary>How a container that no longer runs ended ("exited, exit 1"), or null when it runs or
