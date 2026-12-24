@@ -23,10 +23,10 @@ public partial class KliveLLM
         _ => false,
     };
 
-    /// <summary>Refuses a background call the provider is held for; otherwise says whether the call is the one that tries it again.</summary>
-    private bool EnterProviderHold(LlmPlannedRoute route, string model, long revision)
+    /// <summary>Refuses a background call the provider is held for; otherwise returns the number of the probe the call is, or 0.</summary>
+    private long EnterProviderHold(LlmPlannedRoute route, string model, long revision)
     {
-        if (Gates.EnterProvider(route.Router.Id, model, revision, out bool probe) is { } hold)
+        if (Gates.EnterProvider(route.Router.Id, model, revision, out long probe) is { } hold)
         {
             var left = Gates.Left(hold);
             throw new RemoteLLMException(RemoteLLMFailureKind.ProviderHeld, DescribeHold(hold), route.Router.Name, model, retryAfter: left) { HeldFor = left };
@@ -35,7 +35,7 @@ public partial class KliveLLM
     }
 
     /// <summary>Holds background calls after one was refused for good, and tells its caller for how long.</summary>
-    private async Task HoldProviderAsync(LlmPlannedRoute route, string model, RemoteLLMException refused, long revision, bool probe)
+    private async Task HoldProviderAsync(LlmPlannedRoute route, string model, RemoteLLMException refused, long revision, long probe)
     {
         string why = refused.Kind switch
         {
@@ -53,7 +53,7 @@ public partial class KliveLLM
     }
 
     private static string DescribeHold(LlmGates.ProviderHold hold) =>
-        hold.Reason + (hold.Probing ? "; one call is trying it again." : $"; one call tries it again at {hold.UntilUtc:HH:mm} UTC.");
+        hold.Reason + (hold.Probe != 0 ? "; one call is trying it again." : $"; one call tries it again at {hold.UntilUtc:HH:mm} UTC.");
 
     /// <summary>Why background calls of <paramref name="caller"/> are held for its provider right now, or null. Nothing to do
     /// with the routing policy, which <see cref="CheckRouteAsync"/> answers for.</summary>

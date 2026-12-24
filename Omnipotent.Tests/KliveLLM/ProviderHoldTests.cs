@@ -48,9 +48,9 @@ namespace Omnipotent.Tests.KliveLLM
         public void AHoldGrowsWithEachRefusedProbe_LetsOneProbeThrough_AndEndsWithAnAnswer()
         {
             var gates = new LlmGates(Now);
-            Assert.Null(gates.EnterProvider("nvidia", "m", 1, out bool probe));
-            Assert.False(probe);
-            Assert.Equal(Now() + Min(1), gates.HoldProvider("nvidia", "m", "refuses", null, 1, probe: false).UntilUtc);
+            Assert.Null(gates.EnterProvider("nvidia", "m", 1, out long probe));
+            Assert.Equal(0L, probe);
+            Assert.Equal(Now() + Min(1), gates.HoldProvider("nvidia", "m", "refuses", null, 1, probe: 0).UntilUtc);
 
             foreach (double next in new[] { 2, 5, 15, 15 })
             {
@@ -59,12 +59,12 @@ namespace Omnipotent.Tests.KliveLLM
                 clock.Advance(Min(15));
                 Assert.Null(gates.ProviderHeld("nvidia", "m", 1));
                 Assert.Null(gates.EnterProvider("nvidia", "m", 1, out probe));
-                Assert.True(probe);
+                Assert.NotEqual(0L, probe);
                 // While the probe is out nobody follows it, however late it is.
                 clock.Advance(Min(30));
-                Assert.NotNull(gates.EnterProvider("nvidia", "m", 1, out bool second));
-                Assert.False(second);
-                Assert.Equal(Now() + Min(next), gates.HoldProvider("nvidia", "m", "refuses", null, 1, probe: true).UntilUtc);
+                Assert.NotNull(gates.EnterProvider("nvidia", "m", 1, out long second));
+                Assert.Equal(0L, second);
+                Assert.Equal(Now() + Min(next), gates.HoldProvider("nvidia", "m", "refuses", null, 1, probe).UntilUtc);
             }
 
             // Another model, or another router, is not concerned.
@@ -73,43 +73,66 @@ namespace Omnipotent.Tests.KliveLLM
 
             gates.ClearProvider("nvidia", "m");
             Assert.Null(gates.EnterProvider("nvidia", "m", 1, out probe));
-            Assert.False(probe);
-            Assert.Equal(0, gates.HoldProvider("nvidia", "m", "refuses", null, 1, probe: false).Step);
+            Assert.Equal(0L, probe);
+            Assert.Equal(0, gates.HoldProvider("nvidia", "m", "refuses", null, 1, probe: 0).Step);
         }
 
         [Fact]
         public void CallsAlreadyOut_WhenTheHoldOpened_DoNotLengthenItUnlessTheProviderAsks()
         {
             var gates = new LlmGates(Now);
-            var opened = gates.HoldProvider("nvidia", "m", "refuses", null, 1, probe: false);
+            var opened = gates.HoldProvider("nvidia", "m", "refuses", null, 1, probe: 0);
             clock.Advance(TimeSpan.FromSeconds(10));
-            Assert.Equal(opened, gates.HoldProvider("nvidia", "m", "refuses", null, 1, probe: false));
-            Assert.Equal(Now() + Min(8), gates.HoldProvider("nvidia", "m", "refuses", Min(8), 1, probe: false).UntilUtc);
+            Assert.Equal(opened, gates.HoldProvider("nvidia", "m", "refuses", null, 1, probe: 0));
+            Assert.Equal(Now() + Min(8), gates.HoldProvider("nvidia", "m", "refuses", Min(8), 1, probe: 0).UntilUtc);
         }
 
         [Fact]
         public void AProbeWithoutAVerdict_LeavesTheQuestionToTheNext_AndAChangedRouteEndsTheHold()
         {
             var gates = new LlmGates(Now);
-            gates.HoldProvider("nvidia", "m", "refuses", null, 1, probe: false);
+            gates.HoldProvider("nvidia", "m", "refuses", null, 1, probe: 0);
             clock.Advance(Min(2));
-            Assert.Null(gates.EnterProvider("nvidia", "m", 1, out bool probe));
-            Assert.True(probe);
-            gates.EndProbe("nvidia", "m", 1);
+            Assert.Null(gates.EnterProvider("nvidia", "m", 1, out long probe));
+            Assert.NotEqual(0L, probe);
+            gates.EndProbe("nvidia", "m", probe);
             Assert.Null(gates.EnterProvider("nvidia", "m", 1, out probe));
-            Assert.True(probe);
+            Assert.NotEqual(0L, probe);
 
+            long old = probe;
             Assert.Null(gates.EnterProvider("nvidia", "m", 2, out probe));
-            Assert.False(probe);
+            Assert.Equal(0L, probe);
             // The probe sent under the old route reports back: the hold it opens is the old route's.
-            gates.HoldProvider("nvidia", "m", "refuses", null, 1, probe: true);
+            gates.HoldProvider("nvidia", "m", "refuses", null, 1, old);
             Assert.Null(gates.EnterProvider("nvidia", "m", 2, out _));
 
-            gates.HoldProvider("nvidia", "m", "refuses", null, 2, probe: false);
+            gates.HoldProvider("nvidia", "m", "refuses", null, 2, probe: 0);
             gates.ClearProviders("openai");
             Assert.NotNull(gates.ProviderHeld("nvidia", "m", 2));
             gates.ClearProviders("nvidia");
             Assert.Null(gates.ProviderHeld("nvidia", "m", 2));
+        }
+
+        [Fact]
+        public void AProbeWhoseHoldHasEnded_DoesNotEndTheTurnOfALaterOne()
+        {
+            var gates = new LlmGates(Now);
+            gates.HoldProvider("nvidia", "m", "refuses", null, 1, probe: 0);
+            clock.Advance(Min(2));
+            Assert.Null(gates.EnterProvider("nvidia", "m", 1, out long first));
+            gates.ClearProvider("nvidia", "m"); // someone waiting was answered meanwhile
+            gates.HoldProvider("nvidia", "m", "refuses", null, 1, probe: 0);
+            clock.Advance(Min(2));
+            Assert.Null(gates.EnterProvider("nvidia", "m", 1, out long second));
+            Assert.NotEqual(first, second);
+
+            gates.EndProbe("nvidia", "m", first);
+            Assert.NotNull(gates.EnterProvider("nvidia", "m", 1, out _));
+            gates.HoldProvider("nvidia", "m", "refuses", null, 1, first);
+            Assert.Equal((second, 0), (gates.ProviderHeld("nvidia", "m", 1)!.Probe, gates.ProviderHeld("nvidia", "m", 1)!.Step));
+            gates.EndProbe("nvidia", "m", second);
+            Assert.Null(gates.EnterProvider("nvidia", "m", 1, out long third));
+            Assert.NotEqual(0L, third);
         }
 
         // ── a queue of people's jobs behind it ──
@@ -218,6 +241,82 @@ namespace Omnipotent.Tests.KliveLLM
             Assert.False(gate.ShouldPause());
             Assert.True((await llm.CallAsync(Call("two"), CancellationToken.None)).Success);
             Assert.Equal(2, provider.Count);
+        }
+
+        [Fact]
+        public async Task ARoutingChangeThatKeepsRouterAndModel_EndsTheHoldToo()
+        {
+            var provider = new FakeProvider((_, n) => n == 1 ? LlmSendingKit.RateLimited(3_600) : LlmSendingKit.Ok());
+            var service = Service(provider);
+            Assert.NotNull((await service.QueryAsync(LlmSendingKit.Request("omniscience-bg-1"))).HeldFor);
+            Assert.Equal(RemoteLLMFailureKind.ProviderHeld, (await service.QueryAsync(LlmSendingKit.Request("omniscience-bg-2"))).FailureKind);
+
+            Assert.True(service.Routing.Mutate(doc => { doc.Default.Note = "paid the bill"; return null; }, "test", null).Ok);
+            Assert.True((await service.QueryAsync(LlmSendingKit.Request("omniscience-bg-2"))).Success);
+            Assert.Equal(2, provider.Count);
+        }
+
+        [Theory]
+        [InlineData(false)] // lifted while the service runs
+        [InlineData(true)]  // the hold went with a restart, the job's wait did not
+        public async Task AJobPutBackForADay_StartsSoonAfterTheHoldEnds_AndNotBeforeTheOthers(bool restarted)
+        {
+            var provider = new FakeProvider((_, n) => n == 1 ? LlmSendingKit.RateLimited(24 * 3_600) : LlmSendingKit.Ok());
+            var service = Service(provider);
+            var (llm, _) = Omniscience(service);
+            var queue = new JobQueue(stores.Intel, clock);
+            long id = await queue.EnqueueAsync(new JobRequest { ModuleId = "m", Kind = "k", Lane = Lane.LlmBackground });
+            long scheduled = await queue.EnqueueAsync(new JobRequest { ModuleId = "m", Kind = "k", Lane = Lane.LlmBackground, NotBeforeMs = clock.NowMs + (long)Min(600).TotalMilliseconds });
+            Task<JobRecord?> Next() => queue.LeaseNextAsync(Lane.LlmBackground, "w", Min(5));
+
+            Assert.Equal(id, (await Next())!.JobId);
+            var put = await Assert.ThrowsAsync<JobFailureException>(() => llm.CallAsync(Call("one"), CancellationToken.None));
+            Assert.True(put.DeferFor > TimeSpan.FromDays(1));
+            await queue.DeferAsync(id, "w", put.DeferFor!.Value, put.Message);
+            clock.Advance(Min(30));
+            Assert.NotNull(await llm.RefreshHoldAsync(TimeSpan.Zero, CancellationToken.None));
+            clock.Advance(Min(10));
+            Assert.Null(await Next()); // the hold stands, and so does the wait
+
+            service.Gates.ClearProviders();
+            if (restarted) (llm, _) = Omniscience(service);
+            Assert.Null(await llm.RefreshHoldAsync(TimeSpan.Zero, CancellationToken.None));
+            Assert.Null(await Next()); // another job tries the provider first
+            clock.Advance(OmniLlm.HeldRetry);
+            Assert.Equal(id, (await Next())!.JobId);
+            Assert.Null(await Next()); // a job that waits for its own time is left alone
+            clock.Advance(Min(600));
+            Assert.Equal(scheduled, (await Next())!.JobId);
+        }
+
+        [Fact]
+        public async Task ManyCallsAtOnce_SendOneProbe_AndACancelledOneLeavesTheQuestionToTheNext()
+        {
+            var reached = new SemaphoreSlim(0);
+            var provider = new FakeProvider(async (_, n, ct) =>
+            {
+                if (n == 1) return LlmSendingKit.RateLimited(60);
+                if (n > 2) return LlmSendingKit.Ok();
+                reached.Release();
+                await Task.Delay(Timeout.Infinite, ct);
+                return LlmSendingKit.Ok();
+            });
+            var service = Service(provider);
+            Assert.NotNull((await service.QueryAsync(LlmSendingKit.Request("omniscience-bg-0"))).HeldFor);
+            clock.Advance(Min(2));
+
+            using var stop = new CancellationTokenSource();
+            var calls = Enumerable.Range(1, 12).Select(i => service.QueryAsync(LlmSendingKit.Request("omniscience-bg-" + i), stop.Token)).ToList();
+            Assert.True(await reached.WaitAsync(TimeSpan.FromSeconds(10)));
+            for (int i = 0; i < 2_000 && calls.Count(c => c.IsCompleted) < 11; i++) await Task.Delay(5);
+            Assert.All(calls.Where(c => c.IsCompleted), c => Assert.Equal(RemoteLLMFailureKind.ProviderHeld, c.Result.FailureKind));
+            Assert.Equal((11, 2), (calls.Count(c => c.IsCompleted), provider.Count));
+
+            stop.Cancel();
+            await Task.WhenAll(calls).WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.True((await service.QueryAsync(LlmSendingKit.Request("omniscience-bg-next"))).Success);
+            Assert.True((await service.QueryAsync(LlmSendingKit.Request("omniscience-bg-last"))).Success);
+            Assert.Equal(4, provider.Count);
         }
 
         // ── what is not held ──

@@ -91,6 +91,13 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
         /// <summary>Since when background calls have been refused (0 when they are not).</summary>
         public long HeldSinceMs => hold.Reason == null ? 0 : hold.SinceMs;
 
+        /// <summary>Whether a job may have been put back to wait for longer than the refusal it met now lasts. True at the start:
+        /// a hold does not outlive a restart, and the waits given out under it do.</summary>
+        private volatile bool jobsPutBack = true;
+
+        /// <summary>What the reason of a job put back to wait begins with.</summary>
+        private const string PutBack = "Waiting: ";
+
         /// <summary>Asks KliveLLM again whether background calls are refused, when the last answer is older than
         /// <paramref name="maxAge"/>. A failure to ask leaves the answer as it was.</summary>
         public async Task<string?> RefreshHoldAsync(TimeSpan maxAge, CancellationToken ct)
@@ -103,6 +110,19 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception) { return seen.Reason; }
             NoteHold(reason, now);
+            if (reason != null) jobsPutBack = true;
+            else if (jobsPutBack)
+            {
+                // The refusal ended early (the route changed, or someone waiting was answered): a provider can ask for a day, and
+                // its jobs would wait it out. They still come after the jobs that met nothing, so one of those tries it first.
+                jobsPutBack = false;
+                try { await JobQueue.EndWaitsAsync(intel, PutBack, now + (long)HeldRetry.TotalMilliseconds, ct).ConfigureAwait(false); }
+                catch (Exception ex)
+                {
+                    jobsPutBack = true; // tried again at the next look
+                    if (ex is OperationCanceledException && ct.IsCancellationRequested) throw;
+                }
+            }
             return reason;
         }
 
@@ -206,14 +226,15 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
             if (result.HeldFor is { } providerHeld && request.WorkClass != AIRouterWorkClass.Interactive)
             {
                 string why = await RefreshHoldAsync(TimeSpan.Zero, ct).ConfigureAwait(false) ?? result.ErrorMessage ?? "the provider refuses these calls";
-                throw new JobFailureException(ErrorClass.Transient, $"Waiting: {why}") { DeferFor = providerHeld + HeldRetry };
+                jobsPutBack = true;
+                throw new JobFailureException(ErrorClass.Transient, PutBack + why) { DeferFor = providerHeld + HeldRetry };
             }
 
             // Refused by KliveLLM's own policy before anything was sent: background work waits for it to be lifted.
             // Interactive calls fail as they did: someone is waiting for them and is told why.
             if (result.ErrorKind is LlmErrorKind.Other && request.WorkClass != AIRouterWorkClass.Interactive && result.PromptTokens == 0
                 && await RefreshHoldAsync(TimeSpan.Zero, ct).ConfigureAwait(false) is { } held)
-                throw new JobFailureException(ErrorClass.Transient, $"Waiting: KliveLLM refuses background model calls ({held}).") { DeferFor = HeldRetry };
+                throw new JobFailureException(ErrorClass.Transient, $"{PutBack}KliveLLM refuses background model calls ({held}).") { DeferFor = HeldRetry };
 
             switch (result.ErrorKind)
             {

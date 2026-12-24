@@ -143,7 +143,11 @@ namespace Omnipotent.Services.KliveLLM
         /// </summary>
         /// <param name="Step">How many probes in a row were refused, which decides how long the next wait is.</param>
         /// <param name="Revision">The routing revision it was opened under. Any change to the routing ends it.</param>
-        public sealed record ProviderHold(string Reason, int Step, DateTime UntilUtc, long Revision, bool Probing);
+        /// <param name="Probe">The number of the probe that is out, or 0. A probe whose hold has ended meanwhile (someone waiting
+        /// was answered) can report back to a later one, and must not end the turn of the probe out then.</param>
+        public sealed record ProviderHold(string Reason, int Step, DateTime UntilUtc, long Revision, long Probe);
+
+        private long lastProbe;
 
         /// <summary>How long to hold when the provider does not say, after the first refusal and each one that follows.</summary>
         internal static readonly TimeSpan[] HoldSteps = { TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(15) };
@@ -160,7 +164,7 @@ namespace Omnipotent.Services.KliveLLM
             return null;
         }
 
-        private bool Closed(ProviderHold hold) => hold.Probing || now() < hold.UntilUtc;
+        private bool Closed(ProviderHold hold) => hold.Probe != 0 || now() < hold.UntilUtc;
 
         /// <summary>The hold a background call would meet now, or null.</summary>
         public ProviderHold? ProviderHeld(string router, string model, long revision)
@@ -168,26 +172,26 @@ namespace Omnipotent.Services.KliveLLM
             lock (holds) return CurrentHold(HoldKey(router, model), revision) is { } hold && Closed(hold) ? hold : null;
         }
 
-        /// <summary>As <see cref="ProviderHeld"/>, for a call about to be sent. With <paramref name="probe"/> true the caller
+        /// <summary>As <see cref="ProviderHeld"/>, for a call about to be sent. With <paramref name="probe"/> not 0 the caller
         /// is the one call that tries a held provider again, and must end with <see cref="ClearProvider"/>,
         /// <see cref="HoldProvider"/> or <see cref="EndProbe"/>.</summary>
-        public ProviderHold? EnterProvider(string router, string model, long revision, out bool probe)
+        public ProviderHold? EnterProvider(string router, string model, long revision, out long probe)
         {
-            probe = false;
+            probe = 0;
             lock (holds)
             {
                 string key = HoldKey(router, model);
                 if (CurrentHold(key, revision) is not { } hold) return null;
                 if (Closed(hold)) return hold;
-                holds[key] = hold with { Probing = true };
-                probe = true;
+                probe = ++lastProbe;
+                holds[key] = hold with { Probe = probe };
                 return null;
             }
         }
 
         /// <summary>Opens a hold, or lengthens it when the probe was refused too.</summary>
         /// <param name="wait">What the provider asked for; null: the next of <see cref="HoldSteps"/>.</param>
-        public ProviderHold HoldProvider(string router, string model, string reason, TimeSpan? wait, long revision, bool probe)
+        public ProviderHold HoldProvider(string router, string model, string reason, TimeSpan? wait, long revision, long probe)
         {
             lock (holds)
             {
@@ -196,7 +200,7 @@ namespace Omnipotent.Services.KliveLLM
                 if (holds.TryGetValue(key, out var newer) && newer.Revision > revision) return newer;
                 var earlier = CurrentHold(key, revision);
                 ProviderHold hold;
-                if (earlier != null && !probe && Closed(earlier))
+                if (earlier != null && (probe == 0 || earlier.Probe != probe) && Closed(earlier))
                 {
                     // Sent before the hold was opened: it says nothing new, unless the provider asked it for longer.
                     DateTime until = now() + (wait ?? TimeSpan.Zero);
@@ -205,7 +209,7 @@ namespace Omnipotent.Services.KliveLLM
                 else
                 {
                     int step = earlier == null ? 0 : Math.Min(earlier.Step + 1, HoldSteps.Length - 1);
-                    hold = new ProviderHold(reason, step, now() + (wait ?? HoldSteps[step]), revision, Probing: false);
+                    hold = new ProviderHold(reason, step, now() + (wait ?? HoldSteps[step]), revision, Probe: 0);
                 }
                 holds[key] = hold;
                 return hold;
@@ -219,10 +223,10 @@ namespace Omnipotent.Services.KliveLLM
         }
 
         /// <summary>The probe ended without an answer to the question (a dropped connection, a cancelled job): the next call asks it.</summary>
-        public void EndProbe(string router, string model, long revision)
+        public void EndProbe(string router, string model, long probe)
         {
             lock (holds)
-                if (CurrentHold(HoldKey(router, model), revision) is { } hold) holds[HoldKey(router, model)] = hold with { Probing = false };
+                if (holds.TryGetValue(HoldKey(router, model), out var hold) && hold.Probe == probe) holds[HoldKey(router, model)] = hold with { Probe = 0 };
         }
 
         /// <summary>Ends every hold, or those of one router.</summary>

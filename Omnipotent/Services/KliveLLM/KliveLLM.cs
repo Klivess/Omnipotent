@@ -2557,14 +2557,14 @@ namespace Omnipotent.Services.KliveLLM
                     if (redirected) trace.Flags |= Telemetry.LlmCallFlags.Redirected;
                     if (route.Pin) trace.Flags |= Telemetry.LlmCallFlags.Pinned;
                 }
-                bool probe = holds && EnterProviderHold(route, model, revision);
+                long probe = holds ? EnterProviderHold(route, model, revision) : 0;
                 try
                 {
                     HFWrapper.HFLLMInferenceResponse response;
                     try { response = await send(route, model); }
                     catch (RemoteLLMException ex) { ex.RouterId = route.Router.Id; throw; }
                     Gates.ClearProvider(route.Router.Id, model);
-                    probe = false;
+                    probe = 0;
                     if (plan.Routes.Count > 1) Circuits.RecordSuccess(laneKey, route.Router.Id);
                     if (trace != null) trace.LastResponse = response;
                     return response;
@@ -2582,12 +2582,12 @@ namespace Omnipotent.Services.KliveLLM
                 catch (RemoteLLMException ex) when (holds && !cancellationToken.IsCancellationRequested && IsRefusingEverything(ex, route.Config!))
                 {
                     await HoldProviderAsync(route, model, ex, revision, probe);
-                    probe = false;
+                    probe = 0;
                     throw;
                 }
                 finally
                 {
-                    if (probe) Gates.EndProbe(route.Router.Id, model, revision);
+                    if (probe != 0) Gates.EndProbe(route.Router.Id, model, probe);
                 }
             }
         }
