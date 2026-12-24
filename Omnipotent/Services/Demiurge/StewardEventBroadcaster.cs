@@ -44,6 +44,9 @@ namespace Omnipotent.Services.Demiurge
             public int NeedsResync;
         }
 
+        /// <summary>The <c>since</c> of a client that wants only what happens from now on.</summary>
+        internal const string SinceLatest = "latest";
+
         private readonly ConcurrentDictionary<Guid, Subscriber> subscribers = new();
         private readonly ConcurrentDictionary<string, string> fleetActivityPhases = new();
 
@@ -130,28 +133,46 @@ namespace Omnipotent.Services.Demiurge
         }
 
         /// <summary>
+        /// Serves /demiurge/events/stream for its <c>since</c> as it came: "latest", or a sequence to replay from.
+        /// Anything else, or none, is 0: from the start.
+        /// </summary>
+        internal Task HandleRequestAsync(WebSocket socket, string? stewardID, string? since, StewardEventLogStore eventLog) =>
+            HandleAsync(socket, stewardID, long.TryParse(since, out long sequence) ? sequence : 0,
+                (pid, sinceExclusive) => eventLog.ReadSince(pid, sinceExclusive),
+                since == SinceLatest ? eventLog.GetLastSequence : null);
+
+        /// <summary>
         /// Handles one WebSocket connection to /demiurge/events/stream. For a per-Steward subscriber
         /// it first replays events after <paramref name="since"/> (so a reconnect resumes without a
         /// gap), then streams live. Returns when the socket closes.
+        /// With <paramref name="newest"/> (since=latest) nothing is replayed: the client is told the newest
+        /// sequence in the log, {"kind":"cursor","sequence":N}, and gets every event after it. A live event can
+        /// arrive before that message, so it keeps the highest sequence it was told or sent and reconnects with that as since=.
+        /// The client must compare the cursor with the newest event it had already loaded: when the cursor is higher,
+        /// the events between were logged after that load and before this connection. They are never sent here, so it
+        /// fetches them (GET, or a reconnect with since= the newest it loaded).
         /// </summary>
         public async Task HandleAsync(WebSocket socket, string? stewardID, long since,
-            Func<string, long, IEnumerable<StewardEvent>> replay)
+            Func<string, long, IEnumerable<StewardEvent>> replay, Func<string, long>? newest = null)
         {
             var sub = new Subscriber
             {
                 Socket = socket,
                 StewardID = string.IsNullOrEmpty(stewardID) || stewardID == "*" ? null : stewardID,
             };
-            // Register BEFORE replaying so no live event slips through the gap between replay and
-            // registration; the client dedupes by sequence, so a duplicate at the boundary is fine.
+            // Register BEFORE replaying (or reading the newest sequence) so no live event slips through the
+            // gap before registration; the client dedupes by sequence, so a duplicate at the boundary is fine.
             subscribers[sub.Id] = sub;
             try
             {
                 var send = SendLoopAsync(sub);
                 if (sub.StewardID != null)
                 {
-                    foreach (var e in replay(sub.StewardID, since))
-                        await sub.Outbox.Writer.WriteAsync(JsonConvert.SerializeObject(new { kind = "event", @event = e }, CamelCase));
+                    if (newest != null)
+                        await sub.Outbox.Writer.WriteAsync(JsonConvert.SerializeObject(new { kind = "cursor", sequence = newest(sub.StewardID) }));
+                    else
+                        foreach (var e in replay(sub.StewardID, since))
+                            await sub.Outbox.Writer.WriteAsync(JsonConvert.SerializeObject(new { kind = "event", @event = e }, CamelCase));
                     // Whoever is mid-turn right now: without this, a client that connects between
                     // two activity frames shows nothing until the next model turn starts.
                     var live = activity?.ListForSteward(sub.StewardID);

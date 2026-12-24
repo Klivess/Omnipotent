@@ -63,6 +63,8 @@ namespace Omnipotent.Services.OmniBlox
                     var timer = System.Diagnostics.Stopwatch.StartNew();
                     try { library.WarmStats(); _ = ServiceLog($"[OmniBlox] asset library counted in {timer.ElapsedMilliseconds} ms", false); }
                     catch (Exception ex) { _ = ServiceLogError(ex, "[OmniBlox] counting the asset library failed", false); }
+                    try { if (library.BuildDownloadableIndex() is { } note) _ = ServiceLog("[OmniBlox] " + note, false); }
+                    catch (Exception ex) { _ = ServiceLogError(ex, "[OmniBlox] building the download index failed", false); }
                 });
                 var telemetry = new TelemetryStore(Path.Combine(root, "telemetry.db"));
                 telemetry.Open();

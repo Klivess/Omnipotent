@@ -177,9 +177,7 @@ namespace Omnipotent.Services.OmniBlox.Assets
 
         private async Task DiscoverAsync(HarvestStepReport report, DateTime now, CancellationToken ct)
         {
-            var stats = library.Stats();
-            if (stats.Counting) { report.Notes.Add("the library is busy; discovery waits for its counts"); return; }
-            long backlog = Backlog(stats);
+            long backlog = Backlog(library.CurrentStats());
             var resting = failedSearches.Where(kv => kv.Value.Count >= RestQueryAfterFailures && now - kv.Value.LastUtc < QueryRest)
                 .Select(kv => kv.Key).ToHashSet(StringComparer.Ordinal);
             var (query, priority, cursor) = store.Read(s => PickQuery(s.Studio.Harvester, backlog, now, resting));
