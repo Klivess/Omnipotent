@@ -67,5 +67,18 @@ public static class Registry
         () => new OmniscienceTextSessionBenchmark(batch: false),
         () => new OmniscienceTextSessionBenchmark(batch: true),
         () => new OmnisciencePictureSessionBenchmark(),
+        () => new V3InboxBenchmark(),
+        () => new V3ReviewPagesBenchmark(),
+        () => new V3ReviewPagesBenchmark(contexts: false),
+        () => new V3EventBoundsBenchmark(),
+        () => new LlmRoutersListBenchmark(),
+        () => new LlmCallsListBenchmark("newest"),
+        () => new LlmCallsListBenchmark("lane"),
+        () => new LlmCallsListBenchmark("lane-failed"),
+        () => new LlmCallsListBenchmark("failed"),
+        () => new LlmCallsWriteBenchmark(),
+        () => new AssetLibraryCountsBenchmark(),
+        () => new AssetLibraryWriteDuringCountsBenchmark(),
+        () => new EventSocketConnectBenchmark(),
     ];
 }
