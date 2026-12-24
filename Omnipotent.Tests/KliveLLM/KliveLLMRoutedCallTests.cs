@@ -90,7 +90,8 @@ namespace Omnipotent.Tests.KliveLLM
             };
             service.Queries = new LlmQueryEngine(ledger.Db, () => service.Prices, service.BillingOf, service.RouterNameOf);
             service.RouterConfigurationOverride = router => router.IsLocal ? null : new LlmService.RemoteLLMProviderConfiguration(
-                router.Kind == "openrouter" ? LlmService.LLMProvider.OpenRouter : LlmService.LLMProvider.CustomOpenAI,
+                router.Kind == "openrouter" ? LlmService.LLMProvider.OpenRouter
+                    : router.Id == LlmRouterIds.AIRouter ? LlmService.LLMProvider.AIRouter : LlmService.LLMProvider.CustomOpenAI,
                 router.Name, $"https://{router.Id}.test/v1/chat/completions", "key-" + router.Id,
                 router.DefaultModel ?? router.Id + "-default");
             return service;

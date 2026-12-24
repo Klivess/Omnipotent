@@ -305,8 +305,8 @@ namespace Omnipotent.Tests.KliveLLM
         public async Task AnOverdueShortQuestion_StaysOutOfTheSlotKeptForKlives()
         {
             var limiter = Limiter();
-            limiter.EngageInteractiveReserve("talk", TimeSpan.FromHours(1));
             var turns = await BusyAgents(limiter);
+            limiter.EngageInteractiveReserve("talk", TimeSpan.FromHours(1));
             var question = clock.Enqueue(limiter, 1_000, Question("triage"));
             clock.Advance(TimeSpan.FromMinutes(10));
             Assert.Empty(clock.Settle());

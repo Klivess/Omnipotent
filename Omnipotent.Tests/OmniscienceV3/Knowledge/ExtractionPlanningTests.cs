@@ -83,7 +83,7 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
                 // It says where it is from the start: finding the evidence (a report per page), the plan, the preparing, then each slice.
                 string[] stages = reports.Where(r => r.TryGetProperty("stage", out _)).Select(r => r.GetProperty("stage").GetString()!).ToArray();
                 Assert.Equal("evidence", stages[0]);
-                Assert.Equal(new[] { "evidence", "planning", "preparing" }, stages.Distinct().ToArray());
+                Assert.Equal(new[] { "evidence", "planning", "preparing", "reading" }, stages.Distinct().ToArray());
                 int firstSlice = reports.FindIndex(r => r.TryGetProperty("slice", out _));
                 Assert.True(firstSlice >= 4, "the job reported four times or more before its first slice was read");
                 // What waits in her queue is what was planned from: a few jobs' worth, not her whole history.
