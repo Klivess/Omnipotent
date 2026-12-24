@@ -227,6 +227,9 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
         /// <summary>How many tokens of the window are kept for the longest question of a job (a critic listing a slice's facts).</summary>
         private const int QuestionReserve = 4_000;
 
+        /// <summary>What every question of a reading's session is logged and calibrated as (the value groupings aside).</summary>
+        private const string Purpose = "deduction.extract";
+
         /// <summary>
         /// Reads uncovered anchors: plans them oldest first into slices sized to what one reading can write claims for, puts
         /// as many slices as the model's window holds into one context (<see cref="EvidenceContext"/>), and reads every slice
@@ -247,20 +250,29 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             nextIndex = 0;
 
             var info = await Llm.ContextAsync(null, ct).ConfigureAwait(false);
-            maxOutput = Math.Min(options.MaxOutputTokens, Math.Max(1_024, info.MaxOutputTokens));
-            var estimator = Llm.Estimator;
+            bool learns = await Llm.LearnsFromRefusalsAsync().ConfigureAwait(false);
+            var estimator = learns ? Llm.EstimatorFor(Purpose) : Llm.Estimator;
             string profile = ProfileText(canonical, asOf);
-            // What every question carries besides the evidence: the rules, the tool, what is known about the subject, and room
-            // for the longest question.
-            int overhead = estimator.Estimate(ExtractionPrompt.System) + estimator.Estimate(profile) + QuestionReserve
-                           + estimator.Estimate(string.Concat(ExtractionPrompt.Schemas(options.SecondReading).Select(s => s.Schema.ToString(Newtonsoft.Json.Formatting.None))));
-            // The context: as much evidence as the window holds once the answer has its room, unless a smaller one is asked for.
-            int contextBudget = Math.Max(2_000, ContextPacker.Budget(info, maxOutput) - overhead);
-            if (options.ContextTokens > 0) contextBudget = Math.Min(contextBudget, Math.Max(2_000, options.ContextTokens));
+            int contextBudget = 0;
+            long byteBudget = 0;
+            void Size()
+            {
+                maxOutput = Math.Min(options.MaxOutputTokens, Math.Max(1_024, info.MaxOutputTokens));
+                // What every question carries besides the evidence: the rules, the tool, what is known about the subject, and room
+                // for the longest question.
+                int overhead = estimator.Estimate(ExtractionPrompt.System) + estimator.Estimate(profile) + QuestionReserve
+                               + estimator.Estimate(string.Concat(ExtractionPrompt.Schemas(options.SecondReading).Select(s => s.Schema.ToString(Newtonsoft.Json.Formatting.None))));
+                // The room for thinking that is added to the answer's: left to the margin until a reading has been refused.
+                if (!ReferenceEquals(estimator, Llm.Estimator)) overhead += OmniLlm.Headroom(options.ReasoningEffort);
+                // The context: as much evidence as the window holds once the answer has its room, unless a smaller one is asked for.
+                contextBudget = Math.Max(2_000, ContextPacker.Budget(info, maxOutput) - overhead);
+                if (options.ContextTokens > 0) contextBudget = Math.Min(contextBudget, Math.Max(2_000, options.ContextTokens));
+                byteBudget = ContextPacker.ByteBudget(info);
+            }
+            Size();
             // A slice: what one reading writes claims for. Claims run about as long as the evidence they are read from, so the
             // output ceiling bounds it, not the window.
             int sliceBudget = Math.Min(contextBudget, Math.Max(1_000, Math.Min(options.SliceTokens, maxOutput / 2)));
-            long byteBudget = ContextPacker.ByteBudget(info);
 
             // The roster and the part headers grow with the context and are only known once it is rendered: the plan leaves them a share.
             var (groups, more) = await PlanAsync(canonical, planned, sliceBudget, (int)(contextBudget * 0.92), estimator, progress, queue, ct).ConfigureAwait(false);
@@ -268,6 +280,19 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             for (int attempt = 0; groups.Count > 0; attempt++)
             {
                 ct.ThrowIfCancellationRequested();
+                // Planning takes minutes and a context is read for hours: the route may lead to another model by now, and a
+                // refusal has just said what the window is and how dense this text is.
+                if (learns)
+                {
+                    var limits = await Llm.ContextAsync(null, ct).ConfigureAwait(false);
+                    var counts = Llm.EstimatorFor(Purpose);
+                    if (!ReferenceEquals(counts, estimator) || (limits.ContextWindowTokens, limits.MaxOutputTokens, limits.RequestByteLimit)
+                        != (info.ContextWindowTokens, info.MaxOutputTokens, info.RequestByteLimit))
+                    {
+                        (info, estimator) = (limits, counts);
+                        Size();
+                    }
+                }
                 var context = assembler.RenderContext(canonical, groups, estimator);
                 while (groups.Count > 1 && (context.Whole.EstimatedTokens > contextBudget || Encoding.UTF8.GetByteCount(context.Whole.EvidenceText) > byteBudget))
                 {
@@ -345,7 +370,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             var extra = whole.Roster.Entries.Where(e => e.Role != RosterRole.Subject && e.Tracked).Select(e => e.Handle).ToList();
             string prefix = ExtractionPrompt.Prefix(whole, subjectHandle, profile, extra, context.Parts.Count);
             string sessionKey = "omniscience-bg-deduction-" + NaturalKeys.Sha256Hex(subject + "|" + stats.RunId + "|" + attempt.ToString(CultureInfo.InvariantCulture))[..16];
-            using var s = Llm.OpenSession(KnowledgeSchema.DeductionModule, "deduction.extract", sessionKey, ExtractionPrompt.System, prefix, run.WorkClass,
+            using var s = Llm.OpenSession(KnowledgeSchema.DeductionModule, Purpose, sessionKey, ExtractionPrompt.System, prefix, run.WorkClass,
                 ExtractionPrompt.Version, run.JobId, options.ReasoningEffort, ExtractionPrompt.Schemas(options.SecondReading));
             // Consolidation's value groupings, asked over this context while it is open: one more question each.
             ValueResolver.Asker values = (question, ct) => StructuredLlm.AskAsync<ValueGroupsAnswer>(s, question, ValueResolver.Schema, ValueResolver.MaxOutput, ValueResolver.Sampling,

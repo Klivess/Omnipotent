@@ -22,6 +22,9 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
         /// prefix a minute or two after reading it drops it while a long answer is being written.
         /// </summary>
         int? AnswerTokensWithinCacheLife(AIRouterWorkClass workClass) => null;
+
+        /// <summary>Whether one of KliveLLM's off switches is on, which it is unless Klives switched it off.</summary>
+        Task<bool> SwitchedOnAsync(string name) => Task.FromResult(true);
     }
 
     /// <summary>Adapter over the live KliveLLM service (resolved lazily: it may start after Omniscience).</summary>
@@ -71,6 +74,8 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
         }
 
         public int? AnswerTokensWithinCacheLife(AIRouterWorkClass workClass) => resolved?.AnswerTokensWithinPrefixLife(CallerFor(workClass));
+
+        public async Task<bool> SwitchedOnAsync(string name) => await (await Llm().ConfigureAwait(false)).SwitchedOnAsync(name).ConfigureAwait(false);
 
         /// <summary>Ends a kept session. A session can only exist once a query resolved the service.</summary>
         public void EndSession(string sessionKey) => resolved?.EndGatewaySession(sessionKey);

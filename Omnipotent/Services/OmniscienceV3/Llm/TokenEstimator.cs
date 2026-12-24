@@ -35,6 +35,20 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
             }
         }
 
+        /// <summary>
+        /// Feeds back what the provider counted for a prompt it refused as too long. Text denser than estimated is taken at
+        /// that count at once: half the way there, as after an answer, would plan the next prompt too large again.
+        /// </summary>
+        public void CalibrateRefused(string promptText, long countedPromptTokens)
+        {
+            double raw = Raw(promptText);
+            if (countedPromptTokens <= 0 || raw < 200) return;
+            double observed = Math.Clamp(countedPromptTokens / raw, 0.6, 2.5);
+            lock (sync)
+                if (observed > factor) { factor = observed; return; }
+            Calibrate(promptText, countedPromptTokens);
+        }
+
         internal static double Raw(string? text)
         {
             if (string.IsNullOrEmpty(text)) return 0;

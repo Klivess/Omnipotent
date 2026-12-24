@@ -85,6 +85,8 @@ namespace Omnipotent.Services.KliveLLM
         public TimeSpan? RetryAfter { get; }
         /// <summary>How long background calls to this model are held, when this refusal opened the hold or met it.</summary>
         public TimeSpan? HeldFor { get; internal set; }
+        /// <summary>The KliveLLM router that refused the call, when the call got as far as one.</summary>
+        public string? RouterId { get; internal set; }
 
         public bool IsRetryable => Kind is RemoteLLMFailureKind.Network
             or RemoteLLMFailureKind.Timeout
@@ -2558,7 +2560,9 @@ namespace Omnipotent.Services.KliveLLM
                 bool probe = holds && EnterProviderHold(route, model, revision);
                 try
                 {
-                    var response = await send(route, model);
+                    HFWrapper.HFLLMInferenceResponse response;
+                    try { response = await send(route, model); }
+                    catch (RemoteLLMException ex) { ex.RouterId = route.Router.Id; throw; }
                     Gates.ClearProvider(route.Router.Id, model);
                     probe = false;
                     if (plan.Routes.Count > 1) Circuits.RecordSuccess(laneKey, route.Router.Id);

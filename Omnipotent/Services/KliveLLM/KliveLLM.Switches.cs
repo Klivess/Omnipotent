@@ -14,6 +14,9 @@ public partial class KliveLLM
     /// <summary>On the buffered path, set AIRouter's shared pause after a 429 before the refused call hands its slot on.</summary>
     internal const string PauseBeforeReleaseSwitch = "KliveLLM_PauseBeforeSlotRelease";
 
+    /// <summary>Learn from a prompt refused as too long: the limit and the prompt size the refusal states.</summary>
+    internal const string LearnFromRefusalsSwitch = "KliveLLM_LearnFromSizeRefusals";
+
     private readonly ConcurrentDictionary<string, bool> lastReadSwitches = new(StringComparer.Ordinal);
 
     /// <summary>Test seam: answers for the switches instead of the settings service.</summary>
@@ -21,7 +24,7 @@ public partial class KliveLLM
 
     /// <summary>Whether a switch is on. A read that fails keeps the last answer (on, when there has been none): settings
     /// that cannot be read must not stop a model call.</summary>
-    private async Task<bool> SwitchedOnAsync(string name)
+    internal async Task<bool> SwitchedOnAsync(string name)
     {
         if (SwitchOverride is { } answer) return answer(name);
         try { return lastReadSwitches[name] = await GetBoolOmniSetting(name, true).ConfigureAwait(false); }

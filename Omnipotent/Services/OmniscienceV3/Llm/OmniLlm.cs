@@ -53,6 +53,19 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
 
         public TokenEstimator Estimator { get; }
 
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TokenEstimator> refusedEstimators = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// The estimate to plan prompts of one purpose with: <see cref="Estimator"/>, until the provider has refused one of them
+        /// as too long. From then on (until a restart) they have an estimate of their own, begun at what the refusal counted:
+        /// every other service's lighter text pulls the shared one down again within minutes, and the next reading would be
+        /// planned as large as the one refused.
+        /// </summary>
+        public TokenEstimator EstimatorFor(string purpose) => refusedEstimators.TryGetValue(purpose, out var own) ? own : Estimator;
+
+        /// <summary>Whether refusals for size are learned from (KliveLLM's switch).</summary>
+        internal Task<bool> LearnsFromRefusalsAsync() => client.SwitchedOnAsync(KliveLLM.KliveLLM.LearnFromRefusalsSwitch);
+
         public bool CircuitOpen => clock.NowMs < Interlocked.Read(ref circuitOpenUntilMs);
 
         private sealed record Hold(string? Reason, long SinceMs, long? CheckedMs);
@@ -117,7 +130,7 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
         {
             string effort = (request.ReasoningEffort ?? (request.MaxOutputTokens is int cap && cap <= ShortAnswerTokens ? "off" : DefaultReasoningEffort))
                 .Trim().ToLowerInvariant();
-            int headroom = effort switch { "off" => 256, "low" => 1_500, "medium" => 4_000, _ => 8_000 };
+            int headroom = Headroom(effort);
             return request with
             {
                 ReasoningEffort = effort,
@@ -126,6 +139,9 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
                 Turns = WellFormed(request.Turns),
             };
         }
+
+        /// <summary>The tokens <see cref="Shape"/> adds to a call's ceiling for the model's thinking.</summary>
+        internal static int Headroom(string effort) => effort.Trim().ToLowerInvariant() switch { "off" => 256, "low" => 1_500, "medium" => 4_000, _ => 8_000 };
 
         /// <summary>The turns with any half surrogate pair replaced (chat text is not always well-formed, and a request body
         /// that is not valid Unicode is refused or mangled on the way). The same list when nothing needed replacing.</summary>
@@ -145,15 +161,13 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
         public async Task<LlmResult> CallAsync(LlmCall call, CancellationToken ct)
         {
             var request = Shape(call.Request);
-            LlmResult result = await client.QueryAsync(request, ct).ConfigureAwait(false);
-            await LogAsync(call, request, result, ct).ConfigureAwait(false);
+            LlmResult result = await SendAsync(call, request, ct).ConfigureAwait(false);
 
             if (!result.Success && call.Repack != null && result.ErrorKind is LlmErrorKind.ContextOverflow or LlmErrorKind.RequestTooLarge)
             {
                 double shrink = result.ErrorKind == LlmErrorKind.ContextOverflow ? 0.85 : 0.7;
                 request = Shape(call.Repack(shrink));
-                result = await client.QueryAsync(request, ct).ConfigureAwait(false);
-                await LogAsync(call, request, result, ct).ConfigureAwait(false);
+                result = await SendAsync(call, request, ct).ConfigureAwait(false);
             }
 
             if (!result.Success && call.LongerWhenCutOff && request.MaxOutputTokens is int sent && CutOff(result, sent))
@@ -163,14 +177,18 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
                 if (longer > sent)
                 {
                     request = request with { MaxOutputTokens = longer };
-                    result = await client.QueryAsync(request, ct).ConfigureAwait(false);
-                    await LogAsync(call, request, result, ct).ConfigureAwait(false);
+                    result = await SendAsync(call, request, ct).ConfigureAwait(false);
                 }
             }
 
             if (result.Success)
             {
-                if (HoldsItsWholePrompt(request)) Estimator.Calibrate(PromptText(request), result.PromptTokens);
+                if (HoldsItsWholePrompt(request))
+                {
+                    string text = PromptText(request);
+                    Estimator.Calibrate(text, result.PromptTokens);
+                    if (refusedEstimators.TryGetValue(call.Purpose, out var own)) own.Calibrate(text, result.PromptTokens);
+                }
                 return result;
             }
 
@@ -204,6 +222,20 @@ namespace Omnipotent.Services.OmniscienceV3.Llm
                     // returned to the caller, which records the outcome honestly (e.g. "refused", never "no facts").
                     return result;
             }
+        }
+
+        /// <summary>Sends one request, logs it, and learns how dense its text is when it was refused as too long.</summary>
+        private async Task<LlmResult> SendAsync(LlmCall call, LlmRequest request, CancellationToken ct)
+        {
+            var result = await client.QueryAsync(request, ct).ConfigureAwait(false);
+            await LogAsync(call, request, result, ct).ConfigureAwait(false);
+            if (result.StatedPromptTokens is { } counted && HoldsItsWholePrompt(request))
+            {
+                string text = PromptText(request);
+                Estimator.Calibrate(text, counted);
+                refusedEstimators.GetOrAdd(call.Purpose, _ => new TokenEstimator()).CalibrateRefused(text, counted);
+            }
+            return result;
         }
 
         /// <summary>

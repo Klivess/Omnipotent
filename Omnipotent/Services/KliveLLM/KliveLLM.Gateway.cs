@@ -105,6 +105,9 @@ public sealed record LlmResult(
     public TimeSpan? RetryAfter { get; init; }
     /// <summary>The provider refuses everything, and background calls to this model wait this long before one tries it again.</summary>
     public TimeSpan? HeldFor { get; init; }
+    /// <summary>How many tokens the provider counted in a prompt it refused as too long, when it said so. Not in
+    /// <see cref="PromptTokens"/>: nothing of it was read.</summary>
+    public int? StatedPromptTokens { get; init; }
 }
 
 public partial class KliveLLM
@@ -129,7 +132,14 @@ public partial class KliveLLM
                     Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveLLMDirectory), "model-limits.json"));
             }
         }
+        // Test seam: a registry without a file or the network.
+        internal set { lock (contextRegistryLock) contextRegistry = value; }
     }
+
+    /// <summary>What a router's limits are learned under. The built-in ones keep the provider's name, as in the file written so
+    /// far; a router Klives added (all of them are "CustomOpenAI") has its own id, so none is held to another's limit.</summary>
+    internal static string LimitsKey(string routerId) =>
+        string.Equals(routerId, LlmRouterIds.OpenRouterFree, StringComparison.OrdinalIgnoreCase) ? LLMProvider.OpenRouter.ToString() : routerId;
 
     /// <summary>Context limits of the model a request would be served by right now. KliveLLM routes by caller, so
     /// with <paramref name="caller"/> this is the model that caller's calls go out to; without one it is the default
@@ -141,7 +151,8 @@ public partial class KliveLLM
         var (provider, model) = await ServedByAsync(caller, modelOverride, ct).ConfigureAwait(false);
         if (provider.Provider == LLMProvider.AIRouter)
             model = await ResolveAIRouterModelAsync(model, provider, ct).ConfigureAwait(false);
-        return await ContextRegistry.ResolveAsync(provider.Provider.ToString(), model, ct).ConfigureAwait(false);
+        string? limitsKey = await SwitchedOnAsync(LearnFromRefusalsSwitch).ConfigureAwait(false) ? LimitsKey(provider.RouterId) : null;
+        return await ContextRegistry.ResolveAsync(provider.Provider.ToString(), model, ct, limitsKey).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -296,16 +307,18 @@ public partial class KliveLLM
             sw.Stop();
             provider = resp.Provider ?? "";
             model = resp.Model ?? model;
+            string limitsKey = !string.IsNullOrEmpty(resp.RouterId) && await SwitchedOnAsync(LearnFromRefusalsSwitch).ConfigureAwait(false)
+                ? LimitsKey(resp.RouterId) : provider;
 
             if (!resp.Success)
             {
                 var kind = ClassifyGatewayError(resp.ErrorMessage);
-                if (kind == LlmErrorKind.ContextOverflow) ContextRegistry.RecordOverflow(provider, model, resp.ErrorMessage);
-                if (kind == LlmErrorKind.RequestTooLarge) ContextRegistry.RecordRequestTooLarge(provider, model, resp.RequestBytes);
+                if (kind == LlmErrorKind.ContextOverflow) ContextRegistry.RecordOverflow(limitsKey, model, resp.ErrorMessage);
+                if (kind == LlmErrorKind.RequestTooLarge) ContextRegistry.RecordRequestTooLarge(limitsKey, model, resp.RequestBytes);
                 return Fail(kind, resp.ErrorMessage, resp, sw.ElapsedMilliseconds);
             }
 
-            ContextRegistry.RecordSuccess(provider, model, resp.PromptTokens, resp.RequestBytes);
+            ContextRegistry.RecordSuccess(limitsKey, model, resp.PromptTokens, resp.RequestBytes);
 
             // A kept session that just answered with tool calls must carry matching tool results before the
             // next user turn (OpenAI-compatible APIs reject an assistant tool_call followed by a user message).
@@ -340,9 +353,18 @@ public partial class KliveLLM
             var kind = ClassifyGatewayError(ex);
             if (kind == LlmErrorKind.ContextOverflow && provider.Length > 0) ContextRegistry.RecordOverflow(provider, model, ex.Message);
             var remote = ex as RemoteLLMException;
+            // A provider's refusal arrives here, before any response could name the provider: until now nothing was learned
+            // from it, and the next prompt was planned just as large.
+            int? counted = null;
+            if (kind == LlmErrorKind.ContextOverflow && remote is { RouterId: { } refusedBy, StatusCode: not null }
+                && await SwitchedOnAsync(LearnFromRefusalsSwitch).ConfigureAwait(false))
+            {
+                ContextRegistry.RecordRefusal(LimitsKey(refusedBy), remote.Model, ex.Message);
+                counted = ModelContextRegistry.ParseStatedPrompt(ex.Message);
+            }
             return new LlmResult(false, null, null, kind, ex.Message, null, model, provider, 0, 0, 0, 0, sw.ElapsedMilliseconds)
             {
-                FailureKind = remote?.Kind, RetryAfter = remote?.RetryAfter, HeldFor = remote?.HeldFor,
+                FailureKind = remote?.Kind, RetryAfter = remote?.RetryAfter, HeldFor = remote?.HeldFor, StatedPromptTokens = counted,
             };
         }
         finally
