@@ -12,12 +12,15 @@ namespace Omnipotent.Services.Demiurge
         private static readonly TimeSpan StillWaiting = TimeSpan.FromSeconds(30);
         private sealed record Waiting(string Trigger, DateTime FiredAt, DateTime OfferedAt);
         private readonly Dictionary<string, Dictionary<string, Waiting>> waiting = new(StringComparer.Ordinal);
-        private readonly HashSet<string> timerWentLast = new(StringComparer.Ordinal);
+        /// <summary>The timer the last wake was given, while no other wake has started since.</summary>
+        private readonly Dictionary<string, string> timerWentLast = new(StringComparer.Ordinal);
 
         public void Waits(StimulusEnvelope timer, string trigger)
         {
             lock (waiting)
             {
+                // Offered just before the wake that carries it started, and noted only now.
+                if (timerWentLast.TryGetValue(timer.StewardID, out string? given) && StewardCommanderRunner.SameStimulus(given, trigger)) return;
                 if (!waiting.TryGetValue(timer.StewardID, out var timers)) waiting[timer.StewardID] = timers = new(StringComparer.Ordinal);
                 if (timers.TryGetValue(timer.HookID, out var known) && known.FiredAt > timer.CreatedAt) return;
                 timers[timer.HookID] = new Waiting(trigger, timer.CreatedAt, DateTime.UtcNow);
@@ -29,7 +32,7 @@ namespace Omnipotent.Services.Demiurge
         {
             lock (waiting)
             {
-                if (timerWentLast.Contains(stewardID) || !waiting.TryGetValue(stewardID, out var timers)) return null;
+                if (timerWentLast.ContainsKey(stewardID) || !waiting.TryGetValue(stewardID, out var timers)) return null;
                 foreach (var gone in timers.Where(t => now - t.Value.OfferedAt > StillWaiting).Select(t => t.Key).ToList()) timers.Remove(gone);
                 return timers.Count == 0 ? null : timers.Values.MinBy(t => t.FiredAt)!.Trigger;
             }
@@ -45,7 +48,7 @@ namespace Omnipotent.Services.Demiurge
                 string? hookID = timers.FirstOrDefault(t => StewardCommanderRunner.SameStimulus(t.Value.Trigger, trigger)).Key;
                 if (hookID == null) return;
                 timers.Remove(hookID);
-                timerWentLast.Add(stewardID);
+                timerWentLast[stewardID] = trigger;
             }
         }
     }

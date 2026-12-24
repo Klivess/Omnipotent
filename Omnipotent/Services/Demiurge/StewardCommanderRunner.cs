@@ -53,6 +53,8 @@ namespace Omnipotent.Services.Demiurge
 
         private readonly StewardStimulusReceipts stimulusReceipts = new();
         private readonly StewardTimerTurns timerTurns = new();
+        /// <summary>Stewards he resumed whose next wake has not started yet: that one never goes to a timer.</summary>
+        private readonly ConcurrentDictionary<string, bool> resumeWaits = new(StringComparer.Ordinal);
 
         /// <summary>Model turns sent at interactive priority after Klives speaks, until the Commander answers
         /// him. Bounded: a wake can run for hours and must not hold the front of the queue that long.</summary>
@@ -350,6 +352,7 @@ namespace Omnipotent.Services.Demiurge
                 if (queueIfBusy) HoldTrigger(steward.StewardID, triggerDescription, fromKlives);
                 return null;
             }
+            if (urgent) resumeWaits[steward.StewardID] = true;
             var digest = parent.Digests.GetDigest(steward.StewardID);
             if (!string.IsNullOrWhiteSpace(digest.ActiveWakeID))
             {
@@ -448,8 +451,8 @@ namespace Omnipotent.Services.Demiurge
             // Every second wake goes to a waiting timer, never one for Klives or a watchdog recovery: an inbox with
             // hundreds of old items used to go first each time, so no timer ever got a wake. The queue still holds
             // the timer and finds this wake to be its receipt when it offers it again.
-            string? timerTrigger = klivesWaiting || hisMessage != null
-                || triggerDescription.StartsWith("[watchdog recovery]", StringComparison.Ordinal)
+            string? timerTrigger = resumeWaits.TryRemove(steward.StewardID, out _) || hisMessage != null
+                || GoesBeforeTimers(steward.StewardID, triggerDescription, fromKlives, runtime, DateTime.UtcNow)
                     ? null : timerTurns.Next(steward.StewardID, DateTime.UtcNow);
             var claimed = timerTrigger != null
                 ? new StewardWakeTriggerClaimResult(false, runtime, null, "A timer has this turn.")
@@ -470,7 +473,7 @@ namespace Omnipotent.Services.Demiurge
             // The claimed item may not be the one passed in; its stored kind says who it came from.
             bool klivesTrigger = claimed.Claimed && claimed.Trigger != null
                 ? claimed.Trigger.Kind == StewardWakeTriggerKind.HumanMessage
-                : fromKlives;
+                : fromKlives && timerTrigger == null;
 
             try
             {
@@ -529,6 +532,19 @@ namespace Omnipotent.Services.Demiurge
                 klivesTrigger, urgent, start));
             return wakeID;
         }
+
+        /// <summary>A watchdog recovery, passed in or waiting in the inbox, or a message he still waits for. The wake that
+        /// follows another is started with his stored messages whatever their age, and the old ones take turns too.</summary>
+        private bool GoesBeforeTimers(string stewardID, string trigger, bool fromKlives, StewardRuntimeState runtime, DateTime now)
+        {
+            if (trigger.StartsWith(RecoveryPrefix, StringComparison.Ordinal)
+                || runtime.PendingTriggers.Any(t => t.ClaimedByWakeID == null && t.Payload.StartsWith(RecoveryPrefix, StringComparison.Ordinal)
+                    && StewardRuntimeStateStore.EvaluateApplicability(t, runtime, now) == StewardWakeTriggerApplicability.Applicable)) return true;
+            return fromKlives && (RecentMessageFromKlives(stewardID, runtime, now) != null
+                || !runtime.PendingTriggers.Any(t => string.Equals(t.Payload, trigger, StringComparison.Ordinal)));
+        }
+
+        private const string RecoveryPrefix = "[watchdog recovery]";
 
         /// <summary>A message from Klives counts as him waiting this long after he sent it, without the time in which
         /// nothing could start (see <see cref="WaitedFor"/>). An older one waits its turn, like the hundreds left in
@@ -1877,7 +1893,7 @@ namespace Omnipotent.Services.Demiurge
         /// </summary>
         public string ForceWake(Steward steward, string reason)
         {
-            string trigger = $"[watchdog recovery] {reason}";
+            string trigger = $"{RecoveryPrefix} {reason}";
             lock (WakeGate(steward.StewardID))
             {
                 var digest = parent.Digests.GetDigest(steward.StewardID);

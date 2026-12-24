@@ -174,6 +174,63 @@ namespace Omnipotent.Tests.AuditFixes.H2_Steward
         }
 
         [Fact]
+        public async Task ResumePressedWhileAWakeIsEnding_DoesNotGoToATimer()
+        {
+            WireModel();
+            Assert.NotNull(await Deliver(Envelope("webhook", "the first")));
+            Assert.Null(await Deliver(Timer("a", "timer A")));
+            Assert.Null(svc.CommanderRunner.Wake(steward, "Klives pressed resume.", urgent: true));
+
+            answers.SetResult();
+
+            Assert.True(SpinWait.SpinUntil(() => Wakes().Count >= 2, TimeSpan.FromSeconds(60)));
+            Assert.Contains("Klives pressed resume.", Wakes()[1].Text);
+        }
+
+        [Fact]
+        public async Task AWaitingRecovery_GoesBeforeATimer_WhoeverStartsTheWake()
+        {
+            FillTheFleet();
+            Assert.Null(await Deliver(Timer("a", "timer A")));
+            Hold("[watchdog recovery] The last wake was stuck.");
+            svc.WakeAdmission.Configure(cap: 3);
+
+            Assert.NotNull(svc.CommanderRunner.Wake(steward, "Something else to do."));
+
+            Assert.Contains("watchdog recovery", Wakes()[0].Text);
+        }
+
+        [Theory]
+        [InlineData(48, "timer A")] // he no longer waits for it: it takes turns
+        [InlineData(1, "his second message")]
+        public async Task AMessageOfHis_GoesBeforeATimer_WhileItIsRecent(int hoursOld, string second)
+        {
+            WireModel();
+            foreach (string text in new[] { "his first message", "his second message" })
+                svc.RuntimeState.EnqueueTrigger(steward.StewardID, new StewardWakeTrigger
+                    { Payload = text, Kind = StewardWakeTriggerKind.HumanMessage, Priority = 100, CreatedAt = DateTime.UtcNow.AddHours(-hoursOld) });
+            Assert.NotNull(svc.CommanderRunner.Wake(steward, "Go on."));
+            Assert.Null(await Deliver(Timer("a", "timer A")));
+
+            answers.SetResult();
+
+            Assert.True(SpinWait.SpinUntil(() => Wakes().Count >= 2, TimeSpan.FromSeconds(60)));
+            Assert.Contains(second, Wakes()[1].Text);
+        }
+
+        [Fact]
+        public void ATimerNotedAfterItsOwnWakeStarted_IsNotWaiting()
+        {
+            var turns = new StewardTimerTurns();
+            var timer = Timer("a", "timer A");
+            turns.Waits(timer, "timer A");
+            turns.Started(steward.StewardID, "timer A");
+            turns.Waits(timer, "timer A");
+            turns.Started(steward.StewardID, "an inbox item");
+            Assert.Null(turns.Next(steward.StewardID, DateTime.UtcNow));
+        }
+
+        [Fact]
         public async Task AWakeThatGoesToATimer_KeepsWhatItWasStartedWith()
         {
             FillTheFleet();
