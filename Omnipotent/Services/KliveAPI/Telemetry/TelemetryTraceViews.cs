@@ -51,7 +51,8 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
         {
             _db = db;
             _nowMs = nowMs;
-            _worker = new Thread(WorkLoop) { IsBackground = true, Name = "KliveAPI_TelemetryTraceViews", Priority = ThreadPriority.BelowNormal };
+            // Never below normal priority: see OmniService.PriorityOf.
+            _worker = new Thread(WorkLoop) { IsBackground = true, Name = "KliveAPI_TelemetryTraceViews" };
             _worker.Start();
             Queue(_defaultList);
         }

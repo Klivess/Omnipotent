@@ -371,11 +371,24 @@ namespace Omnipotent.Service_Manager
                     serviceGeneration = generation;
                     ServiceActive = true;
                 }
-                serviceThread.Priority = (ThreadPriority)(threadAnteriority + 1);
+                serviceThread.Priority = PriorityOf(threadAnteriority);
                 serviceThread.Start();
                 ServiceLog("Started service.");
             }
         }
+
+        /// <summary>
+        /// The Windows priority of a service's own thread. Low gets the same as Standard: no thread of this process
+        /// may run below normal. On a full processor such a thread gets no turn for seconds, and if it was stopped
+        /// while running code or holding a lock, every garbage collection, or everyone who needs that lock, waits
+        /// for it (measured: 2 to 5 seconds, against at most 0.3 at normal priority).
+        /// </summary>
+        internal static ThreadPriority PriorityOf(ThreadAnteriority anteriority) => anteriority switch
+        {
+            ThreadAnteriority.High => ThreadPriority.AboveNormal,
+            ThreadAnteriority.Critical => ThreadPriority.Highest,
+            _ => ThreadPriority.Normal,
+        };
 
         //Meant to intentionally be overridden by child classes
         protected virtual void ServiceMain() { }

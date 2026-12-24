@@ -182,7 +182,8 @@ namespace Omnipotent.Services.KliveAPI.Telemetry
                 _dbThread = new Thread(DbWriterLoop) { IsBackground = true, Name = "KliveAPI_TelemetryDb" };
                 _dbThread.Start();
             }
-            _thread = new Thread(EngineLoop) { IsBackground = true, Name = "KliveAPI_Telemetry", Priority = ThreadPriority.BelowNormal };
+            // Never below normal priority: see OmniService.PriorityOf.
+            _thread = new Thread(EngineLoop) { IsBackground = true, Name = "KliveAPI_Telemetry" };
             _thread.Start();
         }
 

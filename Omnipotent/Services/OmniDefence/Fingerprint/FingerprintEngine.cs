@@ -206,7 +206,8 @@ namespace Omnipotent.Services.OmniDefence.Fingerprint
         {
             if (_thread != null) return;
             _lastPersistMs = NowMs();
-            _thread = new Thread(Loop) { IsBackground = true, Name = "OmniDefence_Fingerprint", Priority = ThreadPriority.BelowNormal };
+            // Never below normal priority: see OmniService.PriorityOf.
+            _thread = new Thread(Loop) { IsBackground = true, Name = "OmniDefence_Fingerprint" };
             _thread.Start();
         }
 
