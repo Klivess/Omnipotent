@@ -124,6 +124,13 @@
         /// call next looks by itself, up to <see cref="MaxSingleWait"/> later.</summary>
         private bool reofferHeldSlots = true;
 
+        /// <summary>On: a call of a session with an unread message from Klives counts as him waiting. Off: it keeps the
+        /// class it was asked with, and only the calls after his message was read go first.</summary>
+        private bool raiseForKlives = true;
+
+        /// <summary>The sessions with such a message.</summary>
+        private readonly HashSet<string> raisedSessions = new(StringComparer.Ordinal);
+
         /// <summary>When the one timer for that ends. MaxValue while none is running.</summary>
         private DateTime reofferDueUtc = DateTime.MaxValue;
 
@@ -310,6 +317,39 @@
         }
 
         /// <summary>
+        /// Klives wrote to this session while it works. The call it is waiting for now was asked before that, as
+        /// ordinary work, and he waits for it too: it moves to the front, and so does any retry of it, until
+        /// <see cref="LowerSession"/>. Only the order changes; a call that is already being answered keeps the
+        /// class it was admitted with.
+        /// </summary>
+        internal void RaiseSession(string sessionId)
+        {
+            if (string.IsNullOrEmpty(sessionId)) return;
+            lock (sync)
+            {
+                if (!raiseForKlives) return;
+                raisedSessions.Add(sessionId);
+                bool any = false;
+                foreach (Waiter waiter in waiters) any |= RaiseIfAskedLocked(waiter); // everything in here has no slot yet
+                if (any) DispatchLocked();
+            }
+        }
+
+        /// <summary>The session has read the message, or its wake is over: its next calls say themselves what they are.</summary>
+        internal void LowerSession(string sessionId) { lock (sync) { raisedSessions.Remove(sessionId); } }
+
+        private bool RaiseIfAskedLocked(Waiter waiter)
+        {
+            if (raisedSessions.Count == 0 || AIRouterResidencyScheduler.IsLive(waiter.Info.Class)) return false;
+            // The key is "session#epoch|model". One session's id can begin with another's, so the whole of it counts.
+            string key = waiter.Info.PrefixKey;
+            int end = key.AsSpan().IndexOfAny('#', '|');
+            if (!raisedSessions.Contains(end < 0 ? key : key[..end])) return false;
+            waiter.Raise();
+            return true;
+        }
+
+        /// <summary>
         /// How many conversations may be LIVE at once if consecutive turns are to keep landing inside
         /// the provider's cache lifetime — the same K arithmetic the cohort is sized with, but costed
         /// at the service time the fleet is actually paying (<see cref="PrefixSurvivalMeter.ExpectedServiceTime"/>).
@@ -347,6 +387,8 @@
         internal void SetLifetimeByBand(bool on) { lock (sync) { lifetimeByBand = on; DispatchLocked(); } }
 
         internal void SetShortQuestionsCatchUp(bool on) { lock (sync) { shortQuestionsCatchUp = on; DispatchLocked(); } }
+
+        internal void SetRaiseForKlives(bool on) { lock (sync) { raiseForKlives = on; if (!on) raisedSessions.Clear(); } }
 
         internal void SetReofferHeldSlots(bool on) { lock (sync) { reofferHeldSlots = on; DispatchLocked(); } }
 
@@ -403,17 +445,19 @@
         /// this keep consecutive turns of one conversation inside the measured cache lifetime instead
         /// of interleaving every conversation until they all go cold.
         /// </summary>
+        /// <param name="onRaised">Called, under the queue's lock, when the request becomes an Interactive one after all.</param>
         internal async Task<AIRouterFairUseLease> AcquireAsync(long estimatedTokens,
-            AIRouterWorkTicket info, CancellationToken cancellationToken = default)
+            AIRouterWorkTicket info, CancellationToken cancellationToken = default, Action? onRaised = null)
         {
             // A request bigger than the entire per-minute token ceiling could never be admitted; clamp
             // it so an oversized estimate waits for an empty window rather than deadlocking forever.
             long reserved = Math.Clamp(estimatedTokens, 1, tokenCeiling);
             cancellationToken.ThrowIfCancellationRequested();
-            var waiter = new Waiter(info, reserved, nowUtc());
+            var waiter = new Waiter(info, reserved, nowUtc(), onRaised);
 
             lock (sync)
             {
+                RaiseIfAskedLocked(waiter);
                 waiters.Add(waiter);
                 // A newly arrived request may outrank everyone already waiting.
                 DispatchLocked();
@@ -921,16 +965,26 @@
 
         private sealed class Waiter
         {
-            internal Waiter(AIRouterWorkTicket info, long reserved, DateTime enqueuedAt)
+            private readonly Action? onRaised;
+
+            internal Waiter(AIRouterWorkTicket info, long reserved, DateTime enqueuedAt, Action? onRaised)
             {
+                this.onRaised = onRaised;
                 Info = info;
                 Reserved = reserved;
                 EnqueuedAt = enqueuedAt;
             }
 
-            internal AIRouterWorkTicket Info { get; }
+            /// <summary>Changes only while the request waits: everything counted at admission is counted from this.</summary>
+            internal AIRouterWorkTicket Info { get; private set; }
             internal long Reserved { get; }
             internal DateTime EnqueuedAt { get; }
+
+            internal void Raise()
+            {
+                Info = Info with { Class = AIRouterWorkClass.Interactive };
+                onRaised?.Invoke();
+            }
 
             private string? heldBackBy;
             private DateTime heldBackSince;

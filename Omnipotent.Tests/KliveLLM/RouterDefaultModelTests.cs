@@ -174,6 +174,7 @@ public sealed class RouterDefaultModelTests : IDisposable
         { "AIRouterLifetimeByGapBand", "lifetimeByBand" },
         { "AIRouterShortQuestionsCatchUp", "shortQuestionsCatchUp" },
         { "AIRouterReofferHeldSlots", "reofferHeldSlots" },
+        { "AIRouterRaiseForKlives", "raiseForKlives" },
     };
 
     [Theory]

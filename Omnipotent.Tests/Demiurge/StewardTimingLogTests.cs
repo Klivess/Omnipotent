@@ -96,6 +96,38 @@ namespace Omnipotent.Tests.Demiurge
         }
 
         [Fact]
+        public void AnAnswer_SaysWhatItsWaitWasSpentOn()
+        {
+            var log = NewLog();
+            var t0 = DateTime.UtcNow;
+            DateTime At(double s) => t0.AddSeconds(s);
+            log.NoteWork("s1", "a tool", At(-60), At(-50)); // nobody waited then
+            log.NoteAsked("s1", t0);
+            log.NoteModelTurn("s1", readUpToUtc: At(-30), askedAtUtc: At(-30), queuedMs: 100_000, answeredAtUtc: At(80)); // 70 s of its queue after he wrote
+            log.NoteWork("s1", "a tool", At(80), At(115));
+            log.NoteAsked("s1", At(118));
+            log.NoteModelTurn("s1", At(116), At(116), 4_000, At(130));
+            log.NoteWork("s2", "a tool", At(0), At(100));
+            log.NoteAnswered("s1", At(116), At(131));
+
+            var first = Assert.Single(log.Read(DateTime.MinValue));
+            Assert.Equal(new (string, double)[]
+            {
+                ("waiting for an LLM slot", 74_000), ("the turn in progress", 10_000), ("a tool", 35_000), ("model", 10_000), ("other", 2_000),
+            }, first.Stages.Select(s => (s.Name, s.Ms)));
+            Assert.Equal(first.TotalMs, first.Stages.Sum(s => s.Ms));
+
+            // The second message came while that turn was in the queue.
+            log.NoteModelTurn("s1", At(131), At(131), 0, At(141));
+            log.NoteAnswered("s1", At(131), At(141));
+            var second = log.Read(DateTime.MinValue).Last();
+            Assert.Equal(new (string, double)[]
+            {
+                ("waiting for an LLM slot", 2_000), ("the turn in progress", 10_000), ("model", 10_000), ("other", 1_000),
+            }, second.Stages.Select(s => (s.Name, s.Ms)));
+        }
+
+        [Fact]
         public void ClosingProseWrittenBeforeTheMessageWasRead_IsNotItsAnswer()
         {
             var log = NewLog();

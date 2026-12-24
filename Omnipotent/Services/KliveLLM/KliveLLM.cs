@@ -283,6 +283,12 @@ namespace Omnipotent.Services.KliveLLM
         internal static void AIRouterReleaseInteractiveReserve(string ownerId)
             => sharedAIRouterFairUse.ReleaseInteractiveReserve(ownerId);
 
+        /// <summary>Klives wrote to a session that is working: the call it waits for goes first, not only the next one.
+        /// See <see cref="AIRouterFairUseLimiter.RaiseSession"/>.</summary>
+        internal static void AIRouterRaiseSession(string sessionId) => sharedAIRouterFairUse.RaiseSession(sessionId);
+
+        internal static void AIRouterLowerSession(string sessionId) => sharedAIRouterFairUse.LowerSession(sessionId);
+
         /// <summary>The shared envelope's live state — slots in use, queue depth, mode — for surfaces that
         /// explain to Klives why an agent is waiting.</summary>
         internal static AIRouterFairUseLimiter.Snapshot AIRouterSnapshot()
@@ -2323,9 +2329,11 @@ namespace Omnipotent.Services.KliveLLM
             long promptTokens = EstimatePromptTokens(payload);
             var ticket = BuildWorkTicket(cachePrefixHint, workClass, payload.model ?? remoteProvider.Model, intent)
                 with { PromptTokens = ShortQuestionEstimate(payload, cachePrefixHint, promptTokens) };
-            var acquire = FairUse.AcquireAsync(promptTokens + CompletionReserve(payload), ticket, cancellationToken);
+            var trace = CurrentTrace;
+            var acquire = FairUse.AcquireAsync(promptTokens + CompletionReserve(payload), ticket, cancellationToken,
+                onRaised: () => { if (trace != null) trace.WorkClass = nameof(AIRouterWorkClass.Interactive); });
             if (acquire.IsCompleted) return await acquire;
-            CurrentTrace?.SetState(Telemetry.LlmCallState.Queued);
+            trace?.SetState(Telemetry.LlmCallState.Queued);
             if (CurrentActivityScope == null) return await acquire;
 
             // A queued request is healthy but silent. Say so, so a caller's stall detector can tell

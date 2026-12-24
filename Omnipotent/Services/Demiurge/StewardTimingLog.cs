@@ -162,6 +162,10 @@ namespace Omnipotent.Services.Demiurge
         private readonly object sync = new();
         private readonly LinkedList<StewardTiming> recent = new();
         private readonly Dictionary<string, List<DateTime>> asked = new(StringComparer.Ordinal);
+        // What a Commander did while a message was open: what its wait was spent on. Empty when nobody waits.
+        private readonly record struct Work(string Stage, DateTime FromUtc, DateTime ToUtc, DateTime? ReadUpToUtc);
+        private const int MaxWork = 4_000;
+        private readonly Dictionary<string, List<Work>> work = new(StringComparer.Ordinal);
         private readonly Dictionary<string, DateTime> held = new(StringComparer.Ordinal);
         private readonly Dictionary<string, DateTime> resumedAt = new(StringComparer.Ordinal);
         private bool writeFailed;
@@ -265,7 +269,7 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>The Steward was paused until now; that is no waiting time.</summary>
         public void NoteResumed(string stewardID)
         {
-            lock (sync) { resumedAt[stewardID] = DateTime.UtcNow; asked.Remove(stewardID); }
+            lock (sync) { resumedAt[stewardID] = DateTime.UtcNow; asked.Remove(stewardID); work.Remove(stewardID); }
         }
 
         /// <summary>A worker that is due was held back; the first refusal starts its wait.</summary>
@@ -289,25 +293,76 @@ namespace Omnipotent.Services.Demiurge
             return DateTime.UtcNow - dueAtUtc;
         }
 
+        /// <summary>The Commander spent this time on something. Kept only while a message of Klives is open.</summary>
+        public void NoteWork(string stewardID, string stage, DateTime fromUtc, DateTime toUtc)
+            => NoteWork(stewardID, new Work(stage, fromUtc, toUtc, null));
+
+        /// <summary>One model turn: the wait for a slot, then the model.</summary>
+        /// <param name="readUpToUtc">The turn had the messages up to here. For a later one it is the turn in progress.</param>
+        public void NoteModelTurn(string stewardID, DateTime readUpToUtc, DateTime askedAtUtc, long queuedMs, DateTime answeredAtUtc)
+        {
+            DateTime sentAt = askedAtUtc.AddMilliseconds(Math.Max(0, queuedMs));
+            if (sentAt > answeredAtUtc) sentAt = answeredAtUtc;
+            NoteWork(stewardID, new Work("waiting for an LLM slot", askedAtUtc, sentAt, null));
+            NoteWork(stewardID, new Work("model", sentAt, answeredAtUtc, readUpToUtc));
+        }
+
+        private void NoteWork(string stewardID, Work done)
+        {
+            if (done.ToUtc <= done.FromUtc) return;
+            lock (sync)
+            {
+                if (!asked.ContainsKey(stewardID)) return;
+                if (!work.TryGetValue(stewardID, out var list)) work[stewardID] = list = new();
+                if (list.Count >= MaxWork) list.RemoveRange(0, MaxWork / 2);
+                list.Add(done);
+            }
+        }
+
+        /// <summary>The wait from <paramref name="since"/> to <paramref name="until"/> by what the Commander did in it.</summary>
+        private List<StewardTimingStage> StagesLocked(string stewardID, DateTime since, DateTime until)
+        {
+            var stages = new List<StewardTimingStage>();
+            if (!work.TryGetValue(stewardID, out var list)) return stages;
+            void Add(string name, double ms)
+            {
+                int i = stages.FindIndex(s => s.Name == name);
+                if (i < 0) stages.Add(new(name, Math.Round(ms, 1)));
+                else stages[i] = new(name, Math.Round(stages[i].Ms + ms, 1));
+            }
+            double rest = (until - since).TotalMilliseconds;
+            foreach (var done in list)
+            {
+                double ms = ((done.ToUtc < until ? done.ToUtc : until) - (done.FromUtc > since ? done.FromUtc : since)).TotalMilliseconds;
+                if (ms <= 0) continue;
+                rest -= ms;
+                Add(done.ReadUpToUtc < since ? "the turn in progress" : done.Stage, ms);
+            }
+            if (stages.Count > 0 && rest >= 1) Add("other", rest);
+            return stages;
+        }
+
         /// <summary>The Commander itself answered (not the instant reply), or its wake ended in trouble instead.</summary>
         /// <param name="readUpToUtc">The Commander had read messages up to here; a later one is still unanswered.</param>
         public void NoteAnswered(string stewardID, DateTime readUpToUtc, DateTime atUtc, string? trouble = null)
         {
             DateTime since;
+            List<StewardTimingStage> stages;
             lock (sync)
             {
                 if (!asked.TryGetValue(stewardID, out var open)) return;
                 var read = open.Where(t => t <= readUpToUtc).ToList();
                 if (read.Count == 0) return;
                 since = read.Min();
+                stages = StagesLocked(stewardID, since, atUtc);
                 open.RemoveAll(t => t <= readUpToUtc);
-                if (open.Count == 0) asked.Remove(stewardID);
+                if (open.Count == 0) { asked.Remove(stewardID); work.Remove(stewardID); }
             }
             double ms = Math.Max(0, (atUtc - since).TotalMilliseconds);
             Record(new StewardTiming
             {
                 Kind = StewardTimingKinds.Reply, Case = "Commander's own answer", StewardID = stewardID, AgentID = "commander",
-                StartedAt = since, TotalMs = Math.Round(ms, 1), Ok = trouble == null, Error = trouble,
+                StartedAt = since, TotalMs = Math.Round(ms, 1), Ok = trouble == null, Error = trouble, Stages = stages,
             });
         }
 

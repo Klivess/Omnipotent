@@ -1635,7 +1635,7 @@ namespace Omnipotent.Services.Demiurge
                     FrontDesk.Respond(steward, directive, messageEvent.Sequence, toCommander ? null : deliveryTargetAgentID);
                 }
                 if (toCommander)
-                    wakeID = CommanderRunner.DeliverHumanDirective(steward, directive);
+                    wakeID = CommanderRunner.DeliverHumanDirective(steward, directive, hisOwnMessage: fromKlives);
                 else
                 {
                     var agent = TryListActiveAgents(steward.StewardID, $"directive {directive.DirectiveID} stays pending")?.FirstOrDefault(x =>

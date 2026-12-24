@@ -120,37 +120,43 @@ namespace Omnipotent.Services.Demiurge
         /// (fast steering, item 5); otherwise it wakes the Commander normally. The caller is
         /// responsible for having logged the KlivesMessage event.
         /// </summary>
-        public string? Steer(Steward steward, string text, string? directiveID = null)
+        /// <param name="hisOwnMessage">Klives typed this to this Steward just now, so the model call the wake is waiting
+        /// for goes to the front as well. Not for broadcasts, notices, and instructions delivered again.</param>
+        public string? Steer(Steward steward, string text, string? directiveID = null, bool hisOwnMessage = false)
         {
             // Origin stamp travels WITH the text: a steer can be injected mid-wake seconds from
             // now, or replayed as a missed-steer wake much later — either way the Commander must
             // see when Klives actually said it, not when it finally reached a session.
             text = $"[sent {Data_Handling.TemporalFormat.NowStamp()}] {text}";
+            string? activeWakeID;
             lock (WakeGate(steward.StewardID))
             {
                 // The persisted lease/digest is authoritative during the short startup window
                 // before activeWakeCts is registered. The old activeWakeCts-only check could
                 // start a second wake or strand a steer in exactly that race.
-                var activeWakeID = parent.RuntimeState.Get(steward.StewardID).ActiveWakeLease?.WakeID
+                activeWakeID = parent.RuntimeState.Get(steward.StewardID).ActiveWakeLease?.WakeID
                     ?? parent.Digests.GetDigest(steward.StewardID).ActiveWakeID;
-                if (!string.IsNullOrWhiteSpace(activeWakeID))
-                {
-                    steerQueue.GetOrAdd(steward.StewardID, _ => new ConcurrentQueue<QueuedSteer>())
-                        .Enqueue(new QueuedSteer(text, directiveID));
-                    return activeWakeID;
-                }
-                return WakeLocked(steward, KlivesMessagePrefix + text, queueIfBusy: true, fromKlives: true);
+                if (string.IsNullOrWhiteSpace(activeWakeID))
+                    return WakeLocked(steward, KlivesMessagePrefix + text, queueIfBusy: true, fromKlives: true);
+                steerQueue.GetOrAdd(steward.StewardID, _ => new ConcurrentQueue<QueuedSteer>())
+                    .Enqueue(new QueuedSteer(text, directiveID));
             }
+            // After the message is in the queue (the wake lowers itself before it reads that) and outside the gate.
+            if (hisOwnMessage) KliveLLM.KliveLLM.AIRouterRaiseSession(SessionOf(steward.StewardID));
+            return activeWakeID;
         }
+
+        /// <summary>The Commander's model conversation.</summary>
+        private static string SessionOf(string stewardID) => $"demiurge-commander-{stewardID}";
 
         /// <summary>
         /// Delivers a durable Klives directive with next-safe-turn latency. The directive store is
         /// the recovery source of truth; this queue only makes an already-running wake react now.
         /// </summary>
-        public string? DeliverHumanDirective(Steward steward, StewardDirective directive)
+        public string? DeliverHumanDirective(Steward steward, StewardDirective directive, bool hisOwnMessage = false)
         {
             if (steward.Status is not (StewardStatus.Active or StewardStatus.Planning)) return null;
-            return Steer(steward, $"[directive:{directive.DirectiveID}] {directive.Text}", directive.DirectiveID);
+            return Steer(steward, $"[directive:{directive.DirectiveID}] {directive.Text}", directive.DirectiveID, hisOwnMessage);
         }
 
         /// <summary>
@@ -670,7 +676,7 @@ namespace Omnipotent.Services.Demiurge
 
                 // Rehydrate current state every wake, then append only changed sections to a
                 // bounded, compatible transcript. A rotation uses the full seed from durable stores.
-                string sessionId = $"demiurge-commander-{stewardID}";
+                string sessionId = SessionOf(stewardID);
                 var briefSections = new List<ToolSessionBriefSection>();
                 start?.MarkStage("model and its limits", ignoreBelowMs: 100);
                 await parent.WakeCycle.BuildWakeSeed(steward, triggerDescription,
@@ -740,6 +746,7 @@ namespace Omnipotent.Services.Demiurge
                 // rather than counted as a loop.
                 int worldEpoch = 0;
                 start?.MarkStage("reading its brief");
+                parent.Timings?.NoteWork(stewardID, "reading its brief", wakeStartedAtUtc, DateTime.UtcNow);
                 DateTime readKlivesUpToUtc = DateTime.UtcNow;
 
                 while (true)
@@ -778,6 +785,8 @@ namespace Omnipotent.Services.Demiurge
                     // Fast steering: fold in any Klives messages that arrived since the last turn so
                     // the Commander adjusts within THIS wake. Injected only at a turn boundary (never
                     // mid tool-call-batch) so the tool_call/tool_result pairing stays valid.
+                    // Lowered before the messages are read: one that arrives after this raises the coming call.
+                    KliveLLM.KliveLLM.AIRouterLowerSession(sessionId);
                     readKlivesUpToUtc = DateTime.UtcNow;
                     if (steerQueue.TryGetValue(stewardID, out var sq))
                         while (sq.TryDequeue(out var steer))
@@ -822,6 +831,8 @@ namespace Omnipotent.Services.Demiurge
                         goto done;
                     }
                     KliveLLM.KliveLLM.KliveLLMResponse resp;
+                    DateTime modelAskedAtUtc = DateTime.UtcNow;
+                    long queuedMs = 0;
                     try
                     {
                         // KliveLLM tries the lane's fallback routers itself, so a failure here means none of
@@ -861,11 +872,13 @@ namespace Omnipotent.Services.Demiurge
                                     PayloadJson = JsonConvert.SerializeObject(new { reason = failure.Kind.ToString(), attempt, delayMs = delay.TotalMilliseconds }),
                                 });
                             }, cts.Token, model: model);
+                            queuedMs = resp.QueueDurationMs;
                             modelResponses++;
                             modelTurns++;
                         }
                         catch (OperationCanceledException) { throw; }
                         catch (Exception) { modelTurns++; throw; }
+                        finally { parent.Timings?.NoteModelTurn(stewardID, readKlivesUpToUtc, modelAskedAtUtc, queuedMs, DateTime.UtcNow); }
 
                         if (!resp.Success)
                             throw StewardProviderFailure.FromUnsuccessfulResponse(resp.ErrorMessage, resp.Model ?? model, maxOutputTokens);
@@ -1138,6 +1151,7 @@ namespace Omnipotent.Services.Demiurge
                         }
 
                         CommanderToolResult result;
+                        DateTime toolStartedAtUtc = DateTime.UtcNow;
                         try
                         {
                             dispatchedToolCalls++;
@@ -1165,6 +1179,7 @@ namespace Omnipotent.Services.Demiurge
                             result = new CommanderToolResult($"TOOL_EXECUTION_FAILED: {toolName}: {Trunc(ex.Message, 500)}")
                             { Succeeded = false };
                         }
+                        finally { parent.Timings?.NoteWork(stewardID, "a tool", toolStartedAtUtc, DateTime.UtcNow); }
                         if (StewardToolCallConvergence.IsWorldChanging(toolName)) worldEpoch++;
                         result = StewardToolContract.AttachWarnings(unfolded.Warnings, result);
                         result = StewardToolContract.AttachWarnings(contract, result);
@@ -1354,6 +1369,7 @@ namespace Omnipotent.Services.Demiurge
                 // A superseded wake leaves the Steward's shared state (indicator, desktop inputs, resume
                 // checkpoint, admission, follow-up wakes) to the runner that replaced it.
                 bool Superseded() => leaseLost || Retired;
+                if (!Superseded()) KliveLLM.KliveLLM.AIRouterLowerSession(SessionOf(stewardID));
                 // The wake is over on every path — clear the live indicator before the postamble, so
                 // the panel never shows a Commander still "thinking" after it went to sleep.
                 if (!Superseded())

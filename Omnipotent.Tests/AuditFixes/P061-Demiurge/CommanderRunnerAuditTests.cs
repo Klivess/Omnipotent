@@ -128,6 +128,24 @@ namespace Omnipotent.Tests.AuditFixes.P061_Demiurge
             Assert.Empty(svc.WakeAdmission.Describe().LiveKeys);
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void OnlyHisOwnMessage_RaisesTheCallTheWakeWaitsFor(bool hisOwn)
+        {
+            const System.Reflection.BindingFlags hidden = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Instance;
+            var (svc, steward) = NewService(halted: false);
+            Assert.True(svc.RuntimeState.TryAcquireWakeLease(steward.StewardID, "working").Acquired);
+            object queue = typeof(Omnipotent.Services.KliveLLM.KliveLLM).GetField("sharedAIRouterFairUse", hidden)!.GetValue(null)!;
+            var raised = (HashSet<string>)queue.GetType().GetField("raisedSessions", hidden)!.GetValue(queue)!;
+            string session = "demiurge-commander-" + steward.StewardID;
+
+            Assert.Equal("working", svc.CommanderRunner.Steer(steward, "are you there?", hisOwnMessage: hisOwn));
+
+            Assert.Equal(hisOwn, raised.Contains(session));
+            Omnipotent.Services.KliveLLM.KliveLLM.AIRouterLowerSession(session);
+        }
+
         // The opposite: the next wake has begun on the place of the one that ends last.
         [Fact]
         public void AnEndedWake_DoesNotGiveAwayThePlaceOfTheNextOne()
