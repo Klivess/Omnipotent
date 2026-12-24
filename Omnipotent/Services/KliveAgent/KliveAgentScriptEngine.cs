@@ -34,6 +34,18 @@ namespace Omnipotent.Services.KliveAgent
             CancellationToken = cancellationToken;
         }
 
+        /// <summary>
+        /// Globals for the same run after a script using these was given up on while it still ran. That script keeps
+        /// these, with the run they belong to; what the run and later runs of the conversation set, print and are allowed
+        /// goes to the new ones. The script may still have read outside text, so the run counts as having done so.
+        /// </summary>
+        internal ScriptGlobals ForNextScripts() => new(agentService, CancellationToken)
+        {
+            ConversationId = ConversationId, RunLedger = RunLedger, ToolJobs = ToolJobs, ScriptsLeftBehind = ScriptsLeftBehind, Authority = Authority, SkipsUnasked = SkipsUnasked,
+            RunControl = RunControl, OthersRequest = OthersRequest, EarlierOutside = EarlierOutside, MarksOutsideReads = MarksOutsideReads,
+            ReadOutside = true,
+        };
+
         /// <summary>Compatibility self-reference for scripts ported from hosts that expose a Globals object.</summary>
         public dynamic Globals => this;
 
@@ -43,7 +55,10 @@ namespace Omnipotent.Services.KliveAgent
 
         /// <summary>This conversation's background tool calls (start_background_tool, and calls the brain
         /// stopped waiting for), which the tool_jobs tool reads. Lives as long as the kept script session.</summary>
-        internal KliveAgentToolJobs ToolJobs { get; } = new();
+        internal KliveAgentToolJobs ToolJobs { get; private init; } = new();
+
+        /// <summary>The scripts given up on in this run or conversation that still run, which limits how many more it starts.</summary>
+        internal KliveAgentScriptEngine.LeftBehind ScriptsLeftBehind { get; init; } = new();
 
         /// <summary>The owning agent. Internal so the brain's static tool dispatch can reach per-agent
         /// state (the Service Surface bridge) without threading it through every call.</summary>

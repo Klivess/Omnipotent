@@ -48,10 +48,55 @@ namespace Omnipotent.Services.KliveAgent
         /// rather than starving the services that share the process.</summary>
         internal const int MaxAbandonedScripts = 4;
 
-        private static int abandonedScriptsRunning;
+        /// <summary>How many of those one run or conversation (its later sessions and checks included) may leave.</summary>
+        internal const int MaxAbandonedPerConversation = 2;
+
+        private static int abandonedScriptsRunning, abandonedForKlives;
+
+        /// <summary>The scripts of one run or conversation that were given up on and still run.</summary>
+        internal sealed class LeftBehind
+        {
+            private int running;
+            public int Running => Volatile.Read(ref running);
+            public void Add(int change) => Interlocked.Add(ref running, change);
+        }
+
+        /// <summary>
+        /// Why a script may not start now, or null. A conversation that left <see cref="MaxAbandonedPerConversation"/>
+        /// behind starts no more, and the last place is for a run Klives is waiting on: whatever the others left behind,
+        /// his scripts are refused only once one of his own is among them.
+        /// </summary>
+        internal static string? RefusesStart(ScriptGlobals globals)
+        {
+            int own = globals.ScriptsLeftBehind.Running, all = AbandonedScriptsRunning;
+            if (own >= MaxAbandonedPerConversation) return $"{own} earlier scripts of this conversation";
+            bool full = globals.Authority?.KlivesWaits == true
+                ? all >= MaxAbandonedScripts && Volatile.Read(ref abandonedForKlives) > 0
+                : all >= MaxAbandonedScripts - 1;
+            return full ? $"{all} earlier scripts" : null;
+        }
 
         /// <summary>How many abandoned scripts are still running, for the script-health route.</summary>
         public static int AbandonedScriptsRunning => Volatile.Read(ref abandonedScriptsRunning);
+
+        /// <summary>Counts a script (of either host) that was given up on until its work really ends.</summary>
+        /// <returns>How many are running now, this one included.</returns>
+        internal static int CountAbandoned(Task work, ScriptGlobals globals)
+        {
+            var own = globals.ScriptsLeftBehind;
+            int forKlives = globals.Authority?.KlivesWaits == true ? 1 : 0;
+            own.Add(1);
+            Interlocked.Add(ref abandonedForKlives, forKlives);
+            int running = Interlocked.Increment(ref abandonedScriptsRunning);
+            _ = work.ContinueWith(t =>
+            {
+                _ = t.Exception;
+                own.Add(-1);
+                Interlocked.Add(ref abandonedForKlives, -forKlives);
+                Interlocked.Decrement(ref abandonedScriptsRunning);
+            }, TaskScheduler.Default);
+            return running;
+        }
 
         private const int MaxRepairRounds = 3;
 
@@ -350,9 +395,9 @@ namespace Omnipotent.Services.KliveAgent
                         compiled.Code, compiled.Errors, compiled.Compilation, KliveAgentTypeIndex.Shared, compiled.Notes));
 
                 // ── run ──
-                if (AbandonedScriptsRunning >= MaxAbandonedScripts)
+                if (RefusesStart(globals) is { } stuck)
                     return Finish("runtime",
-                        $"Not run: {AbandonedScriptsRunning} earlier scripts timed out and are still running (each holds a server thread until it ends), "
+                        $"Not run: {stuck} timed out and are still running (each holds a server thread until it ends), "
                         + "so no more scripts start until they finish. Use a native tool instead, or wait. Scripts must not block: await with CancellationToken, never .Result/.Wait() or a spin loop.");
 
                 var runTimer = Stopwatch.StartNew();
@@ -406,8 +451,7 @@ namespace Omnipotent.Services.KliveAgent
                     try { cts.Cancel(); } catch { } // nudge well-behaved scripts to unwind
                     // Observe the abandoned task's eventual exception, and count it until it really ends. `state`
                     // is deliberately NOT updated, so the session continues from the last good state.
-                    Interlocked.Increment(ref abandonedScriptsRunning);
-                    _ = scriptTask.ContinueWith(t => { _ = t.Exception; Interlocked.Decrement(ref abandonedScriptsRunning); }, TaskScheduler.Default);
+                    CountAbandoned(scriptTask, globals);
                     result.RunMs = runTimer.ElapsedMilliseconds;
                     result.Output = TakeRunOutput();
                     return stop.IsCancellationRequested

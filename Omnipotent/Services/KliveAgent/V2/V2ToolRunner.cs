@@ -10,9 +10,10 @@ using Omnipotent.Services.KliveAgent.Models;
 namespace Omnipotent.Services.KliveAgent.V2;
 
 /// <summary>What one tool call produced. A held action is not run: the engine asks Klives, except that one marked
-/// <paramref name="HoldsOnlyInteractive"/> is refused with its reason in a background run, which goes on.</summary>
+/// <paramref name="HoldsOnlyInteractive"/> is refused with its reason in a background run, which goes on.
+/// <paramref name="TimedOut"/>: the call itself ran out of time (for the speed record only).</summary>
 internal sealed record ToolOutcome(bool Success, string Text, long ElapsedMs, AgentScriptResult? Script = null, string? HeldReason = null,
-    byte[]? Frame = null, string? WallKey = null, bool OutsideContent = false, bool HoldsOnlyInteractive = false);
+    byte[]? Frame = null, string? WallKey = null, bool OutsideContent = false, bool HoldsOnlyInteractive = false, bool TimedOut = false);
 
 /// <summary>
 /// Runs v2's tools. Each returns its whole output (the engine stores it and shows a view). Actions pass the
@@ -75,6 +76,29 @@ internal sealed class V2ToolRunner
     {
         var a = Args(argumentsJson);
         var timer = Stopwatch.StartNew();
+        ToolOutcome? outcome = null;
+        try { return outcome = await RunCoreAsync(tool, a, timer); }
+        finally { RecordTime(tool, a, timer.ElapsedMilliseconds, outcome); }
+    }
+
+    /// <summary>Keeps how long the call took (<see cref="KliveAgent.V2ToolSpeed"/>), and names it among the slow ones after
+    /// a minute. Only the tool, its operation, the time and how it ended: no arguments, results or errors.</summary>
+    private void RecordTime(string tool, JObject a, long elapsedMs, ToolOutcome? outcome)
+    {
+        try
+        {
+            if (agent?.V2ToolSpeed is not { } speed || V2ToolTimes.OutcomeOf(outcome, cancellationToken.IsCancellationRequested) is not { } ended
+                || !V2Tools.Definitions.Any(t => t.function.name == tool)) return;
+            string? operation = V2ToolTimes.OperationOf(tool, a, runtime?.BuiltCatalog);
+            speed.RecordOperation(V2ToolTimes.Prefix + tool, operation, elapsedMs, ended);
+            if (elapsedMs >= KliveAgentBrain.SlowToolMs && ended != ToolCallOutcome.Stopped)
+                agent.Stats?.RecordSlowTool(V2ToolTimes.Prefix + tool, operation, elapsedMs, timedOut: ended == ToolCallOutcome.Overran);
+        }
+        catch { /* a figure for the statistics page never costs the run its result */ }
+    }
+
+    private async Task<ToolOutcome> RunCoreAsync(string tool, JObject a, Stopwatch timer)
+    {
         try
         {
             var outcome = tool switch
@@ -109,7 +133,8 @@ internal sealed class V2ToolRunner
         {
             bool outside = ReadsOutside(tool, a);
             if (outside) MarkOutside();
-            return new ToolOutcome(false, Masked($"{tool} failed: {ex.GetType().Name}: {ex.Message}"), timer.ElapsedMilliseconds, OutsideContent: outside);
+            return new ToolOutcome(false, Masked($"{tool} failed: {ex.GetType().Name}: {ex.Message}"), timer.ElapsedMilliseconds, OutsideContent: outside,
+                TimedOut: ex is TimeoutException or OperationCanceledException);
         }
     }
 

@@ -127,6 +127,8 @@ internal sealed class AgentBench : IDisposable
         public readonly List<List<string>> Offered = new();
         /// <summary>When each agent request came in.</summary>
         public readonly List<DateTime> AskedUtc = new();
+        /// <summary>When set, a request with tools completes it and is then never answered, only cancelled.</summary>
+        public TaskCompletionSource? NeverAnswers;
         /// <summary>The last agent request, whole.</summary>
         public JObject? Last { get; private set; }
 
@@ -146,6 +148,11 @@ internal sealed class AgentBench : IDisposable
         {
             if (request.Content == null) return new HttpResponseMessage(HttpStatusCode.NotFound);
             var body = JObject.Parse(await request.Content.ReadAsStringAsync(cancellationToken));
+            if (NeverAnswers is { } asked && body["tools"] is JArray { Count: > 0 })
+            {
+                asked.TrySetResult();
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
             (string Text, (string Name, object Args)[] Calls) turn = ("{\"done\":true}", Array.Empty<(string, object)>());
             if (body["tools"] is JArray { Count: > 0 } tools)
                 lock (script)

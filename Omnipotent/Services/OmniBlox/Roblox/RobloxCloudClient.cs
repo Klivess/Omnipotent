@@ -308,7 +308,7 @@ namespace Omnipotent.Services.OmniBlox.Roblox
             while (!task.Finished)
             {
                 if (DateTime.UtcNow > deadline) throw new TimeoutException("The Luau execution task did not finish in time.");
-                await delay(TimeSpan.FromSeconds(Math.Min(10, 2 + polls++)), ct);
+                await delay(LuauPollDelay(polls++), ct);
                 var poll = await SendAsync("luau-read", "engine tests (read)", HttpMethod.Get, $"{Base}/cloud/v2/{task.Path}", null, ct);
                 task = ParseLuauTask(JObject.Parse(poll.Body));
             }
@@ -323,6 +323,10 @@ namespace Omnipotent.Services.OmniBlox.Roblox
             catch (RobloxApiException) { /* logs are a bonus; the result stands */ }
             return task;
         }
+
+        /// <summary>How long to wait before the next look at a running task: 2 s for the first minute, then a second more
+        /// each time up to 5 s. The luau-read allowance (<see cref="RobloxHttp.PerMinute"/>) still bounds the reads.</summary>
+        internal static TimeSpan LuauPollDelay(int poll) => TimeSpan.FromSeconds(Math.Clamp(poll - 27, 2, 5));
 
         internal static LuauTaskResult ParseLuauTask(JObject j)
         {

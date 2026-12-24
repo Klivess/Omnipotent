@@ -469,6 +469,7 @@ namespace Omnipotent.Services.OmniBlox
                 s.AddEvent(EventLevel.Info, "owner.resolved", $"{(action == "dismiss" ? "Dismissed" : "Done")}: {task.Title}", task.GameId);
             });
             if (task == null) throw NotFound("No such task.");
+            Ctx.SignalReady();
             await Respond(req, new { ok = true });
         }
 
@@ -516,6 +517,7 @@ namespace Omnipotent.Services.OmniBlox
             if (inProduction >= Ctx.Settings.MaxGamesInProduction)
                 throw new RouteException(HttpStatusCode.Conflict, $"Already {inProduction} game(s) in production (OmniBlox_MaxGamesInProduction = {Ctx.Settings.MaxGamesInProduction}). Pause or finish one first.");
             string id = orchestrator.StartGame(theme);
+            Ctx.SignalReady();
             await Respond(req, new { ok = true, gameId = id });
         }
 
@@ -639,6 +641,7 @@ namespace Omnipotent.Services.OmniBlox
             var game = RequireGame(id);
             if (game.Stage != GameStage.Live) throw Bad("Only live games get maintenance.");
             Ctx.Update(id, g => { g.UrgentMaintenance = true; g.NextAttemptUtc = null; });
+            Ctx.SignalReady();
             await Respond(req, new { ok = true });
         }
 

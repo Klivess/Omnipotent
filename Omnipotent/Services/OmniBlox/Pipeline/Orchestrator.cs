@@ -31,14 +31,19 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         public static readonly TimeSpan ErrorBackoff = TimeSpan.FromMinutes(5);
         public static readonly TimeSpan MaxProviderBackoff = TimeSpan.FromMinutes(30);
         public const int AbandonedInARowLimit = 3;
+        /// <summary>The wait after a unit of work, after a pass that found nothing (or failed), and the least time
+        /// between two idle passes however often the owner's actions signal.</summary>
+        internal static readonly TimeSpan WorkedPause = TimeSpan.FromSeconds(3), IdlePause = TimeSpan.FromSeconds(30), IdleGap = TimeSpan.FromSeconds(1);
 
         public async Task RunAsync(CancellationToken ct)
         {
             while (!ct.IsCancellationRequested)
             {
-                bool worked = false;
+                bool worked = false, failed = false;
                 try
                 {
+                    // What was signalled before this pass is stored already, so this pass sees it.
+                    await ctx.TakeReadyAsync(TimeSpan.Zero, ct);
                     worked = await StepAsync(ct);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -47,15 +52,29 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 }
                 catch (Exception ex)
                 {
+                    failed = true;
                     Status = "error: " + ex.Message;
                     ctx.Log("[OmniBlox] orchestrator step failed: " + ex);
                     ctx.Event(EventLevel.Error, "studio.error", "Orchestrator step failed: " + ex.Message, CurrentGameId);
                     if (CurrentGameId is string failing) TryUpdate(failing, g => g.NextAttemptUtc = ctx.Clock() + ErrorBackoff);
                 }
                 CurrentGameId = null;
-                try { await Task.Delay(worked ? TimeSpan.FromSeconds(3) : TimeSpan.FromSeconds(30), ct); }
+                try { await PauseAsync(worked, failed, ct); }
                 catch (OperationCanceledException) { break; }
             }
+        }
+
+        /// <summary>The wait between two passes. Only an idle one ends early on a signal (<see cref="StudioContext.SignalReady"/>);
+        /// after a failure the whole pause is kept, so an error cannot loop.</summary>
+        internal async Task PauseAsync(bool worked, bool failed, CancellationToken ct)
+        {
+            if (worked || failed)
+            {
+                await Task.Delay(worked ? WorkedPause : IdlePause, ct);
+                return;
+            }
+            await Task.Delay(IdleGap, ct);
+            await ctx.TakeReadyAsync(IdlePause - IdleGap, ct);
         }
 
         /// <summary>Does at most one unit of work. Returns whether anything ran.</summary>
@@ -543,6 +562,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 s.Touch(g, now);
                 s.AddEvent(EventLevel.Success, "game.revived", $"\"{g.DisplayTitle}\" revived by the owner; back to {stage}.", gameId, now);
             });
+            ctx.SignalReady();
         }
 
         /// <summary>The owner resumed a game the watchdog paused (or any paused game): it starts over on the ladder.</summary>
@@ -559,6 +579,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 s.ResolveOwnerTasks("stuck:" + gameId, now);
                 s.Touch(g, now);
             });
+            ctx.SignalReady();
         }
 
         private void ResetWaiting(string gameId) => TryUpdate(gameId, g => { g.WaitingReason = null; g.NextAttemptUtc = null; });

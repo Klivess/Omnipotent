@@ -210,6 +210,11 @@ those exists in JavaScript.
 - **A real stop.** Each call gets Jint's `OperationDeadlineConstraint` for its budget, and a
   cancellation for awaits on .NET tasks. A runaway loop or a hung await is ended at the timeout, and
   the session is still usable. The Roslyn host could only abandon a timed-out script.
+  A .NET method that blocks cannot be ended. One second after its budget (or Stop) such a script is left
+  behind with its session and globals, the timeout says that the call may still be running, and the run's
+  next script gets a fresh session without the old variables. Both hosts count these together and log them.
+  A conversation that left two running starts no more. New scripts are refused while three are running, those of
+  a run Klives is waiting on while four are and one of them is his. A `wait_for` whose check blocks ends at that look.
 - **Errors that say what to write.**
   - A `SyntaxError` names its line and column.
   - A wrong member name lists the nearest real ones.
@@ -360,6 +365,8 @@ operation that hangs one call in five held the run for the whole ten-minute dead
   `search_knowledge` with or without messages. Every dedicated service tool also counts toward
   `[service tools]`. Durations only: no arguments, results or content. Eight calls make a measurement
   trusted. Until then a built-in expectation per tool stands in.
+  v2's tools are timed the same way in a record of their own (`ToolSpeedV2.json`, names starting `v2:`).
+  They show on `/kliveagent/stats/tools` and never reach v1's prompt block, `tool_speed` answer or gate.
 - **Tiers.** Instant (median under 300 ms), fast (under 2 s), moderate (under 10 s), slow, and
   hang-prone: one call in ten over two minutes, or two or more overruns making up a tenth of the calls.
   Tools that wait on purpose (`wait_for`, `klivemail_wait_for_email`, `tool_jobs`, `request_human`, the

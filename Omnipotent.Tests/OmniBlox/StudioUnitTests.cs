@@ -124,6 +124,39 @@ namespace Omnipotent.Tests.OmniBlox
             Assert.Equal(2020, a.CreatedUtc!.Value.Year);
         }
 
+        /// <summary>An engine run that ends at a given second of made-up time: noticed within one short wait, long runs read less often.</summary>
+        [Theory]
+        [InlineData(1, 2, 1)]
+        [InlineData(7, 2, 4)]
+        [InlineData(25, 2, 13)]
+        [InlineData(60, 2, 30)]
+        [InlineData(290, 5, 80)]
+        public async Task AFinishedEngineRun_IsNoticedSoon(int endsAt, int lateAtMost, int readsAtMost)
+        {
+            double now = 0;
+            int reads = 0;
+            var rec = new Recorder();
+            rec.Respond = request =>
+            {
+                string url = request.RequestUri!.ToString();
+                string body = url.Contains("/logs") ? "{}"
+                    : request.Method == HttpMethod.Post || ++reads > 0 && now < endsAt ? "{\"path\":\"universes/1/tasks/t\",\"state\":\"PROCESSING\"}"
+                    : "{\"path\":\"universes/1/tasks/t\",\"state\":\"COMPLETE\",\"output\":{\"results\":[1]}}";
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
+            };
+            // The transport's own clock moves a minute per look, so its allowance never holds this test up.
+            var transport = DateTime.UtcNow;
+            var http = new RobloxHttp(new HttpClient(rec), () => transport = transport.AddMinutes(1), (_, _) => Task.CompletedTask);
+            var cloud = new RobloxCloudClient(http, () => "k", (wait, _) => { now += wait.TotalSeconds; return Task.CompletedTask; });
+
+            var task = await cloud.RunLuauAsync(1, 2, 3, "return 1", TimeSpan.FromMinutes(5), CancellationToken.None);
+
+            Assert.True(task.Finished);
+            Assert.Equal("[1]", task.OutputJson);
+            Assert.InRange(now - endsAt, 0, lateAtMost);
+            Assert.InRange(reads, 1, readsAtMost);
+        }
+
         [Fact]
         public async Task PublishPlace_SendsXmlWithTheVersionType()
         {

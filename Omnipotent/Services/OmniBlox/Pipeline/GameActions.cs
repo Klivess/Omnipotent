@@ -399,7 +399,10 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 s.AddEvent(EventLevel.Info, "game.moved", $"\"{g.DisplayTitle}\" moved from experience {old?.UniverseId.ToString() ?? "none"} to {slot.UniverseId}; {(unsigned ? "it launches there once its build is signed off" : "relaunching it there")}.", gameId, now);
             });
             if (unsigned)
+            {
+                ctx.SignalReady();
                 return $"Moved to experience {slot.UniverseId}; the game waits for your build sign-off (play r{ctx.Game(gameId)!.Build.Revision}, then approve the build) and launches there after it" + (ctx.Settings.Enabled ? "." : " (switch the studio on so it carries on).");
+            }
 
             step("Relaunching it in the new experience…");
             await relaunch(gameId, ct);
@@ -601,6 +604,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                         s.MarkStudio();
                         s.AddEvent(EventLevel.Info, "owner.delegate", $"Handed to the agent ({directive}): {task.Title}", agentGame, now);
                     });
+                    ctx.SignalReady();
                     return $"Handed to \"{game.DisplayTitle}\"'s agent as direction {directive}; it takes it up in its next cycle" + (ctx.Settings.Enabled ? "." : ", once the studio is switched on.");
             }
         }
@@ -638,6 +642,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 s.Touch(g, now);
                 s.AddEvent(EventLevel.Info, "owner.steer", $"Owner's direction ({directiveId}): " + (text.Length > 300 ? text[..300] + "…" : text), gameId, now);
             });
+            ctx.SignalReady();
             return (directiveId, resumed);
         }
 

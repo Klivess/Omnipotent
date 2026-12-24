@@ -30,6 +30,8 @@ public enum ToolCallOutcome
     /// <summary>The call ran past the time it was given: the run stopped waiting for it, or its script
     /// timed out.</summary>
     Overran,
+    /// <summary>The run was stopped during the call, so its time says nothing about the tool: it is counted, not timed.</summary>
+    Stopped,
 }
 
 /// <summary>What the record says about one tool, or one operation of a tool.</summary>
@@ -111,10 +113,33 @@ public sealed class KliveAgentToolSpeed
         QueueSave();
     }
 
+    /// <summary>Records one finished call under names the caller chose (v2's record). The operation must already say
+    /// nothing of the call's arguments but which operation it was.</summary>
+    internal void RecordOperation(string tool, string? operation, long durationMs, ToolCallOutcome outcome)
+    {
+        if (string.IsNullOrWhiteSpace(tool)) return;
+        durationMs = Math.Max(0, durationMs);
+        string? op = Normalize(operation);
+        var now = DateTime.UtcNow;
+        lock (gate)
+        {
+            Add(tool, tool, null, durationMs, outcome, now);
+            if (op != null) Add(tool + " " + op, tool, op, durationMs, outcome, now);
+            Evict();
+        }
+        QueueSave();
+    }
+
     private void Add(string key, string tool, string? op, long ms, ToolCallOutcome outcome, DateTime now)
     {
         if (!series.TryGetValue(key, out var s))
             series[key] = s = new Series { Key = key, Tool = tool, Operation = op };
+        if (outcome == ToolCallOutcome.Stopped)
+        {
+            s.TotalStopped++;
+            s.LastUtc = now;
+            return;
+        }
         s.Ms.Add(ms);
         s.Outcomes.Add((byte)outcome);
         if (s.Ms.Count > SamplesKept)
@@ -613,6 +638,9 @@ public sealed class KliveAgentToolSpeed
         public long WorstMs { get; set; }
         public int Overruns { get; set; }
         public int Errors { get; set; }
+        /// <summary>Calls the run was stopped in, which are not timed. Left out of the JSON when there are none.</summary>
+        public long Stopped { get; set; }
+        public bool ShouldSerializeStopped() => Stopped > 0;
         public ToolSpeedTier Tier { get; set; }
         public bool Trusted { get; set; }
         public DateTime LastUtc { get; set; }
@@ -625,6 +653,19 @@ public sealed class KliveAgentToolSpeed
         public string? Note { get; set; }
     }
 
+    /// <summary>The same report with the rows of a second record (v2's) among its own. The ranking per goal stays this one's.</summary>
+    public ToolSpeedReport BuildReport(KliveAgentToolSpeed? other)
+    {
+        var report = BuildReport();
+        if (other != null) report.Tools = SlowestFirst(report.Tools.Concat(other.BuildReport().Tools));
+        return report;
+    }
+
+    private static List<ToolSpeedRow> SlowestFirst(IEnumerable<ToolSpeedRow> rows) => rows
+        .OrderByDescending(t => t.Tier == ToolSpeedTier.Waits ? -1 : (int)t.Tier)
+        .ThenByDescending(t => t.TypicalMs)
+        .ToList();
+
     /// <summary>The view behind GET /kliveagent/stats/tools.</summary>
     public ToolSpeedReport BuildReport()
     {
@@ -633,7 +674,7 @@ public sealed class KliveAgentToolSpeed
         {
             foreach (var s in series.Values)
             {
-                if (s.Ms.Count == 0) continue;
+                if (s.Ms.Count == 0 && s.TotalStopped == 0) continue;
                 var sorted = s.Ms.OrderBy(x => x).ToArray();
                 int overruns = s.Outcomes.Count(o => o == (byte)ToolCallOutcome.Overran);
                 long typical = Percentile(sorted, 0.5), slow = Percentile(sorted, 0.9);
@@ -646,19 +687,17 @@ public sealed class KliveAgentToolSpeed
                     TotalCalls = s.TotalCalls,
                     TypicalMs = typical,
                     SlowMs = slow,
-                    WorstMs = sorted[^1],
+                    WorstMs = sorted.Length == 0 ? 0 : sorted[^1],
                     Overruns = overruns,
                     Errors = s.Outcomes.Count(o => o == (byte)ToolCallOutcome.Error),
+                    Stopped = s.TotalStopped,
                     Tier = IsWaitingTool(s.Tool) ? ToolSpeedTier.Waits : TierOf(typical, slow, overruns, sorted.Length),
                     Trusted = sorted.Length >= MinSamplesToTrust,
                     LastUtc = s.LastUtc,
                 });
             }
         }
-        report.Tools = report.Tools
-            .OrderByDescending(t => t.Tier == ToolSpeedTier.Waits ? -1 : (int)t.Tier)
-            .ThenByDescending(t => t.TypicalMs)
-            .ToList();
+        report.Tools = SlowestFirst(report.Tools);
         foreach (var family in Families)
             report.Families.Add(new ToolFamilyRow { Goal = family.Goal, Note = family.Note, Fastest = Rank(family).Select(r => r.tool).ToList() });
         return report;
@@ -676,6 +715,8 @@ public sealed class KliveAgentToolSpeed
         public long TotalCalls { get; set; }
         public long TotalOverruns { get; set; }
         public long TotalErrors { get; set; }
+        public long TotalStopped { get; set; }
+        public bool ShouldSerializeTotalStopped() => TotalStopped > 0;
         public DateTime LastUtc { get; set; }
     }
 

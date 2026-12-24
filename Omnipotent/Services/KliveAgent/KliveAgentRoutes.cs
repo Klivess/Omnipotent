@@ -1165,14 +1165,15 @@ namespace Omnipotent.Services.KliveAgent
             }, HttpMethod.Get, KliveAgentPerms.StatusView);
 
             // Tool speed: what each tool and operation really takes here, and the ranking per goal that the
-            // [Tool speed] prompt block is built from. Durations only, never arguments or results.
+            // [Tool speed] prompt block is built from. v2's tools are listed too ("v2:…"), and are not in the
+            // ranking. Durations only, never arguments or results.
             await CreateDurableRoute("/kliveagent/stats/tools", async req =>
             {
                 KliveAPI.Caching.CacheDeps.MarkUncacheable("live tool-speed statistics");
                 var speed = service.ToolSpeed;
                 await req.ReturnResponse(speed == null
                     ? JsonConvert.SerializeObject(new { ready = false })
-                    : JsonConvert.SerializeObject(speed.BuildReport(), new JsonSerializerSettings
+                    : JsonConvert.SerializeObject(speed.BuildReport(service.V2ToolSpeed), new JsonSerializerSettings
                     {
                         ContractResolver = new Newtonsoft.Json.Serialization.CamelCasePropertyNamesContractResolver(),
                         Converters = { new Newtonsoft.Json.Converters.StringEnumConverter() },
