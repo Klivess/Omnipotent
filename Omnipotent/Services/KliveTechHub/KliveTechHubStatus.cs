@@ -129,6 +129,9 @@ namespace Omnipotent.Services.KliveTechHub
             public bool found { get; init; }
             public string version { get; init; } = string.Empty;
             public string error { get; init; } = string.Empty;
+            /// <summary>The server installs this compiler itself.</summary>
+            public bool managed { get; init; }
+            public bool installing { get; init; }
             public DateTime checkedUtc { get; init; } = DateTime.UtcNow;
         }
 
@@ -754,7 +757,8 @@ namespace Omnipotent.Services.KliveTechHub
             return new
             {
                 toolchain = toolchainStatus,
-                libraryConfigured = !string.IsNullOrWhiteSpace(kliveTechLibraryPath),
+                libraryConfigured = managedToolchain != null || !string.IsNullOrWhiteSpace(kliveTechLibraryPath),
+                libraryManaged = managedToolchain != null && string.IsNullOrWhiteSpace(kliveTechLibraryPath),
                 inboxProjects = projects,
                 activeJobs = firmwareJobs.Values.Count(job => !IsTerminalFirmwareState(job.state)),
                 rememberedJobs = firmwareJobs.Count
@@ -806,6 +810,15 @@ namespace Omnipotent.Services.KliveTechHub
         /// </summary>
         private void EnsureToolchainProbe(DateTime now)
         {
+            if (managedToolchain is KliveTechToolchain managed)
+            {
+                if (OmniPaths.CheckIfOnServer())
+                {
+                    managed.InstallInBackground();
+                }
+                toolchainStatus = DescribeManagedToolchain(managed);
+                return;
+            }
             ToolchainStatus? current = toolchainStatus;
             if (current != null && now - current.checkedUtc < ToolchainProbeLifetime)
             {
@@ -817,6 +830,27 @@ namespace Omnipotent.Services.KliveTechHub
                 return;
             }
             toolchainProbe = Task.Run(async () => toolchainStatus = await ProbeToolchainAsync(arduinoCliPath));
+        }
+
+        internal static ToolchainStatus DescribeManagedToolchain(KliveTechToolchain toolchain)
+        {
+            bool installed = toolchain.Installed;
+            bool installing = !installed && toolchain.Installing;
+            string part = toolchain.Phase;
+            return new ToolchainStatus
+            {
+                command = "arduino-cli",
+                managed = true,
+                found = installed,
+                installing = installing,
+                version = installed
+                    ? $"arduino-cli {KliveTechToolchain.CliVersion}, ESP32 {KliveTechToolchain.Esp32CoreVersion}"
+                    : string.Empty,
+                error = installed ? string.Empty
+                    : installing ? $"Installing {(part.Length == 0 ? "the toolchain" : part)}. This can take a while the first time."
+                    : toolchain.Problem.Length > 0 ? Truncate(toolchain.Problem, 400)
+                    : "Not installed yet. The first build installs it."
+            };
         }
 
         internal static async Task<ToolchainStatus> ProbeToolchainAsync(string command)

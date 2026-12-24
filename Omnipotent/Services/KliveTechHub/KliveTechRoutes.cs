@@ -74,6 +74,15 @@ namespace Omnipotent.Services.KliveTechHub
                 HttpMethod.Get,
                 KliveTechPerms.FirmwareRead);
 
+            // Streaming, so the request log keeps only a size and a hash: a sketch folder usually
+            // carries Wi-Fi passwords and tokens, and a buffered body is stored in that log.
+            await parent.CreateStreamingAPIRoute(
+                "/klivetech/firmware/upload",
+                UploadFirmware,
+                HttpMethod.Post,
+                KliveTechPerms.FirmwareDeploy,
+                KliveTechHub.MaximumFirmwareUploadRequestBytes);
+
             await parent.CreateAPIRoute(
                 "/klivetech/firmware/compile",
                 CompileFirmware,
@@ -460,6 +469,44 @@ namespace Omnipotent.Services.KliveTechHub
                 await request.ReturnResponse(
                     JsonConvert.SerializeObject(parent.GetFirmwareProjects()),
                     "application/json");
+            }
+            catch (Exception ex)
+            {
+                await ReturnError(request, ex);
+            }
+        }
+
+        private async Task UploadFirmware(
+            Omnipotent.Services.KliveAPI.KliveAPI.UserRequest request)
+        {
+            try
+            {
+                KliveTechHub.FirmwareUpload upload = await Task.Run(
+                    () => KliveTechHub.ReadFirmwareUpload(request.RequestBodyStream));
+                KliveTechHub.FirmwareProject project = await Task.Run(() => parent.SaveFirmwareUpload(upload));
+                await request.ReturnResponse(JsonConvert.SerializeObject(project), "application/json");
+            }
+            catch (KliveTechHub.FirmwareUploadConflictException ex)
+            {
+                await request.ReturnResponse(
+                    JsonConvert.SerializeObject(new { error = ex.Message, exists = ex.Exists }),
+                    "application/json",
+                    new NameValueCollection(),
+                    HttpStatusCode.Conflict);
+            }
+            catch (JsonException)
+            {
+                // The parser's message can quote what it was reading, which may be a password.
+                await ReturnJsonError(request, "The upload is not valid.", HttpStatusCode.BadRequest);
+            }
+            catch (Exception ex) when (IsFirmwareRequestError(ex))
+            {
+                await ReturnJsonError(request, ex.Message, HttpStatusCode.BadRequest);
+            }
+            catch (Exception ex) when (ex is Omnipotent.Services.KliveAPI.KliveAPI.RequestBodyTooLargeException or
+                Omnipotent.Services.KliveAPI.KliveAPI.RequestBodyAbortedException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
