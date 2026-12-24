@@ -268,6 +268,24 @@ namespace Omnipotent.Tests.Demiurge
             Assert.True(record.Suspended);
         }
 
+        // One mark covered four Docker calls, so nobody could tell which of them took a minute.
+        [Fact]
+        public async Task EachStepOfWakingAComputerIsTimedByItself()
+        {
+            docker.InspectDelay = TimeSpan.FromMilliseconds(60);
+            var record = Computer('a', "exited", suspended: true);
+            using (var run = new StewardTimingRun(null, StewardTimingKinds.ComputerStart, Steward, "commander", makeCurrent: true))
+            {
+                await orchestrator.ResumeContainerAsync(record);
+                Assert.Equal(new[] { "inspect container", "network check", "limits check", "start container", "network ports" }, run.StageNames);
+            }
+            using (var run = new StewardTimingRun(null, StewardTimingKinds.ComputerStart, Steward, "commander", makeCurrent: true))
+            {
+                await orchestrator.ResumeContainerAsync(record); // runs already
+                Assert.DoesNotContain("start container", run.StageNames);
+            }
+        }
+
         // Supervision waited 40 seconds for that port, every minute.
         [Fact]
         public async Task SupervisionLooksOnceForAMissingPortAndTakesALateOneTheNextTime()
@@ -415,6 +433,8 @@ namespace Omnipotent.Tests.Demiurge
             public int InspectsWithoutPorts;
             public bool StartWiresPorts = true;
             public string StartedAt = "";
+            /// <summary>How long a look at a container, or a change of its limits, takes.</summary>
+            public TimeSpan InspectDelay;
             public int DaemonPort = 45124;
             public TaskCompletionSource? HoldBuild;
 
@@ -464,6 +484,7 @@ namespace Omnipotent.Tests.Demiurge
                     }
                     Archives.Add(files);
                 }
+                if (InspectDelay > TimeSpan.Zero && (route.EndsWith("/json") || route.EndsWith("/update"))) await Task.Delay(InspectDelay, ct);
                 if (route.EndsWith("/update")) UpdateBody = await request.Content!.ReadAsStringAsync(ct);
                 if (route.EndsWith("/start"))
                 {

@@ -1532,6 +1532,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             {
                 var docker = await GetClientAsync(token);
                 var inspect = await docker.Containers.InspectContainerAsync(record.ContainerID, token);
+                StewardTimingRun.Mark("inspect container", ignoreBelowMs: 20);
                 bool unreachable = inspect.State.Running && ResolveHostPort(inspect) == null
                     && MayRestartUnreachable(record.Suspended, inspect.State.StartedAt, DateTimeOffset.UtcNow)
                     && await WaitForHostPortAsync(docker, record.ContainerID, RunningPortBudget, token) == null;
@@ -1545,7 +1546,9 @@ namespace Omnipotent.Services.Demiurge.Containers
                 if (!inspect.State.Running)
                 {
                     await TryMoveToDesktopNetworkAsync(docker, record.ContainerID, token);
+                    StewardTimingRun.Mark("network check", ignoreBelowMs: 20);
                     await AlignLimitsAsync(docker, record.ContainerID, inspect, token);
+                    StewardTimingRun.Mark("limits check", ignoreBelowMs: 20);
                     if (CurrentScripts() is { } current && current.Hash != record.ScriptsHash)
                     {
                         try { record.ScriptsHash = await DeliverScriptsAsync(record.ContainerID, current, token) ?? ""; }
@@ -1556,8 +1559,8 @@ namespace Omnipotent.Services.Demiurge.Containers
                         StewardTimingRun.Mark("updating its scripts", ignoreBelowMs: 100);
                     }
                     await docker.Containers.StartContainerAsync(record.ContainerID, new ContainerStartParameters(), token);
+                    StewardTimingRun.Mark("start container");
                 }
-                StewardTimingRun.Mark("start container");
                 try { await ReadPortsAsync(docker, record, ScreenPortBudget, token); }
                 finally
                 {

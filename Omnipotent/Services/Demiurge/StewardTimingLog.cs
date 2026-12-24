@@ -72,6 +72,7 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>Set while only the groundwork ran; whoever does the real start then finishes the run.</summary>
         internal bool Groundwork { get; set; }
         internal string Kind => timing.Kind;
+        internal string[] StageNames { get { lock (sync) return timing.Stages.Select(s => s.Name).ToArray(); } }
 
         /// <summary>Closes the current stage of the ambient run, if there is one.</summary>
         public static void Mark(string stage, double ignoreBelowMs = 0) => Current?.MarkStage(stage, ignoreBelowMs);
