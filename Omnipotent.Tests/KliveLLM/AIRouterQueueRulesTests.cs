@@ -27,6 +27,7 @@ namespace Omnipotent.Tests.KliveLLM
                 meter.RecordOutcome($"earlier-{i}", null, 50_000, 0, wasResident: false, outsideCohort: false, TimeSpan.Zero, T0);
             var limiter = new AIRouterFairUseLimiter(3, 240, 10_000_000, clock.Now, clock.DelayAsync, meter);
             limiter.SetMode(AIRouterSchedulerMode.Enforce);
+            limiter.SetShortQuestionsCatchUp(true); // off unless asked for
             return limiter;
         }
 

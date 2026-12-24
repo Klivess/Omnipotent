@@ -114,6 +114,29 @@ public sealed class StewardFileSearchTests : IDisposable
         Assert.True((await StewardFileSearch.RunAsync(files, Matches, root, before + 2, CancellationToken.None)).RegexTimedOut);
     }
 
+    /// <summary>A pattern too slow for these files fails the search at its first file. The other readers stop as soon as
+    /// one of them has seen it, so few of the files that wait are read for nothing.</summary>
+    [Fact]
+    public async Task AfterATimeout_TheOtherReadersTakeNoMoreFiles()
+    {
+        var files = Tree().Where(File.Exists).Where(f => new FileInfo(f).Length is > 0 and < 1_000_000).ToList();
+        int asked = 0;
+        bool Slow(string line)
+        {
+            Interlocked.Increment(ref asked);
+            Thread.Sleep(50);
+            throw new RegexMatchTimeoutException();
+        }
+
+        for (int i = 0; i < 10; i++)
+        {
+            asked = 0;
+            Assert.True((await StewardFileSearch.RunAsync(files, Slow, root, 100, CancellationToken.None)).RegexTimedOut);
+            // One file for each of the four readers, and the first file once more, alone.
+            Assert.InRange(asked, 1, 5);
+        }
+    }
+
     [Fact]
     public async Task ATimeoutThatDoesNotComeBack_IsForgiven()
     {

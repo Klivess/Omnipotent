@@ -184,8 +184,8 @@ public sealed class RouterDefaultModelTests : IDisposable
         static Dictionary<string, bool> Rules(LlmService llm) => typeof(AIRouterFairUseLimiter)
             .GetFields(BindingFlags.Instance | BindingFlags.NonPublic).Where(f => f.FieldType == typeof(bool))
             .ToDictionary(f => f.Name, f => (bool)f.GetValue(llm.FairUse)!);
-        // The longer cache lifetime is the one rule that is off until it is asked for.
-        static bool Normally(string rule) => rule != "lifetimeByBand";
+        // These two rules are off until they are asked for.
+        static bool Normally(string rule) => rule is not ("lifetimeByBand" or "shortQuestionsCatchUp");
         static void OnlyThisIsTurned(LlmService llm, string? rule) => Assert.All(Rules(llm), r => Assert.Equal(Normally(r.Key) != (r.Key == rule), r.Value));
         string turned = Normally(rule) ? "false" : "true";
 

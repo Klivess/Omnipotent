@@ -117,8 +117,9 @@
         private bool lifetimeByBand;
 
         /// <summary>On: a short question that has waited a minute is ranked with the agent turns, oldest first. Not while a
-        /// slot is kept for Klives.</summary>
-        private bool shortQuestionsCatchUp = true;
+        /// slot is kept for Klives. Off until asked for: background work gets its answers sooner, and the agents get fewer
+        /// turns done for it, with or without a provider that long answers hold up.</summary>
+        private bool shortQuestionsCatchUp;
 
         /// <summary>On: a slot held for a returning conversation is offered again when the hold ends. Off: when a waiting
         /// call next looks by itself, up to <see cref="MaxSingleWait"/> later.</summary>

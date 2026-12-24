@@ -6,15 +6,16 @@ using Omnipotent.Services.Demiurge;
 namespace Omnipotent.Benchmarks;
 
 /// <summary>An agent's grep over a whole workspace for something found in a few places, near the end.</summary>
-public sealed class GrepWorkspaceBenchmark : IBenchmark
+/// <param name="tooSlow">The pattern is one that runs into its time limit on the first file.</param>
+public sealed class GrepWorkspaceBenchmark(bool tooSlow = false) : IBenchmark
 {
     private const string StewardID = "bench";
     private StewardCommanderTools tools = null!;
     private string output = "";
 
-    public string Name => "demiurge/grep-workspace";
+    public string Name => tooSlow ? "demiurge/grep-too-slow" : "demiurge/grep-workspace";
     public string DataSize => "2,100 files in 100 folders, about 50 MB of text and 100 binary files";
-    public int WarmIterations => 20;
+    public int WarmIterations => tooSlow ? 8 : 20;
 
     public Task SetupAsync(string workDirectory)
     {
@@ -51,7 +52,7 @@ public sealed class GrepWorkspaceBenchmark : IBenchmark
     }
 
     public async Task RunAsync(int iteration) =>
-        output = (await tools.DispatchAsync("grep", JsonConvert.SerializeObject(new { pattern = "want[a-z]+ marker", path = "", maxResults = 100 }),
+        output = (await tools.DispatchAsync("grep", JsonConvert.SerializeObject(new { pattern = tooSlow ? "^(([a-z0-9]+)+ ?)+!$" : "want[a-z]+ marker", path = "", maxResults = 100 }),
             CancellationToken.None)).ResultText;
 
     public Task<string> OutputDigestAsync() => Task.FromResult(Harness.Digest(Encoding.UTF8.GetBytes(output)));

@@ -86,6 +86,37 @@ LIMIT $limit;";
             }
         }
 
+        /// <summary>Few matches and many are looked up in two ways: around the number where one takes over from the
+        /// other, the answer is that of the old query.</summary>
+        [Theory]
+        [InlineData(1)]
+        [InlineData(StewardRetrievalIndex.FewMatches - 1)]
+        [InlineData(StewardRetrievalIndex.FewMatches)]
+        [InlineData(StewardRetrievalIndex.FewMatches + 1)]
+        public void FewMatchesAndMany_GiveTheSameHits(int matches)
+        {
+            // Half of the matches are another Steward's, which the count includes and the answer does not.
+            string mine = NewStewardId(), other = NewStewardId();
+            WriteLog(mine, 1_200, i => i <= (matches + 1) / 2 ? "pelican " + new string('a', i % 7 + 1) : "nothing new");
+            WriteLog(other, 1_200, i => i <= matches / 2 ? "pelican" : "nothing new");
+            var index = new StewardRetrievalIndex(new StewardEventLogStore(_ => { }), IndexPath);
+            index.EnsureFresh(mine);
+            index.EnsureFresh(other);
+
+            using var conn = new SqliteConnection("Data Source=" + IndexPath);
+            conn.Open();
+            using var old = conn.CreateCommand();
+            old.CommandText = OldSql;
+            old.Parameters.AddWithValue("$query", "\"pelican\"");
+            old.Parameters.AddWithValue("$steward", mine);
+            old.Parameters.AddWithValue("$limit", 12);
+            var expected = new List<(long, double)>();
+            using (var reader = old.ExecuteReader()) while (reader.Read()) expected.Add((reader.GetInt64(0), -reader.GetDouble(1)));
+
+            Assert.Equal(Math.Min(12, (matches + 1) / 2), expected.Count);
+            Assert.Equal(expected, index.Search(mine, "pelican").Select(h => (h.Sequence, h.Score)));
+        }
+
         [Fact]
         public async Task AnUnreadableRecord_DoesNotStopTheIndex()
         {

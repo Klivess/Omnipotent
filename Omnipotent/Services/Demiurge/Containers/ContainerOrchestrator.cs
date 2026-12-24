@@ -436,8 +436,9 @@ namespace Omnipotent.Services.Demiurge.Containers
             cdp_up() { python3 -c 'import urllib.request; urllib.request.build_opener(urllib.request.ProxyHandler({})).open("http://127.0.0.1:9222/json/version", timeout=1).read()' >/dev/null 2>&1; }
             # Waits for the debugger for at most $1 seconds, and only while a Chromium lives, or the process $2
             # that is about to become one. One program does all the looking: a new Python for every look competed
-            # with the starting browser for the processor. After 40 seconds a visible window ends the wait too:
-            # such a browser can be used by eye, and its debugger may never answer.
+            # with the starting browser for the processor. After 40 seconds the visible window of a browser this
+            # script started ends the wait too: it can be used by eye, and its debugger may never answer. One that
+            # was open already is given the whole time, since what follows for it is a restart.
             wait_cdp() {
               python3 - "$1" "${2:-}" <<'WAIT'
             import glob, http.client, subprocess, sys, time
@@ -462,7 +463,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 except (OSError, http.client.HTTPException): pass
                 finally: debugger.close()
                 waited = time.monotonic() - began
-                if waited >= limit or not alive() or waited >= 40 and visible(): sys.exit(1)
+                if waited >= limit or not alive() or launched and waited >= 40 and visible(): sys.exit(1)
                 time.sleep(0.25 if waited < 10 else 1)
             WAIT
             }

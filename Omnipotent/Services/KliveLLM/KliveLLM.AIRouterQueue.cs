@@ -3,13 +3,13 @@ namespace Omnipotent.Services.KliveLLM;
 public partial class KliveLLM
 {
     /// <summary>The rules of the AIRouter queue that can be turned off one by one. Each is on unless its setting says
-    /// otherwise, except the longer cache lifetime, which waits for Klives's word. Turning one off brings the rule before
+    /// otherwise, except the longer cache lifetime and the short questions that catch up: both cost the agents. Turning one off brings the rule before
     /// it back from the next decision on.</summary>
     private (string Setting, bool Default, Action<bool> Apply)[] AIRouterQueueSwitches() => new (string, bool, Action<bool>)[]
     {
         ("AIRouterSeparatePermits", true, FairUse.SetSeparatePermits),
         ("AIRouterLifetimeByGapBand", false, FairUse.SetLifetimeByBand),
-        ("AIRouterShortQuestionsCatchUp", true, FairUse.SetShortQuestionsCatchUp),
+        ("AIRouterShortQuestionsCatchUp", false, FairUse.SetShortQuestionsCatchUp),
         ("AIRouterReofferHeldSlots", true, FairUse.SetReofferHeldSlots),
         ("AIRouterRaiseForKlives", true, FairUse.SetRaiseForKlives),
     };

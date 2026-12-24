@@ -16,7 +16,9 @@ namespace Omnipotent.Benchmarks;
 public abstract class StewardLogIndexBenchmark(int events) : IBenchmark
 {
     protected const int Stewards = 31;
-    private const string Query = "steward plan customer result status check report update market price message product website sales order week word7 word90 word401 word777 word1300 word2100 word3500 word3999";
+    /// <summary>Words of the made-up logs that stand in a few hundred events or none.</summary>
+    protected const string Rare = "rareword17 rareword4";
+    protected const string Query = "steward plan customer result status check report update market price message product website sales order week word7 word90 word401 word777 word1300 word2100 word3500 word3999";
     private static readonly string[] Common = Query.Split(' ')[..16];
 
     protected StewardRetrievalIndex Index = null!;
@@ -93,6 +95,8 @@ public abstract class StewardLogIndexBenchmark(int events) : IBenchmark
         SqliteConnection.ClearAllPools(); // the search opens its own, with nothing in memory
     }
 
+    private static readonly Random rareWords = new(2);
+
     private static string Body(Random random)
     {
         var text = new StringBuilder("status commander");
@@ -100,7 +104,8 @@ public abstract class StewardLogIndexBenchmark(int events) : IBenchmark
         while (text.Length < length)
         {
             text.Append(' ');
-            if (random.Next(4) == 0) text.Append(Common[random.Next(Common.Length)]);
+            if (rareWords.Next(20_000) == 0) text.Append("rareword").Append(rareWords.Next(40));
+            else if (random.Next(4) == 0) text.Append(Common[random.Next(Common.Length)]);
             else text.Append("word").Append((int)(4_000 * Math.Pow(random.NextDouble(), 2)));
         }
         return text.ToString();
@@ -113,13 +118,14 @@ public abstract class StewardLogIndexBenchmark(int events) : IBenchmark
 /// <summary>The search a wake's brief makes, with nothing to catch up on.</summary>
 /// <param name="steward">1 is the Steward with the most events, 31 the one with the fewest.</param>
 /// <param name="atOnce">Wakes that search at the same time, each for its own Steward, from <paramref name="steward"/> on.</param>
-public sealed class StewardLogSearchBenchmark(int steward, int atOnce = 1, int events = 850_000) : StewardLogIndexBenchmark(events)
+/// <param name="rare">Search for words that few events hold instead of the common ones of a brief.</param>
+public sealed class StewardLogSearchBenchmark(int steward, int atOnce = 1, int events = 850_000, bool rare = false) : StewardLogIndexBenchmark(events)
 {
-    public override string Name => $"demiurge/log-search/search-steward-{steward}-x{atOnce}";
+    public override string Name => $"demiurge/log-search/search-steward-{steward}-x{atOnce}{(rare ? "-rare" : "")}";
 
     public override async Task RunAsync(int iteration)
     {
-        var found = await Task.WhenAll(Enumerable.Range(0, atOnce).Select(i => Task.Run(() => Search(Index, Id((steward - 1 + i) % Stewards + 1)))));
+        var found = await Task.WhenAll(Enumerable.Range(0, atOnce).Select(i => Task.Run(() => Index.Search(Id((steward - 1 + i) % Stewards + 1), rare ? Rare : Query))));
         Output.Clear();
         foreach (var hits in found) Output.Append(Describe(hits));
     }

@@ -88,6 +88,7 @@ namespace Omnipotent.Services.Demiurge
             var unread = new ConcurrentQueue<FileRead>();
             var helpers = new List<Task>();
             bool more = true, helped = false;
+            int slowRegex = 0; // set at the first timeout: from then on the search goes on alone, as its answer is most likely that timeout
             ExceptionDispatchInfo? listingError = null;
             try
             {
@@ -110,15 +111,15 @@ namespace Omnipotent.Services.Demiurge
                         break;
                     }
                     helpers.RemoveAll(x => x.IsCompleted);
-                    while (ahead.Count - 1 > helpers.Count && helpers.Count < HelperReaders && !unread.IsEmpty && Helpers.Wait(0))
+                    while (Volatile.Read(ref slowRegex) == 0 && ahead.Count - 1 > helpers.Count && helpers.Count < HelperReaders && !unread.IsEmpty && Helpers.Wait(0))
                     {
                         helped = true;
                         helpers.Add(Task.Run(() =>
                         {
                             try
                             {
-                                while (!stop.IsCancellationRequested && unread.TryDequeue(out var file))
-                                    file.TryRead(isMatch, root, maxResults, stop.Token);
+                                while (!stop.IsCancellationRequested && Volatile.Read(ref slowRegex) == 0 && unread.TryDequeue(out var file))
+                                    if (file.TryRead(isMatch, root, maxResults, stop.Token) && file.RegexTimedOut) Volatile.Write(ref slowRegex, 1);
                             }
                             finally { Helpers.Release(); }
                         }));
@@ -127,6 +128,7 @@ namespace Omnipotent.Services.Demiurge
                     var head = ahead.Dequeue();
                     if (!head.TryRead(isMatch, root, maxResults, ct)) await head.Done;
                     ct.ThrowIfCancellationRequested();
+                    if (head.RegexTimedOut) Volatile.Write(ref slowRegex, 1);
 
                     int room = maxResults - matches.Count;
                     if (head.RegexTimedOut && head.Matches.Count < room && helped)

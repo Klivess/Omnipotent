@@ -133,7 +133,8 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>The search of <see cref="Search"/> over what is indexed already. Cancelling stops the query itself.</summary>
         /// <remarks>The inner query touches only the full-text index and the covering index on (steward_id, sequence):
-        /// the event rows, bodies and all, are read for the hits alone and not for every match of a common word.</remarks>
+        /// the event rows, bodies and all, are read for the hits alone and not for every match of a common word. With few
+        /// matches it is quicker to look at the row of each than to list every event of the Steward, so those are counted first.</remarks>
         internal List<RetrievalHit> SearchIndexed(string stewardID, string query, int topK = 12, CancellationToken cancellationToken = default)
         {
             var terms = Tokenize(query).Distinct(StringComparer.Ordinal).Take(24).ToList();
@@ -151,8 +152,24 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
+        /// <summary>Up to this many matches of all Stewards, each is looked up by itself.</summary>
+        internal const int FewMatches = 1_000;
+
+        private static bool HasFewMatches(SqliteConnection conn, string ftsQuery, CancellationToken cancellationToken)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT COUNT(*) FROM (SELECT 1 FROM steward_event_fts WHERE steward_event_fts MATCH $query LIMIT $limit);";
+            cmd.Parameters.AddWithValue("$query", ftsQuery);
+            cmd.Parameters.AddWithValue("$limit", FewMatches + 1);
+            cancellationToken.ThrowIfCancellationRequested();
+            return Convert.ToInt64(cmd.ExecuteScalar()) <= FewMatches;
+        }
+
         private static List<RetrievalHit> ReadHits(SqliteConnection conn, string stewardID, string ftsQuery, int topK, CancellationToken cancellationToken)
         {
+            string ofThisSteward = HasFewMatches(conn, ftsQuery, cancellationToken)
+                ? "EXISTS (SELECT 1 FROM steward_events o WHERE o.id = steward_event_fts.rowid AND o.steward_id = $steward)"
+                : "+rowid IN (SELECT id FROM steward_events WHERE steward_id = $steward)";
             using var cmd = conn.CreateCommand();
             cmd.CommandText = @"
 SELECT e.sequence, e.event_id, e.type, e.timestamp_utc, e.snippet, best.score
@@ -160,7 +177,7 @@ FROM (
     SELECT rowid AS id, bm25(steward_event_fts) AS score
     FROM steward_event_fts
     WHERE steward_event_fts MATCH $query
-      AND +rowid IN (SELECT id FROM steward_events WHERE steward_id = $steward)
+      AND " + ofThisSteward + @"
     ORDER BY score, id
     LIMIT $limit
 ) AS best
