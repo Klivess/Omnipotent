@@ -522,7 +522,7 @@ namespace Omnipotent.Services.Demiurge
         private readonly string root;
         private readonly Action<string> log;
         // Static so two store instances in the same process cannot race the same Steward file.
-        private static readonly ConcurrentDictionary<string, object> FileLocks = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, WatchedLock> FileLocks = new(StringComparer.OrdinalIgnoreCase);
         // Keyed by state-file path (like FileLocks) so instances sharing a root share the projection.
         // This process is the only writer of those files, and every write refreshes the entry.
         private static readonly ConcurrentDictionary<string, StewardRuntimeSummary> SummaryCache = new(StringComparer.OrdinalIgnoreCase);
@@ -560,7 +560,7 @@ namespace Omnipotent.Services.Demiurge
             return Path.Combine(root, stewardID + ".runtime.json");
         }
 
-        private object LockFor(string stewardID) => FileLocks.GetOrAdd(GetStatePath(stewardID), _ => new object());
+        private WatchedLock LockFor(string stewardID) => FileLocks.GetOrAdd(GetStatePath(stewardID), _ => new WatchedLock("state lock"));
 
         // Runtime state is read by /demiurge/list and the Steward detail GET (status, disposition,
         // blockers), so it must participate in the response cache's version model or those views
@@ -572,7 +572,7 @@ namespace Omnipotent.Services.Demiurge
         public StewardRuntimeState Get(string stewardID)
         {
             CacheDeps.NoteRead(CacheKey(stewardID));
-            lock (LockFor(stewardID)) return LoadLocked(stewardID);
+            using (LockFor(stewardID).Enter()) return LoadLocked(stewardID);
         }
 
         /// <summary>
@@ -585,7 +585,7 @@ namespace Omnipotent.Services.Demiurge
             CacheDeps.NoteRead(CacheKey(stewardID));
             string path = GetStatePath(stewardID);
             if (SummaryCache.TryGetValue(path, out var cached)) return cached;
-            lock (LockFor(stewardID))
+            using (LockFor(stewardID).Enter())
             {
                 if (SummaryCache.TryGetValue(path, out cached)) return cached;
                 var summary = Summarize(LoadLocked(stewardID));
@@ -620,7 +620,7 @@ namespace Omnipotent.Services.Demiurge
             CacheDeps.NoteRead(CacheKey(stewardID));
             string path = GetStatePath(stewardID);
             if (DisplayCache.TryGetValue(path, out var kept) && kept.Stamp == StampOf(path)) return kept.State;
-            lock (LockFor(stewardID))
+            using (LockFor(stewardID).Enter())
             {
                 // Taken before the file is read: a change during the read then fails the next comparison.
                 FileStamp? stamp = StampOf(path);
@@ -686,7 +686,7 @@ namespace Omnipotent.Services.Demiurge
                 string stewardID = Path.GetFileName(path)[..^".runtime.json".Length];
                 try
                 {
-                    lock (LockFor(stewardID))
+                    using (LockFor(stewardID).Enter())
                     {
                         var state = LoadLocked(stewardID);
                         if (state.ActiveWakeLease != null || state.ActiveAgentWakeLeases.Count > 0) states.Add(state);
@@ -715,7 +715,7 @@ namespace Omnipotent.Services.Demiurge
         {
             if (string.IsNullOrWhiteSpace(wakeID)) throw new ArgumentException("wakeID required", nameof(wakeID));
             DateTime now = Utc(nowUtc);
-            lock (LockFor(stewardID))
+            using (LockFor(stewardID).Enter())
             {
                 var state = LoadLocked(stewardID);
                 if (expectedRevision.HasValue && state.Revision != expectedRevision.Value)
@@ -792,7 +792,7 @@ namespace Omnipotent.Services.Demiurge
             if (string.IsNullOrWhiteSpace(wakeID)) throw new ArgumentException("wakeID required", nameof(wakeID));
             DateTime now = Utc(nowUtc);
             agentID = agentID.Trim();
-            lock (LockFor(stewardID))
+            using (LockFor(stewardID).Enter())
             {
                 var state = LoadLocked(stewardID);
                 if (expectedRevision.HasValue && state.Revision != expectedRevision.Value)
@@ -859,23 +859,25 @@ namespace Omnipotent.Services.Demiurge
             }, nowUtc);
 
         private StewardRuntimeMutationResult MutateOwnedAgentLease(string stewardID, string agentID, string wakeID, long generation,
-            long? expectedRevision, Func<StewardWakeLease, MutationDecision> mutation, DateTime? nowUtc) =>
+            long? expectedRevision, Func<StewardWakeLease, MutationDecision> mutation, DateTime? nowUtc,
+            [System.Runtime.CompilerServices.CallerMemberName] string by = "") =>
             Mutate(stewardID, expectedRevision, state =>
             {
                 if (!state.ActiveAgentWakeLeases.TryGetValue(agentID, out var lease) || !Owns(lease, wakeID, generation))
                     return new(false, false, "The supplied agent/wake ID/generation does not own the active lease.");
                 return mutation(lease);
-            }, nowUtc);
+            }, nowUtc, by);
 
         private StewardRuntimeMutationResult MutateOwnedLease(string stewardID, string wakeID, long generation,
-            long? expectedRevision, Func<StewardWakeLease, MutationDecision> mutation, DateTime? nowUtc)
+            long? expectedRevision, Func<StewardWakeLease, MutationDecision> mutation, DateTime? nowUtc,
+            [System.Runtime.CompilerServices.CallerMemberName] string by = "")
         {
             return Mutate(stewardID, expectedRevision, state =>
             {
                 if (!Owns(state.ActiveWakeLease, wakeID, generation))
                     return new(false, false, "The supplied wake ID/generation does not own the active lease.");
                 return mutation(state.ActiveWakeLease!);
-            }, nowUtc);
+            }, nowUtc, by);
         }
 
         // ── health, circuit and blocker ──
@@ -1288,6 +1290,7 @@ namespace Omnipotent.Services.Demiurge
             bool novel = false;
             bool successAtStake = success != null;
             StewardAttempt? previous = null;
+            StewardToolCallWatch.Next("novelty record");
             try
             {
                 Mutate(stewardID, null, state =>
@@ -1301,6 +1304,8 @@ namespace Omnipotent.Services.Demiurge
                     }
                     if (attempt != null)
                     {
+                        // The save that follows writes both.
+                        StewardToolCallWatch.Next("attempt record");
                         try { previous = ApplyAttempt(state.Checkpoint, attempt, now); records++; }
                         catch { /* advisory: the success is saved without it */ }
                     }
@@ -1960,7 +1965,8 @@ namespace Omnipotent.Services.Demiurge
             }, nowUtc);
 
         private StewardRuntimeMutationResult MutateCheckpoint(string stewardID, long? expectedRevision,
-            Func<StewardRuntimeCheckpoint, MutationDecision> mutation, DateTime? nowUtc)
+            Func<StewardRuntimeCheckpoint, MutationDecision> mutation, DateTime? nowUtc,
+            [System.Runtime.CompilerServices.CallerMemberName] string by = "")
         {
             DateTime now = Utc(nowUtc);
             return Mutate(stewardID, expectedRevision, state =>
@@ -1972,7 +1978,7 @@ namespace Omnipotent.Services.Demiurge
                     state.Checkpoint.UpdatedAt = now;
                 }
                 return decision;
-            }, now);
+            }, now, by);
         }
 
         // ── durable typed trigger inbox ──
@@ -2016,7 +2022,7 @@ namespace Omnipotent.Services.Demiurge
         {
             if (string.IsNullOrWhiteSpace(wakeID)) throw new ArgumentException("wakeID required", nameof(wakeID));
             DateTime now = Utc(nowUtc);
-            lock (LockFor(stewardID))
+            using (LockFor(stewardID).Enter())
             {
                 var state = LoadLocked(stewardID);
                 if (expectedRevision.HasValue && state.Revision != expectedRevision.Value)
@@ -2111,10 +2117,11 @@ namespace Omnipotent.Services.Demiurge
         // ── persistence internals ──
 
         private StewardRuntimeMutationResult Mutate(string stewardID, long? expectedRevision,
-            Func<StewardRuntimeState, MutationDecision> mutation, DateTime? nowUtc)
+            Func<StewardRuntimeState, MutationDecision> mutation, DateTime? nowUtc,
+            [System.Runtime.CompilerServices.CallerMemberName] string by = "")
         {
             DateTime now = Utc(nowUtc);
-            lock (LockFor(stewardID))
+            using (LockFor(stewardID).Enter(by))
             {
                 var state = LoadLocked(stewardID);
                 if (expectedRevision.HasValue && state.Revision != expectedRevision.Value)

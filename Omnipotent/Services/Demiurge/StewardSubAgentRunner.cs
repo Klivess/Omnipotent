@@ -463,6 +463,7 @@ namespace Omnipotent.Services.Demiurge
         private async Task<bool> ExecuteWakeAsync(Steward steward, StewardAgentRecord agent, string wakeID, long leaseGeneration,
             string trigger, CancellationTokenSource cts, StewardTimingRun? start = null)
         {
+            StewardToolCallWatch.LeaveCall();
             string stewardID = steward.StewardID;
             long wakeStartSeq = parent.EventLog.GetLastSequence(stewardID);
             string outcome = StewardEventTypes.WakeCompleted;
@@ -838,6 +839,8 @@ namespace Omnipotent.Services.Demiurge
                             : null;
                         string? rejection = unfolded.ErrorText ?? (contract!.IsValid ? null : contract.ErrorText);
                         if (rejection == null) argsJson = contract!.NormalizedArgumentsJson!;
+                        // A rejected name is whatever the model wrote, so it stays out of the log.
+                        using var watched = parent.ToolCallWatch?.Begin(rejection == null ? toolName : "a rejected tool", stewardID);
 
                         parent.EventLog.Append(new StewardEvent
                         {
@@ -1042,6 +1045,7 @@ namespace Omnipotent.Services.Demiurge
                             ArtifactIDs = result.ArtifactIDs,
                             PayloadJson = Newtonsoft.Json.JsonConvert.SerializeObject(new { succeeded = result.Succeeded }),
                         });
+                        watched?.Dispose();
                         llm.AppendToolResult(sessionId, call.id, offeredName, result.ResultText,
                             keepRecentFull: toolResultKeepRecent, preservePromptPrefix: true);
                         liveContextTokens += AddedContextTokens(result.ResultText);
