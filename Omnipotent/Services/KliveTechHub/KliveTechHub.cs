@@ -75,6 +75,18 @@ namespace Omnipotent.Services.KliveTechHub
             public string connectedViaHubID = string.Empty;
             public int connectedGadgetCount;
             public int streamableCount;
+            /// <summary>Latest battery reading, or null for a gadget that has never reported one.</summary>
+            public BatteryStatus? battery;
+
+            [JsonIgnore]
+            internal object BatteryLock { get; } = new();
+
+            /// <summary>The voltage that raised the current low-battery alert, or null when none is active.</summary>
+            [JsonIgnore]
+            internal double? BatteryAlertVolts { get; set; }
+
+            [JsonIgnore]
+            internal bool BatteryAlertInFlight { get; set; }
 
             [JsonIgnore]
             public BluetoothDeviceInfo? deviceInfo;
@@ -178,6 +190,8 @@ namespace Omnipotent.Services.KliveTechHub
             public bool isHub { get; set; }
             public string hubID { get; set; } = string.Empty;
             public string connectedViaHubID { get; set; } = string.Empty;
+            public BatteryStatus? battery { get; set; }
+            public double? batteryAlertVolts { get; set; }
         }
 
         public static bool CheckIfBluetoothProtocolExistsOnDevice()
@@ -317,6 +331,12 @@ namespace Omnipotent.Services.KliveTechHub
                 hubID = gadget.hubID,
                 connectedViaHubID = gadget.connectedViaHubID
             };
+            lock (gadget.BatteryLock)
+            {
+                persisted.battery = gadget.battery;
+                // An alert still being sent may yet fail, so it is not remembered as sent.
+                persisted.batteryAlertVolts = gadget.BatteryAlertInFlight ? null : gadget.BatteryAlertVolts;
+            }
 
             rememberedDevices[normalizedAddress] = persisted;
             if (unreadableRememberedDevices.ContainsKey(normalizedAddress))
@@ -590,6 +610,7 @@ namespace Omnipotent.Services.KliveTechHub
                             ConnectionCancellation = CancellationTokenSource.CreateLinkedTokenSource(serviceToken)
                         };
 
+                        RestoreBattery(gadget, remembered);
                         if (!TryRegisterDirectGadget(address, gadget))
                         {
                             // Its relay hub reported it while this connect was running.
@@ -597,6 +618,7 @@ namespace Omnipotent.Services.KliveTechHub
                             return true;
                         }
                         connected = true;
+                        bool firstConnection = !IsKnownDevice(address);
                         try
                         {
                             await RememberKliveTechDevice(gadget);
@@ -648,7 +670,10 @@ namespace Omnipotent.Services.KliveTechHub
                             MaximumConnectionAttempts,
                             gadget);
                         await ServiceLog($"Connected to KliveTech gadget: {gadget.name}.");
-                        _ = NotifyGadgetConnected(gadget.name);
+                        if (firstConnection)
+                        {
+                            _ = NotifyGadgetFound(gadget.name);
+                        }
                         return true;
                     }
                     catch (OperationCanceledException) when (serviceToken.IsCancellationRequested)
@@ -707,7 +732,22 @@ namespace Omnipotent.Services.KliveTechHub
             }
         }
 
-        private async Task NotifyGadgetConnected(string gadgetName)
+        /// <summary>
+        /// Whether this gadget has connected before, in this run or an earlier one. Ask before
+        /// <see cref="RememberKliveTechDevice"/>, which makes it known. A forgotten gadget is new again.
+        /// </summary>
+        internal bool IsKnownDevice(string address)
+        {
+            string normalized = NormalizeAddress(address);
+            return rememberedDevices.ContainsKey(normalized) ||
+                unreadableRememberedDevices.ContainsKey(normalized);
+        }
+
+        /// <summary>
+        /// Messages Klives about a gadget the hub has never seen before. Reconnects are not messaged:
+        /// a gadget drops and returns many times a day, and the status page already lists each one.
+        /// </summary>
+        private async Task NotifyGadgetFound(string gadgetName)
         {
             try
             {

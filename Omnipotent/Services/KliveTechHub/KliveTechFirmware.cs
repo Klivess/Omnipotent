@@ -19,7 +19,8 @@ namespace Omnipotent.Services.KliveTechHub
         private const int MaximumKeptFirmwareBuilds = 10;
         private static readonly TimeSpan FirmwareRequestTimeout = TimeSpan.FromSeconds(30);
         private static readonly TimeSpan FirmwareCompleteTimeout = TimeSpan.FromSeconds(60);
-        private static readonly TimeSpan FirmwareCompileTimeout = TimeSpan.FromMinutes(10);
+        // The first build also compiles the ESP32 core, which can pass ten minutes on a busy machine.
+        private static readonly TimeSpan FirmwareCompileTimeout = TimeSpan.FromMinutes(20);
 
         private readonly ConcurrentDictionary<string, FirmwareJob> firmwareJobs =
             new(StringComparer.OrdinalIgnoreCase);
@@ -32,6 +33,8 @@ namespace Omnipotent.Services.KliveTechHub
         private string defaultFirmwareFqbn = "esp32:esp32:esp32";
         private string defaultPartitionScheme = "min_spiffs";
         private string kliveTechLibraryPath = string.Empty;
+        /// <summary>The compiler the server installs itself. Null when KliveTechArduinoCliPath names another one.</summary>
+        private KliveTechToolchain? managedToolchain;
 
         public sealed class FirmwareJob
         {
@@ -94,12 +97,28 @@ namespace Omnipotent.Services.KliveTechHub
                 defaultValue: string.Empty,
                 askKlivesForFulfillment: false);
 
-            if (string.IsNullOrWhiteSpace(arduinoCliPath))
+            if (string.IsNullOrWhiteSpace(arduinoCliPath) ||
+                string.Equals(arduinoCliPath.Trim(), "arduino-cli", StringComparison.OrdinalIgnoreCase))
             {
-                arduinoCliPath = "arduino-cli";
+                managedToolchain = new KliveTechToolchain(
+                    KliveTechToolchain.DefaultRoot(Path.GetFullPath(
+                        OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveTechHubDirectory))),
+                    message => _ = ServiceLog(message),
+                    cancellationToken.Token);
+                arduinoCliPath = managedToolchain.ExecutablePath;
+            }
+            else
+            {
+                managedToolchain = null;
             }
             ValidateBoardValue(defaultFirmwareFqbn, "KliveTechFirmwareFqbn", allowColon: true);
             ValidateBoardValue(defaultPartitionScheme, "KliveTechFirmwarePartitionScheme", allowColon: false);
+
+            // Several GB, so a development machine only installs it for its first build.
+            if (OmniPaths.CheckIfOnServer())
+            {
+                managedToolchain?.InstallInBackground();
+            }
 
             // Builds left by earlier runs of the server. In the background: there can be many GB of them.
             _ = Task.Run(CleanFirmwareBuilds);
@@ -123,7 +142,8 @@ namespace Omnipotent.Services.KliveTechHub
                 defaultFqbn = defaultFirmwareFqbn,
                 defaultPartitionScheme,
                 chunkSize = FirmwareChunkSize,
-                maximumFirmwareBytes = MaximumFirmwareBytes
+                maximumFirmwareBytes = MaximumFirmwareBytes,
+                maximumUploadBytes = MaximumFirmwareUploadBytes
             };
         }
 
@@ -382,6 +402,25 @@ namespace Omnipotent.Services.KliveTechHub
             string projectPath,
             CancellationToken token)
         {
+            string compiler = arduinoCliPath;
+            string? compilerConfig = null;
+            string? libraryPath = kliveTechLibraryPath;
+            StringBuilder compilerOutput = new();
+            if (managedToolchain is KliveTechToolchain toolchain)
+            {
+                job.state = "Preparing";
+                await toolchain.EnsureInstalledAsync(token);
+                compiler = toolchain.ExecutablePath;
+                compilerConfig = toolchain.ConfigPath;
+                if (string.IsNullOrWhiteSpace(libraryPath))
+                {
+                    KliveTechToolchain.LibraryCopy library = await toolchain.GetLibraryAsync(token);
+                    libraryPath = library.Path;
+                    compilerOutput.AppendLine($"Using {library.Description}.");
+                    job.compilerOutput = compilerOutput.ToString();
+                }
+            }
+
             job.state = "Compiling";
             job.progressPercent = 1;
             string buildDirectory = Path.Combine(firmwareBuildsDirectory, job.jobID);
@@ -391,12 +430,13 @@ namespace Omnipotent.Services.KliveTechHub
             Directory.CreateDirectory(artifactDirectory);
 
             ProcessStartInfo startInfo = BuildArduinoCompileStartInfo(
-                arduinoCliPath,
+                compiler,
                 projectPath,
                 buildDirectory,
                 job.fqbn,
                 job.partitionScheme,
-                kliveTechLibraryPath);
+                libraryPath,
+                compilerConfig);
             using Process process = new() { StartInfo = startInfo };
             try
             {
@@ -408,12 +448,11 @@ namespace Omnipotent.Services.KliveTechHub
             catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
             {
                 throw new InvalidOperationException(
-                    $"Could not start '{arduinoCliPath}'. Install Arduino CLI or set " +
+                    $"Could not start '{compiler}'. Install Arduino CLI or set " +
                     "KliveTechArduinoCliPath to its executable.",
                     ex);
             }
 
-            StringBuilder compilerOutput = new();
             Task stdout = CaptureProcessOutputAsync(process.StandardOutput, compilerOutput, token);
             Task stderr = CaptureProcessOutputAsync(process.StandardError, compilerOutput, token);
             using CancellationTokenSource compileDeadline =
@@ -526,7 +565,12 @@ namespace Omnipotent.Services.KliveTechHub
             {
                 throw new DirectoryNotFoundException("Firmware project folder was not found in the inbox.");
             }
+            ValidateFirmwareProjectDirectory(path);
+            return path;
+        }
 
+        private static void ValidateFirmwareProjectDirectory(string path)
+        {
             int entries = 0;
             long bytes = 0;
             int sketchCount = 0;
@@ -581,7 +625,6 @@ namespace Omnipotent.Services.KliveTechHub
                 throw new InvalidDataException(
                     $"Firmware project must contain a top-level '{Path.GetFileName(path)}.ino' file.");
             }
-            return path;
         }
 
         internal static void ValidateProjectName(string? project)
@@ -627,7 +670,8 @@ namespace Omnipotent.Services.KliveTechHub
             string buildDirectory,
             string fqbn,
             string partitionScheme,
-            string? libraryPath)
+            string? libraryPath,
+            string? configFile = null)
         {
             ProcessStartInfo startInfo = new()
             {
@@ -637,6 +681,11 @@ namespace Omnipotent.Services.KliveTechHub
                 RedirectStandardError = true,
                 CreateNoWindow = true
             };
+            if (!string.IsNullOrWhiteSpace(configFile))
+            {
+                startInfo.ArgumentList.Add("--config-file");
+                startInfo.ArgumentList.Add(configFile);
+            }
             startInfo.ArgumentList.Add("compile");
             startInfo.ArgumentList.Add("--fqbn");
             startInfo.ArgumentList.Add(fqbn);

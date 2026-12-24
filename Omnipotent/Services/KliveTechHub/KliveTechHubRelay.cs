@@ -626,6 +626,7 @@ namespace Omnipotent.Services.KliveTechHub
             bool announce = true)
         {
             KliveTechGadget gadget;
+            bool firstConnection;
             lock (gadgetRegistrationLock)
             {
                 if (!IsCurrentRelayConnection(connection))
@@ -656,6 +657,7 @@ namespace Omnipotent.Services.KliveTechHub
                 }
 
                 existing?.DisconnectDevice();
+                firstConnection = !IsKnownDevice(deviceId);
                 rememberedDevices.TryGetValue(deviceId, out RememberedGadget? remembered);
                 gadget = existing ?? new KliveTechGadget();
                 gadget.name = KliveTechRelayProtocol.NormalizeName(gadgetName, $"KliveTech-{deviceId}");
@@ -676,6 +678,7 @@ namespace Omnipotent.Services.KliveTechHub
                 gadget.connectedGadgetCount = isHub
                     ? Math.Max(0, connection.DeviceIds.Count - 1)
                     : 0;
+                RestoreBattery(gadget, remembered);
                 gadget.RelayDeviceID = deviceId;
                 gadget.RelayConnection = connection;
                 gadget.ConnectionCancellation =
@@ -724,9 +727,9 @@ namespace Omnipotent.Services.KliveTechHub
                 isHub
                     ? $"Registered KliveTech hub gadget: {gadget.name}."
                     : $"Connected to KliveTech gadget {gadget.name} through {connection.HubName}.");
-            if (announce)
+            if (announce && firstConnection)
             {
-                _ = NotifyGadgetConnected(gadget.name);
+                _ = NotifyGadgetFound(gadget.name);
             }
         }
 

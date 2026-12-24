@@ -82,6 +82,20 @@ namespace Omnipotent.Tests.KliveTechHub
         }
 
         [Fact]
+        public void OnlyAGadgetNeverSeenBefore_CountsAsNew()
+        {
+            HubService hub = new();
+            hub.ResetHubStatusForTests(true);
+            Assert.False(hub.IsKnownDevice("0A1B2C3D4E5F"));
+
+            hub.AddRememberedForTests("0A1B2C3D4E5F", "KliveTech OLED Hub", "oled-id", "Hub");
+
+            Assert.True(hub.IsKnownDevice("0A1B2C3D4E5F"));
+            Assert.True(hub.IsKnownDevice("0a:1b:2c:3d:4e:5f"));
+            Assert.False(hub.IsKnownDevice("0A1B2C3D4E60"));
+        }
+
+        [Fact]
         public void GoingOffline_RecordsTheReason_OnlyWhenItWasOnline()
         {
             HubService hub = NewHub();
