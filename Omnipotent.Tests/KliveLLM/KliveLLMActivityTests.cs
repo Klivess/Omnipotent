@@ -1,3 +1,4 @@
+using System.IO.Pipelines;
 using System.Net;
 using System.Text;
 using Omnipotent.Services.KliveLLM;
@@ -150,6 +151,116 @@ namespace Omnipotent.Tests.KliveLLM
             busy.Dispose();
             Assert.Equal(0, service.FairUse.Describe().InFlight);
             Assert.Equal(0, sent);
+        }
+
+        /// <summary>An AIRouter queue that schedules, on this clock.</summary>
+        private static AIRouterFairUseLimiter Scheduling(LimiterClock clock)
+        {
+            var meter = new PrefixSurvivalMeter();
+            for (int i = 0; i < PrefixSurvivalMeter.MinSamplesToSchedule; i++)
+                meter.RecordOutcome($"earlier-{i}", null, 50_000, 0, wasResident: false, outsideCohort: false, TimeSpan.Zero, clock.UtcNow);
+            var limiter = new AIRouterFairUseLimiter(3, 240, 10_000_000, clock.Now, clock.DelayAsync, meter);
+            limiter.SetMode(AIRouterSchedulerMode.Enforce);
+            return limiter;
+        }
+
+        [Fact]
+        public async Task AStreamedCall_LetsTheNextColdPromptIn_AtItsFirstOutput()
+        {
+            var pipe = new Pipe();
+            var handler = new ScriptedHandler(_ => Ok(pipe.Reader.AsStream()));
+            using var http = new HttpClient(handler);
+            var clock = new LimiterClock();
+            var service = new LlmService(http) { FairUse = Scheduling(clock) };
+            var call = service.SendInferencePayloadAsync(AIRouter(), Payload(), CancellationToken.None, _ => { },
+                cachePrefixHint: "reading#e", workClass: AIRouterWorkClass.Background);
+            var next = clock.Enqueue(service.FairUse, 1_000, new AIRouterWorkTicket("newcomer", AIRouterWorkClass.Agent, AIRouterSlotIntent.Turn));
+            clock.Advance(TimeSpan.FromMinutes(2));
+            Assert.Empty(clock.Settle());
+
+            async Task Send(string chunk) => await pipe.Writer.WriteAsync(Encoding.UTF8.GetBytes(chunk + "\n\n"));
+            await Send("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"}}]}");
+            (await next.Lease.WaitAsync(TimeSpan.FromSeconds(10))).Dispose();
+            Assert.False(call.IsCompleted);
+
+            await Send("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}");
+            await Send("data: [DONE]");
+            await pipe.Writer.CompleteAsync();
+            Assert.Equal("Hello", (await call.WaitAsync(TimeSpan.FromSeconds(10))).choices[0].message.content);
+        }
+
+        [Fact]
+        public async Task ABufferedCall_LetsTheNextColdPromptIn_AfterAMinute()
+        {
+            var handler = new AnswersWhenTold();
+            using var http = new HttpClient(handler);
+            var clock = new LimiterClock();
+            var service = new LlmService(http) { FairUse = Scheduling(clock) };
+            var call = service.SendInferencePayloadAsync(AIRouter(), Payload(), CancellationToken.None, null,
+                cachePrefixHint: "reading#e", workClass: AIRouterWorkClass.Background);
+            await handler.Asked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var next = clock.Enqueue(service.FairUse, 1_000, new AIRouterWorkTicket("newcomer", AIRouterWorkClass.Agent, AIRouterSlotIntent.Turn));
+            clock.Advance(TimeSpan.FromSeconds(58));
+            Assert.Empty(clock.Settle());
+            clock.Advance(TimeSpan.FromSeconds(2));
+            Assert.Same(next, Assert.Single(clock.Settle()));
+            (await next.Lease).Dispose();
+
+            handler.Answer.SetResult();
+            Assert.Equal("ok", (await call.WaitAsync(TimeSpan.FromSeconds(10))).choices[0].message.content);
+        }
+
+        [Fact]
+        public async Task AQuestionTakenBackInTheQueue_IsNeverSent()
+        {
+            var handler = new AnswersWhenTold();
+            using var http = new HttpClient(handler);
+            var service = new LlmService(http) { FairUse = new AIRouterFairUseLimiter(maxParallelRequests: 1) };
+            var busy = await service.FairUse.AcquireAsync(10);
+            using var asker = new CancellationTokenSource();
+            var call = LlmService.TakeBackUnlessSentAsync(
+                stop => service.SendInferencePayloadAsync(AIRouter(), Payload(), stop, null), asker.Token);
+            Assert.Equal(1, service.FairUse.Describe().Waiting);
+
+            asker.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call.WaitAsync(TimeSpan.FromSeconds(10)));
+            busy.Dispose();
+            Assert.Equal(0, service.FairUse.Describe().InFlight);
+            Assert.False(handler.Asked.Task.IsCompleted);
+        }
+
+        [Fact]
+        public async Task AQuestionAlreadyAtTheProvider_RunsToItsEnd_SoItsCostIsKnown()
+        {
+            var handler = new AnswersWhenTold();
+            using var http = new HttpClient(handler);
+            var service = new LlmService(http) { FairUse = new AIRouterFairUseLimiter(maxParallelRequests: 1) };
+            using var asker = new CancellationTokenSource();
+            var call = LlmService.TakeBackUnlessSentAsync(
+                stop => service.SendInferencePayloadAsync(AIRouter(), Payload(), stop, null), asker.Token);
+            await handler.Asked.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+            asker.Cancel();
+            handler.Answer.SetResult();
+            Assert.Equal(10, (await call.WaitAsync(TimeSpan.FromSeconds(10))).usage.prompt_tokens);
+        }
+
+        /// <summary>A provider that has the request and answers it only when the test says so.</summary>
+        private sealed class AnswersWhenTold : HttpMessageHandler
+        {
+            internal readonly TaskCompletionSource Asked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            internal readonly TaskCompletionSource Answer = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                Asked.TrySetResult();
+                await Answer.Task.WaitAsync(cancellationToken);
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}],"
+                        + "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":1,\"total_tokens\":11}}", Encoding.UTF8, "application/json"),
+                };
+            }
         }
 
         [Fact]

@@ -2348,8 +2348,9 @@ namespace Omnipotent.Services.Demiurge
         }
 
         /// <summary>Asks one question on the utility lane, on whatever KliveLLM routes that lane to: triage,
-        /// digest rebuilds and the completion check. Cancelling <paramref name="ct"/> takes the question back wherever it
-        /// is: before it is admitted, in the router's queue, or at the provider.</summary>
+        /// digest rebuilds and the completion check. Cancelling <paramref name="ct"/> stops the question wherever it is.
+        /// At the provider that also loses the record of what it cost, so an asker that merely stopped waiting goes
+        /// through <see cref="KliveLLM.KliveLLM.TakeBackUnlessSentAsync"/>.</summary>
         private async Task<string?> QueryUtilityModelAsync(string stewardID, string prompt, string operation, CancellationToken ct = default)
         {
             var llmServices = await GetServicesByType<KliveLLM.KliveLLM>();
@@ -2904,7 +2905,8 @@ namespace Omnipotent.Services.Demiurge
                 // A question whose asker has gone on would still wait for a slot and take it from someone.
                 bool takeBack = await SwitchIsOnAsync("Demiurge_CancelAbandonedCompletionChecks");
                 string prompt = StewardCompletionCheck.BuildPrompt(steward, GrandPlans.GetCurrentApproved(steward.StewardID)?.Content, EventLog, claimed);
-                string? reply = await QueryUtilityModelAsync(steward.StewardID, prompt, "completion-check", takeBack ? asker.Token : CancellationToken.None)
+                Task<string?> Ask(CancellationToken stop) => QueryUtilityModelAsync(steward.StewardID, prompt, "completion-check", stop);
+                string? reply = await (takeBack ? KliveLLM.KliveLLM.TakeBackUnlessSentAsync(Ask, asker.Token) : Ask(CancellationToken.None))
                     .WaitAsync(TimeSpan.FromMinutes(5), ct);
                 return StewardCompletionCheck.Parse(reply);
             }

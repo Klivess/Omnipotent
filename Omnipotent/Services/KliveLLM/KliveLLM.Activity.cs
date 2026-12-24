@@ -80,6 +80,31 @@ public partial class KliveLLM
 
     internal static KliveLLMActivityScope? CurrentActivityScope => activityScope.Value;
 
+    /// <summary>
+    /// Makes a model call that is taken back when <paramref name="asker"/> is cancelled, but only while nothing has been
+    /// sent. A request the provider already has may be charged for, so it runs to its end and its caller books it.
+    /// </summary>
+    internal static async Task<T> TakeBackUnlessSentAsync<T>(Func<CancellationToken, Task<T>> call, CancellationToken asker)
+    {
+        const int waiting = 0, sent = 1, takenBack = 2;
+        int state = waiting;
+        using var unsent = new CancellationTokenSource();
+        void TakeBack() { if (Interlocked.CompareExchange(ref state, takenBack, waiting) == waiting) unsent.Cancel(); }
+
+        using var askerIsGone = asker.Register(TakeBack);
+        using var watching = ObserveActivity(activity =>
+        {
+            if (activity.Kind == KliveLLMActivityKind.AwaitingProvider) Interlocked.CompareExchange(ref state, sent, waiting);
+            else if (activity.Kind is KliveLLMActivityKind.Queued or KliveLLMActivityKind.Retrying)
+            {
+                // The request failed and is to be sent again, so for now the provider has nothing.
+                Interlocked.CompareExchange(ref state, waiting, sent);
+                if (asker.IsCancellationRequested) TakeBack();
+            }
+        });
+        return await call(unsent.Token);
+    }
+
     internal static void ReportActivity(KliveLLMActivityKind kind, string detail, TimeSpan elapsed = default)
     {
         var scope = activityScope.Value;
