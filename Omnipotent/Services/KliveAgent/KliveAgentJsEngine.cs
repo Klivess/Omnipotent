@@ -33,6 +33,8 @@ namespace Omnipotent.Services.KliveAgent;
 ///   not matter), and .NET lists take <c>for…of</c> and JS array methods.
 /// - A real stop: a script is held to its time budget by Jint's own constraint, and a wait on a .NET task
 ///   by a cancellation, so a runaway script is ended, where a timed-out Roslyn script was only abandoned.
+///   Neither reaches into a .NET method that blocks, so a script inside one is given up on at its budget, with
+///   its session: see <see cref="KliveAgentJsSession.Abandoned"/>.
 /// </summary>
 public sealed class KliveAgentJsEngine
 {
@@ -66,6 +68,7 @@ public sealed class KliveAgentJsEngine
         string conversationId, Func<ScriptGlobals> createGlobals, TimeSpan keepFor)
     {
         var now = DateTime.UtcNow;
+        if (keptSessions.TryGetValue(conversationId, out var held) && held.Session.Abandoned) ReplaceAbandoned(conversationId, held.Session);
         foreach (var stale in keptSessions.Where(kv => keepFor <= TimeSpan.Zero || now - kv.Value.LastUsedUtc > keepFor).ToList())
             keptSessions.TryRemove(stale.Key, out _);
 
@@ -84,6 +87,19 @@ public sealed class KliveAgentJsEngine
                 keptSessions.TryRemove(extra.Key, out _);
         }
         return (session, globals, false);
+    }
+
+    /// <summary>
+    /// The session and globals that take over from a session whose script was given up on, for the rest of the run and,
+    /// where the conversation kept that session, for its later runs. The old pair stays with the script still running.
+    /// </summary>
+    public (KliveAgentJsSession Session, ScriptGlobals Globals) ReplaceAbandoned(string conversationId, KliveAgentJsSession abandoned)
+    {
+        var (session, globals) = abandoned.Next;
+        while (session.Abandoned) (session, globals) = session.Next;
+        if (keptSessions.TryGetValue(conversationId, out var kept) && kept.Session.Abandoned)
+            keptSessions.TryUpdate(conversationId, new KeptSession { Session = session, Globals = globals, LastUsedUtc = DateTime.UtcNow }, kept);
+        return (session, globals);
     }
 
     /// <summary>Marks a conversation's session as just used, so its idle time counts from the end of the run.</summary>
@@ -105,10 +121,30 @@ public sealed class KliveAgentJsSession
     private readonly SortedSet<string> names = new(StringComparer.Ordinal);
     private readonly HashSet<string> builtIn, outsideNames = new(StringComparer.Ordinal);
     private bool ran;
+    private volatile bool abandoned;
+    private readonly Lazy<(KliveAgentJsSession Session, ScriptGlobals Globals)> next;
+
+    /// <summary>How long a script gets past its budget, or past Stop, to end by itself before it is given up on.</summary>
+    internal static readonly TimeSpan StopGrace = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// A script of this session blocked inside a .NET call past its budget and was left behind. .NET cannot end such a
+    /// call, and the engine is not safe to use beside it, so the session runs nothing more: <see cref="Next"/> does.
+    /// </summary>
+    public bool Abandoned => abandoned;
+
+    /// <summary>The fresh session (and its globals) that takes over once this one is <see cref="Abandoned"/>. It has none
+    /// of this one's variables.</summary>
+    internal (KliveAgentJsSession Session, ScriptGlobals Globals) Next => next.Value;
 
     public KliveAgentJsSession(ScriptGlobals globals)
     {
         this.globals = globals;
+        next = new(() =>
+        {
+            var fresh = globals.ForNextScripts();
+            return (new KliveAgentJsSession(fresh), fresh);
+        });
         globals.MarksOutsideReads = true;
         engine = new Engine(options =>
         {
@@ -205,9 +241,11 @@ public sealed class KliveAgentJsSession
         var result = new AgentScriptResult { Code = code, ColdStart = !ran };
         var total = Stopwatch.StartNew();
         var stop = globals.CancellationToken;
-        using var saving = KliveAgentMemory.SavingFor(globals);
 
-        AgentScriptResult Finish(string? failureKind, string? error = null)
+        // The script fills in the result it was started with. Once it is given up on, this method answers with a copy,
+        // which it no longer reaches.
+        AgentScriptResult Finish(string? failureKind, string? error = null) => Complete(result, failureKind, error);
+        AgentScriptResult Complete(AgentScriptResult result, string? failureKind, string? error)
         {
             total.Stop();
             result.ExecutionTimeMs = total.ElapsedMilliseconds;
@@ -225,18 +263,76 @@ public sealed class KliveAgentJsSession
         if (queued.ElapsedMilliseconds >= 50) result.QueueMs = queued.ElapsedMilliseconds;
         try
         {
+            if (abandoned)
+            {
+                // What the script left behind still prints is not this one's output.
+                result.Output = string.Empty;
+                (result.Success, result.FailureKind, result.ExecutionTimeMs) = (false, "runtime", total.ElapsedMilliseconds);
+                result.ErrorMessage = "Not run: an earlier script of this session is still blocked inside a .NET call, so the session was dropped with its variables. Send the script again: it gets a fresh session.";
+                return result;
+            }
             globals.TakeOutput();
 
             var parse = Stopwatch.StartNew();
             var prepared = KliveAgentJsScript.Prepare(code);
             result.CompileMs = parse.ElapsedMilliseconds;
             if (prepared.Error != null) return Finish("compile", prepared.Error);
+            if (KliveAgentScriptEngine.AbandonedScriptsRunning is var stuck and >= KliveAgentScriptEngine.MaxAbandonedScripts)
+                return Finish("runtime",
+                    $"Not run: {stuck} earlier scripts timed out inside .NET calls that are still running (each holds a server thread until it ends), "
+                    + "so no more scripts start until they finish. Use a native tool instead, or wait.");
             UsedKeptOutsideText = outsideNames.Any(n => prepared.Uses.Contains(n) && !prepared.Replaced.Contains(n));
             if (UsedKeptOutsideText) globals.ReadOutside = true;
 
             var run = Stopwatch.StartNew();
-            using var limit = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            var limit = CancellationTokenSource.CreateLinkedTokenSource(stop);
             limit.CancelAfter(budget);
+            // On a worker of its own: a .NET method that blocks holds the thread that called it, whatever the token and
+            // the constraint say, and that used to be the run loop's.
+            var work = Task.Run(() => RunAsync(prepared, run, limit), CancellationToken.None);
+            _ = work.ContinueWith(_ => limit.Dispose(), TaskScheduler.Default);
+            if (await EndsWithin(work, budget, stop).ConfigureAwait(false) || await EndsWithin(work, StopGrace, CancellationToken.None).ConfigureAwait(false))
+                return await work.ConfigureAwait(false);
+            return GiveUp(work, limit, run);
+        }
+        finally
+        {
+            gate.Release();
+        }
+
+        static async Task<bool> EndsWithin(Task work, TimeSpan time, CancellationToken token)
+        {
+            try { await work.WaitAsync(time, token).ConfigureAwait(false); return true; }
+            catch (Exception) { return work.IsCompleted; }
+        }
+
+        AgentScriptResult GiveUp(Task work, CancellationTokenSource limit, Stopwatch run)
+        {
+            bool stopped = stop.IsCancellationRequested;
+            abandoned = true;
+            // What it reads from now on is not seen here, so the run, and what it saves, count as holding outside text.
+            globals.ReadOutside = true;
+            UsedKeptOutsideText = true;
+            // Already due (budget or Stop); asked again on a pool thread in case its timer is late.
+            try { _ = limit.CancelAsync(); } catch (ObjectDisposedException) { /* it ended just now */ }
+            int running = KliveAgentScriptEngine.CountAbandoned(work);
+            string conversation = globals.ConversationId is { } id ? $"conversation {id}: " : "";
+            _ = globals.AgentService?.ServiceLog($"[KliveAgent] {conversation}a script blocked inside a .NET call was left behind after {KliveAgentBrain.FormatElapsed(run.Elapsed)}; {running} such script(s) still running (new ones are refused at {KliveAgentScriptEngine.MaxAbandonedScripts}).");
+            _ = work.ContinueWith(_ => globals.AgentService?.ServiceLog($"[KliveAgent] {conversation}the script left behind ended after {KliveAgentBrain.FormatElapsed(run.Elapsed)}."), TaskScheduler.Default);
+
+            const string left = "it was inside a .NET call that cannot be interrupted. That call may still be running and may still change something, so check before repeating it. "
+                + "The script session was dropped: variables from earlier scripts are gone, and the next script starts a fresh one.";
+            var given = new AgentScriptResult { Code = result.Code, ColdStart = result.ColdStart, QueueMs = result.QueueMs, CompileMs = result.CompileMs, RunMs = run.ElapsedMilliseconds };
+            return stopped
+                ? Complete(given, "stopped", "The run was stopped while the script was running, but " + left)
+                : Complete(given, "timeout", $"Gave up waiting after {KliveAgentBrain.FormatElapsed(budget)}: the script was NOT stopped, because " + left
+                    + " Give a slow call more time with timeoutSeconds (up to 300), or use an awaitable method where there is one.");
+        }
+
+        async Task<AgentScriptResult> RunAsync(KliveAgentJsScript.Prepared prepared, Stopwatch run, CancellationTokenSource limit)
+        {
+            // Here, so that it lasts as long as the script does, also when nobody waits for it any more.
+            using var saving = KliveAgentMemory.SavingFor(globals);
             deadline.Begin(budget, limit.Token);
             try
             {
@@ -282,10 +378,6 @@ public sealed class KliveAgentJsSession
                 deadline.End();
                 KeepOutsideNames(prepared);
             }
-        }
-        finally
-        {
-            gate.Release();
         }
     }
 

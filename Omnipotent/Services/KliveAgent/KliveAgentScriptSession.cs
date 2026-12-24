@@ -53,6 +53,15 @@ namespace Omnipotent.Services.KliveAgent
         /// <summary>How many abandoned scripts are still running, for the script-health route.</summary>
         public static int AbandonedScriptsRunning => Volatile.Read(ref abandonedScriptsRunning);
 
+        /// <summary>Counts a script (of either host) that was given up on until its work really ends.</summary>
+        /// <returns>How many are running now, this one included.</returns>
+        internal static int CountAbandoned(Task work)
+        {
+            int running = Interlocked.Increment(ref abandonedScriptsRunning);
+            _ = work.ContinueWith(t => { _ = t.Exception; Interlocked.Decrement(ref abandonedScriptsRunning); }, TaskScheduler.Default);
+            return running;
+        }
+
         private const int MaxRepairRounds = 3;
 
         /// <summary>
@@ -406,8 +415,7 @@ namespace Omnipotent.Services.KliveAgent
                     try { cts.Cancel(); } catch { } // nudge well-behaved scripts to unwind
                     // Observe the abandoned task's eventual exception, and count it until it really ends. `state`
                     // is deliberately NOT updated, so the session continues from the last good state.
-                    Interlocked.Increment(ref abandonedScriptsRunning);
-                    _ = scriptTask.ContinueWith(t => { _ = t.Exception; Interlocked.Decrement(ref abandonedScriptsRunning); }, TaskScheduler.Default);
+                    CountAbandoned(scriptTask);
                     result.RunMs = runTimer.ElapsedMilliseconds;
                     result.Output = TakeRunOutput();
                     return stop.IsCancellationRequested

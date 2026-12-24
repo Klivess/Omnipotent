@@ -210,6 +210,10 @@ those exists in JavaScript.
 - **A real stop.** Each call gets Jint's `OperationDeadlineConstraint` for its budget, and a
   cancellation for awaits on .NET tasks. A runaway loop or a hung await is ended at the timeout, and
   the session is still usable. The Roslyn host could only abandon a timed-out script.
+  A .NET method that blocks cannot be ended. One second after its budget (or Stop) such a script is left
+  behind with its session and globals, the timeout says that the call may still be running, and the run's
+  next script gets a fresh session without the old variables. Both hosts count these together, log them,
+  and refuse new scripts while four are running.
 - **Errors that say what to write.**
   - A `SyntaxError` names its line and column.
   - A wrong member name lists the nearest real ones.

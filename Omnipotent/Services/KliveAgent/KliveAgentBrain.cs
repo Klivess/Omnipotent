@@ -2008,6 +2008,7 @@ namespace Omnipotent.Services.KliveAgent
                 }
                 var r = await probe!.ExecuteAsync(check!, TimeSpan.FromSeconds(25));
                 if (probeGlobals.HasReadOutside) run.ReadOutside = true;   // the run is given what the check saw
+                if (probe.Abandoned) (probe, probeGlobals) = probe.Next;
                 return r.Success ? (r.Output ?? string.Empty) : ("PROBE_ERROR: " + r.ErrorMessage);
             }
 
@@ -3502,6 +3503,9 @@ namespace Omnipotent.Services.KliveAgent
                             : await WithToolPulse(scriptSession.ExecuteAsync(segment.Content ?? string.Empty, runBudget), "running a script");
                         if (KliveAgentOutsideContent.ShowsOutsideText(result.Output)) sharedGlobals.ReadOutside = result.OutsideText = true;
                         if (scriptHeld == null && scriptSession.UsedKeptOutsideText) scriptsReadOutside = true;
+                        // Its script still runs, in a .NET call nothing can end: the rest of the run goes on without it.
+                        if (scriptSession.Abandoned)
+                            (scriptSession, sharedGlobals) = jsEngine.ReplaceAbandoned(conversation.ConversationId, scriptSession);
                         performance.Add("script", result.ExecutionTimeMs);
                         if (scriptHeld == null)
                             agentService.ToolSpeed?.Record("execute_js", null, result.ExecutionTimeMs,
