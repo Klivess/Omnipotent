@@ -88,7 +88,7 @@ namespace Omnipotent.Tests.Demiurge
             using var transport = new VncTransport("127.0.0.1", 1, _ => { });
             using var actionGate = new SemaphoreSlim(1, 1);
             var adapter = new ContainerToolAdapter(
-                transport, "container", "agent", actionGate,
+                transport, "wedged-container", "agent", actionGate,
                 visualGateWait: TimeSpan.FromMilliseconds(150));
 
             await actionGate.WaitAsync();   // stand in for the action that never finished
