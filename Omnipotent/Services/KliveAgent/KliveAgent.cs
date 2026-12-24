@@ -32,6 +32,10 @@ namespace Omnipotent.Services.KliveAgent
         /// <summary>How long each tool really takes here, and which tool to use first for a job. See
         /// KliveAgentToolSpeed. Null until start-up has loaded it.</summary>
         public KliveAgentToolSpeed? ToolSpeed { get; private set; }
+
+        /// <summary>The same record for v2's tools. A record and file of its own: v1's prompt block, tool_speed answer
+        /// and gate read every row of <see cref="ToolSpeed"/>, and v2's calls must not change what v1 is told.</summary>
+        internal KliveAgentToolSpeed? V2ToolSpeed { get; private set; }
         private KliveAgentAttachments? attachments;
         public KliveAgentAttachments Attachments => attachments ??= new KliveAgentAttachments();
         private KliveAgentPromptCache? promptCache;
@@ -438,6 +442,10 @@ namespace Omnipotent.Services.KliveAgent
                     OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveAgentDirectory), "ToolSpeed.json"));
                 await toolSpeed.LoadAsync();
                 ToolSpeed = toolSpeed;
+                var v2ToolSpeed = new KliveAgentToolSpeed(Path.Combine(
+                    OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveAgentDirectory), "ToolSpeedV2.json"));
+                await v2ToolSpeed.LoadAsync();
+                V2ToolSpeed = v2ToolSpeed;
 
                 // Scripts are JavaScript (KliveAgentJsEngine, owned by the brain): nothing to compile, so
                 // there is no script host to build or warm up here any more. The Roslyn warm-up this replaced

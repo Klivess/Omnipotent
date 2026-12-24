@@ -67,6 +67,9 @@ internal sealed class KliveAgentV2Runtime
         });
     }
 
+    /// <summary>The catalog as last built, without waiting for one; null before the first.</summary>
+    internal OmniCatalog? BuiltCatalog => catalog;
+
     /// <summary>The catalog, built once and rebuilt when a service registers or drops routes.</summary>
     public async Task<OmniCatalog> GetCatalogAsync(CancellationToken cancellationToken = default)
     {

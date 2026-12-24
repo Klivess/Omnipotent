@@ -360,6 +360,8 @@ operation that hangs one call in five held the run for the whole ten-minute dead
   `search_knowledge` with or without messages. Every dedicated service tool also counts toward
   `[service tools]`. Durations only: no arguments, results or content. Eight calls make a measurement
   trusted. Until then a built-in expectation per tool stands in.
+  v2's tools are timed the same way in a record of their own (`ToolSpeedV2.json`, names starting `v2:`).
+  They show on `/kliveagent/stats/tools` and never reach v1's prompt block, `tool_speed` answer or gate.
 - **Tiers.** Instant (median under 300 ms), fast (under 2 s), moderate (under 10 s), slow, and
   hang-prone: one call in ten over two minutes, or two or more overruns making up a tenth of the calls.
   Tools that wait on purpose (`wait_for`, `klivemail_wait_for_email`, `tool_jobs`, `request_human`, the
