@@ -13,7 +13,8 @@ namespace Omnipotent.Services.Demiurge
     ///
     /// The log line holds the tool's name and names from this code only: no arguments, results or Stewards.
     /// The watcher has a thread of its own and takes none of the locks it reports on, so it still
-    /// speaks when they or the thread pool are what is stuck.
+    /// speaks when they are what is stuck. The service log writes on the thread pool, though: with every
+    /// pool thread blocked the line shows only once one is free, and a restart before that loses it.
     /// </summary>
     public sealed class StewardToolCallWatch : IDisposable
     {

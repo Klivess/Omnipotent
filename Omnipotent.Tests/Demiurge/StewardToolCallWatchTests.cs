@@ -137,7 +137,12 @@ public sealed class StewardToolCallWatchTests
         {
             using (gate.Enter("inner")) Assert.Equal("inner", gate.HeldBy!.Doing);
             Assert.Equal("outer", gate.HeldBy!.Doing);
-            Assert.False(Task.Run(() => Monitor.TryEnter(gate)).Result);
+            // A thread of its own: a task waited for here may run on this thread, which may take the lock again.
+            bool taken = true;
+            var other = new Thread(() => taken = Monitor.TryEnter(gate));
+            other.Start();
+            other.Join();
+            Assert.False(taken);
         }
         Assert.Throws<InvalidOperationException>((Action)(() => { using (gate.Enter()) throw new InvalidOperationException(); }));
         Assert.Null(gate.HeldBy);
