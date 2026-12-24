@@ -97,6 +97,15 @@
         private readonly PrefixSurvivalMeter survival;
         private int coldInFlight;
         private int oneShotInFlight;
+        private int backgroundInFlight;
+
+        /// <summary>A buffered answer shows nothing until it is whole, so its cold prefill counts as over after the
+        /// measured cold service time, and at the latest after this.</summary>
+        private static readonly TimeSpan MaxBufferedPrefill = TimeSpan.FromSeconds(60);
+
+        /// <summary>On: one-shots and background work have a permit each, and the cold-prefill permit goes back when the
+        /// prefill is over. Off: they share one, and both are held until the answer is complete.</summary>
+        private bool separatePermits = true;
 
         /// <summary>Live conversations (owner id → expiry) currently holding a slot back from the
         /// fleet. Any number of owners hold the same one slot: it is "keep one free for Klives",
@@ -308,6 +317,8 @@
 
         internal void SetAlpha(double value) { lock (sync) { residency.SetAlpha(value); } }
 
+        internal void SetSeparatePermits(bool on) { lock (sync) { separatePermits = on; DispatchLocked(); } }
+
         /// <summary>
         /// The one line that tells Klives the truth about capacity: how many conversations can be kept
         /// warm, how many there actually are, and therefore how oversubscribed the key is. Returned at
@@ -470,7 +481,8 @@
 
                     string reason = "";
                     bool wouldPark = (enforcing || observing) && !residency.MayDispatch(waiter.Info, now,
-                        pastDeadline, coldInFlight, oneShotInFlight, warmService, out reason);
+                        pastDeadline, coldInFlight, SlackInFlightLocked(waiter.Info.Class), warmService, out reason,
+                        takesLastSlot: SecondSlackCallTakesLastSlotLocked(waiter.Info, now));
                     if (wouldPark && enforcing)
                     {
                         residency.NotePark(reason);
@@ -485,11 +497,27 @@
                 // Observe: record the decision that WOULD have been taken, then dispatch anyway.
                 if (bestWouldPark) wouldHavePark++;
                 waiters.Remove(best);
-                best.Grant(AdmitLocked(best, now, bestPastDeadline));
+                best.Grant(AdmitLocked(best, now, bestPastDeadline, lifetime));
             }
         }
 
-        private AIRouterFairUseLease AdmitLocked(Waiter self, DateTime now, bool pastDeadline)
+        /// <summary>Calls in flight on the slack permit a request of this class needs.</summary>
+        private int SlackInFlightLocked(AIRouterWorkClass cls)
+            => !separatePermits ? oneShotInFlight + backgroundInFlight
+                : cls == AIRouterWorkClass.Background ? backgroundInFlight : oneShotInFlight;
+
+        /// <summary>With a permit each, a one-shot and a background call can run side by side. The second of them must
+        /// leave one slot free, not counting the slots kept for Klives or for returning conversations, so that a warm
+        /// turn never waits for it.</summary>
+        private bool SecondSlackCallTakesLastSlotLocked(in AIRouterWorkTicket info, DateTime now)
+        {
+            if (!separatePermits || !AIRouterResidencyScheduler.IsSlackOnly(info.Class)) return false;
+            if ((info.Class == AIRouterWorkClass.Background ? oneShotInFlight : backgroundInFlight) == 0) return false;
+            int free = Math.Min(maxParallel - inFlight, BackgroundParallelLocked(now) - (inFlight - liveInFlight));
+            return free - HeldForOthersLocked(info.PrefixKey, now) < 2;
+        }
+
+        private AIRouterFairUseLease AdmitLocked(Waiter self, DateTime now, bool pastDeadline, TimeSpan lifetime)
         {
             var node = window.AddLast(new WindowEntry(now, self.Reserved));
             windowTokens += self.Reserved;
@@ -499,9 +527,12 @@
             bool wasResident = residency.IsResident(self.Info.PrefixKey);
             TimeSpan? gap = residency.GapSinceLastDispatch(self.Info.PrefixKey, now);
             residency.OnDispatch(self.Info, now, pastDeadline);
-            // A speech call has no prefill, so it must not hold the one cold-prefill permit.
-            if (!wasResident && !self.Info.IsPrefixless) coldInFlight++;
-            if (AIRouterResidencyScheduler.IsSlackOnly(self.Info.Class) && !self.Info.IsPrefixless) oneShotInFlight++;
+            // A speech call has no prefill, so it must not hold the one cold-prefill permit. Nor does a
+            // continuation whose prefix the provider still has, though it lost its seat in the cohort.
+            bool cold = !wasResident && !self.Info.IsPrefixless
+                && !(separatePermits && gap is { } idle && idle <= lifetime);
+            if (cold) coldInFlight++;
+            CountSlackLocked(self.Info, +1);
             if (AIRouterResidencyScheduler.IsLive(self.Info.Class)) liveInFlight++;
 
             ConsumeGraceLocked(self.Info.PrefixKey);
@@ -511,9 +542,19 @@
             if (queueDurationMs > maxWaitedMs) maxWaitedMs = queueDurationMs;
             if (queueDurationMs > 5_000) parkedAdmissions++;
 
-            var lease = new AIRouterFairUseLease(this, node, queueDurationMs, self.Info, gap, wasResident, now);
+            var lease = new AIRouterFairUseLease(this, node, queueDurationMs, self.Info, gap, wasResident, now)
+            {
+                HoldsColdPermit = cold,
+            };
             inFlightLeases.Add(lease);
             return lease;
+        }
+
+        private void CountSlackLocked(in AIRouterWorkTicket info, int change)
+        {
+            if (info.IsPrefixless) return;
+            if (info.Class == AIRouterWorkClass.OneShot) oneShotInFlight = Math.Max(0, oneShotInFlight + change);
+            else if (info.Class == AIRouterWorkClass.Background) backgroundInFlight = Math.Max(0, backgroundInFlight + change);
         }
 
         /// <summary>
@@ -556,24 +597,11 @@
 
         private bool HasCapacityForLocked(Waiter self, DateTime now, bool pastDeadline)
         {
-            int heldForOthers = 0;
             bool live = AIRouterResidencyScheduler.IsLive(self.Info.Class);
             // A human waiting, or a request that has already waited out its park ceiling, takes a
             // reserved slot rather than idling behind it.
             bool preempts = live || pastDeadline;
-            // Checked here as well as at the point a grace is granted, so that switching the mode
-            // under load takes effect on the very next decision instead of after the outstanding
-            // reservations time out. Leaving them in the dictionary is deliberate: flipping back to
-            // Enforce within the window then resumes with the state it had.
-            if (!preempts && mode == AIRouterSchedulerMode.Enforce)
-            {
-                foreach (var kv in graces)
-                {
-                    if (kv.Value.UntilUtc <= now) continue;
-                    if (string.Equals(kv.Key, self.Info.PrefixKey, StringComparison.Ordinal)) continue;
-                    heldForOthers++;
-                }
-            }
+            int heldForOthers = preempts ? 0 : HeldForOthersLocked(self.Info.PrefixKey, now);
             if (inFlight + heldForOthers >= maxParallel) return false;
             if (live) return true;
 
@@ -581,6 +609,20 @@
             // so it can fill them alongside a live request but never take the last free one.
             int reserved = ReservedSlotsLocked(now);
             return reserved == 0 || inFlight - liveInFlight + heldForOthers < maxParallel - reserved;
+        }
+
+        /// <summary>Free slots being held for conversations other than this one.</summary>
+        private int HeldForOthersLocked(string prefixKey, DateTime now)
+        {
+            // Checked here as well as at the point a grace is granted, so that switching the mode
+            // under load takes effect on the very next decision instead of after the outstanding
+            // reservations time out. Leaving them in the dictionary is deliberate: flipping back to
+            // Enforce within the window then resumes with the state it had.
+            if (mode != AIRouterSchedulerMode.Enforce) return 0;
+            int held = 0;
+            foreach (var kv in graces)
+                if (kv.Value.UntilUtc > now && !string.Equals(kv.Key, prefixKey, StringComparison.Ordinal)) held++;
+            return held;
         }
 
         private void ExpireGraces(DateTime now)
@@ -706,13 +748,39 @@
                 inFlight--;
                 if (inFlight < 0) inFlight = 0;
                 inFlightLeases.Remove(lease);
-                if (!lease.WasResident && !lease.Info.IsPrefixless && coldInFlight > 0) coldInFlight--;
-                if (AIRouterResidencyScheduler.IsSlackOnly(lease.Info.Class) && !lease.Info.IsPrefixless && oneShotInFlight > 0) oneShotInFlight--;
+                GiveBackColdPermitLocked(lease);
+                CountSlackLocked(lease.Info, -1);
                 if (AIRouterResidencyScheduler.IsLive(lease.Info.Class) && liveInFlight > 0) liveInFlight--;
                 residency.OnRelease(lease.Info.PrefixKey, now);
                 OfferGraceLocked(lease, now);
                 DispatchLocked();
             }
+        }
+
+        /// <summary>Returns the permit the first time only: the flag on the lease is what the release of the slot looks
+        /// at later, so an early return can never be counted twice.</summary>
+        private bool GiveBackColdPermitLocked(AIRouterFairUseLease lease)
+        {
+            if (!lease.HoldsColdPermit) return false;
+            lease.HoldsColdPermit = false;
+            if (coldInFlight > 0) coldInFlight--;
+            return true;
+        }
+
+        /// <summary>The prefill is over: let the next cold prompt in, while this call keeps its slot.</summary>
+        internal void ReleaseColdPermit(AIRouterFairUseLease lease)
+        {
+            lock (sync)
+            {
+                if (separatePermits && GiveBackColdPermitLocked(lease)) DispatchLocked();
+            }
+        }
+
+        internal async Task ReleaseColdPermitAfterPrefillAsync(AIRouterFairUseLease lease)
+        {
+            TimeSpan prefill = survival.ColdServiceTime();
+            await delay(prefill < MaxBufferedPrefill ? prefill : MaxBufferedPrefill, CancellationToken.None).ConfigureAwait(false);
+            ReleaseColdPermit(lease);
         }
 
         /// <summary>
@@ -809,6 +877,16 @@
         internal TimeSpan? GapSinceLastDispatch { get; }
 
         internal bool WasResident { get; }
+
+        /// <summary>This call holds the fleet's one cold-prefill permit. Written under the limiter's lock.</summary>
+        internal bool HoldsColdPermit { get => holdsColdPermit; set => holdsColdPermit = value; }
+        private volatile bool holdsColdPermit;
+
+        /// <summary>The first output arrived, so the prompt has been read. Does nothing after the first time.</summary>
+        internal void PrefillIsOver() { if (HoldsColdPermit) limiter.ReleaseColdPermit(this); }
+
+        /// <summary>The answer comes back in one piece, so nothing will say when the prefill ends: a timer does.</summary>
+        internal void AnswerIsBuffered() { if (HoldsColdPermit) _ = limiter.ReleaseColdPermitAfterPrefillAsync(this); }
 
         internal DateTime GrantedAtUtc => grantedAtUtc;
 

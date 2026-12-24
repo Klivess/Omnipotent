@@ -21,7 +21,7 @@
         /// it is never parked, never granted a residency, and never counted as a cold prefill.</summary>
         Audio = 4,
         /// <summary>Work nobody is waiting for (Omniscience extraction, tagging, evaluation). Lowest band:
-        /// it yields to every other class. Its cold starts are serialised with one-shots and admitted only
+        /// it yields to every other class. Its cold starts go one at a time and are admitted only
         /// when no warm resident would lose its prefix; its continuations (several passes over one large
         /// prefix) are never parked, like any continuation; it takes a residency only from a free seat and
         /// never evicts Projects or KliveAgent residents.</summary>
@@ -338,8 +338,8 @@
             _ => 1,
         };
 
-        /// <summary>Classes whose cold admissions share the single "slack" permit: they cannot reuse a
-        /// warm prefix of anyone else's and must never cost a resident its cache.</summary>
+        /// <summary>Classes whose cold admissions need a "slack" permit, one for each class: they cannot
+        /// reuse a warm prefix of anyone else's and must never cost a resident its cache.</summary>
         internal static bool IsSlackOnly(AIRouterWorkClass cls)
             => cls is AIRouterWorkClass.OneShot or AIRouterWorkClass.Background;
 
@@ -352,8 +352,12 @@
         /// May this request be dispatched right now, given the cohort? Assumes the caller has already
         /// confirmed a free slot and that the rate/token windows allow it.
         /// </summary>
+        /// <param name="oneShotInFlight">Calls holding the slack permit this request would need.</param>
+        /// <param name="takesLastSlot">The other slack class already has a call in flight, and this one would
+        /// leave no slot free for a warm turn.</param>
         internal bool MayDispatch(in AIRouterWorkTicket info, DateTime now, bool pastDeadline,
-            int coldInFlight, int oneShotInFlight, TimeSpan warmServiceTime, out string reason)
+            int coldInFlight, int oneShotInFlight, TimeSpan warmServiceTime, out string reason,
+            bool takesLastSlot = false)
         {
             reason = "";
 
@@ -394,6 +398,7 @@
             if (IsSlackOnly(info.Class))
             {
                 if (oneShotInFlight >= 1) { reason = "oneshot-serialised"; return false; }
+                if (takesLastSlot) { reason = "slack-leaves-a-slot"; return false; }
                 // Only genuine slack. A one-shot that lands just before a resident's prefix expires
                 // costs that resident its cache, and the one-shot could never have used one.
                 foreach (Resident r in residents.Values)

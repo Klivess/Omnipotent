@@ -385,6 +385,8 @@ namespace Omnipotent.Services.KliveLLM
                 ServiceLog($"AIRouter warm-cohort margin set to {e.Setting.Value}%.");
             }
 
+            if (valueChanged) ApplyAIRouterQueueSwitch(e.Setting.Name, e.Setting.Value);
+
             if (e.Setting.Name == "RemoteLLMProvider" && valueChanged)
             {
                 cachedActiveProvider = (int)ParseProvider(e.Setting.Value);
@@ -576,6 +578,7 @@ namespace Omnipotent.Services.KliveLLM
                 "AIRouterResidencyAlphaPercent",
                 ((int)(AIRouterResidencyScheduler.DefaultAlpha * 100)).ToString(), false, false);
             ApplySchedulerAlpha(configuredAlpha);
+            await ReadAIRouterQueueSwitchesAsync();
 
             // Whether speech calls (transcription / synthesis) are admitted through the 3-slot queue.
             // AIRouter does not say whether its parallel limit counts them, so the safe answer ships.
@@ -3309,6 +3312,7 @@ namespace Omnipotent.Services.KliveLLM
                     // Reasoning never reaches the visible answer, but it is the provider working. A
                     // long think used to read as total silence to anyone watching only content.
                     string? reasoning = delta.ReasoningText;
+                    if (!string.IsNullOrEmpty(reasoning) || !string.IsNullOrEmpty(delta.content) || delta.tool_calls != null) fairUse?.PrefillIsOver();
                     if (!string.IsNullOrEmpty(reasoning))
                     {
                         reasoningChars += reasoning.Length;
@@ -3475,6 +3479,7 @@ namespace Omnipotent.Services.KliveLLM
                         attempt > 1 ? AIRouterSlotIntent.Retry : firstAttemptIntent);
                     routerGate = await EnterRouterGateAsync(remoteProvider, trace, cancellationToken);
                     attemptQueueMs = fairUse?.QueueDurationMs ?? 0;
+                    fairUse?.AnswerIsBuffered();
                     totalQueueDurationMs += attemptQueueMs;
                     trace?.AddQueue(attemptQueueMs);
                     trace?.SetState(Telemetry.LlmCallState.AwaitingProvider);

@@ -14,6 +14,7 @@ namespace Omnipotent.Tests.KliveLLM
 
         private readonly object sync = new();
         private readonly List<Waiter> waiters = new();
+        private readonly List<(DateTime Due, TaskCompletionSource Done)> timers = new();
         private DateTime now;
         private TaskCompletionSource tick = NewTick();
 
@@ -23,9 +24,31 @@ namespace Omnipotent.Tests.KliveLLM
 
         internal Func<DateTime> Now => () => UtcNow;
 
-        internal void Advance(TimeSpan by) { lock (sync) now += by; }
+        internal void Advance(TimeSpan by) { lock (sync) now += by; EndTimers(); }
 
-        internal void MoveTo(DateTime to) { lock (sync) now = to; }
+        internal void MoveTo(DateTime to) { lock (sync) now = to; EndTimers(); }
+
+        /// <summary>Ends every delay that belongs to no request in this queue (the limiter's own timers) and is over by
+        /// now. What each one does is done when this returns: nothing is left to another thread.</summary>
+        private void EndTimers()
+        {
+            while (true)
+            {
+                TaskCompletionSource done;
+                lock (sync)
+                {
+                    int i = timers.FindIndex(t => t.Due <= now);
+                    if (i < 0) return;
+                    done = timers[i].Done;
+                    timers.RemoveAt(i);
+                }
+                // xunit's context would send the continuation to another thread.
+                var context = SynchronizationContext.Current;
+                SynchronizationContext.SetSynchronizationContext(null);
+                try { done.TrySetResult(); }
+                finally { SynchronizationContext.SetSynchronizationContext(context); }
+            }
+        }
 
         /// <summary>One request in the limiter's queue. Its token is how a call to the delay says whose it is.</summary>
         internal sealed class Waiter
@@ -43,12 +66,15 @@ namespace Omnipotent.Tests.KliveLLM
         {
             lock (sync)
             {
-                foreach (Waiter waiter in waiters)
+                Waiter? waiter = waiters.Find(w => w.Token == cancellationToken);
+                if (waiter == null)
                 {
-                    if (waiter.Token != cancellationToken) continue;
-                    waiter.Looks++;
-                    waiter.NextLookAt = now + span;
+                    var done = new TaskCompletionSource();
+                    timers.Add((now + span, done));
+                    return done.Task.WaitAsync(cancellationToken);
                 }
+                waiter.Looks++;
+                waiter.NextLookAt = now + span;
                 Monitor.PulseAll(sync);
                 return tick.Task.WaitAsync(cancellationToken);
             }
@@ -106,7 +132,14 @@ namespace Omnipotent.Tests.KliveLLM
         }
 
         /// <summary>The next moment the limiter would look at any queued request by itself.</summary>
-        internal DateTime? NextLookAt { get { lock (sync) return waiters.Count == 0 ? null : waiters.Min(w => w.NextLookAt); } }
+        internal DateTime? NextLookAt
+        {
+            get
+            {
+                lock (sync)
+                    return waiters.Count == 0 ? null : waiters.Select(w => w.NextLookAt).Concat(timers.Select(t => t.Due)).Min();
+            }
+        }
 
         private static TaskCompletionSource NewTick() => new(TaskCreationOptions.RunContinuationsAsynchronously);
     }

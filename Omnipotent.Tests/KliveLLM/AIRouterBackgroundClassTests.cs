@@ -4,8 +4,8 @@ namespace Omnipotent.Tests.KliveLLM
 {
     /// <summary>
     /// The Background work class added for Omniscience v3 (Klives: background work yields to interactive).
-    /// It must never cost Projects/KliveAgent a slot or a warm prefix: lowest band, cold starts share the
-    /// one "slack" permit with one-shots, and it takes only a free residency seat, never evicting.
+    /// It must never cost Projects/KliveAgent a slot or a warm prefix: lowest band, one cold start at a
+    /// time on its own "slack" permit, and it takes only a free residency seat, never evicting.
     /// </summary>
     public class AIRouterBackgroundClassTests
     {
@@ -31,7 +31,7 @@ namespace Omnipotent.Tests.KliveLLM
         }
 
         [Fact]
-        public void BackgroundColdStart_IsSerialisedWithOneShotsAndYieldsToWarmResidents()
+        public void BackgroundColdStart_WaitsForItsPermit_LeavesASlotFree_AndYieldsToWarmResidents()
         {
             var s = new AIRouterResidencyScheduler();
             s.Maintain(T0, TimeSpan.FromMinutes(4), TimeSpan.FromSeconds(30), 0.2, 3);
@@ -39,6 +39,11 @@ namespace Omnipotent.Tests.KliveLLM
 
             Assert.False(s.MayDispatch(bg, T0, pastDeadline: false, coldInFlight: 0, oneShotInFlight: 1, TimeSpan.FromSeconds(30), out string reason));
             Assert.Equal("oneshot-serialised", reason);
+
+            // Beside a one-shot it may run, but not in the last free slot.
+            Assert.False(s.MayDispatch(bg, T0, false, 0, 0, TimeSpan.FromSeconds(30), out reason, takesLastSlot: true));
+            Assert.Equal("slack-leaves-a-slot", reason);
+            Assert.True(s.MayDispatch(bg, T0, false, 0, 0, TimeSpan.FromSeconds(30), out _));
 
             // A warm, idle resident whose next turn is imminent: background must not land and evict its prefix.
             s.OnDispatch(Ticket("projects-commander-p#e|qwen", AIRouterWorkClass.Agent), T0, false);
