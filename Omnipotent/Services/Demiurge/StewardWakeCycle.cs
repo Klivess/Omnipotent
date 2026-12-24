@@ -101,7 +101,11 @@ namespace Omnipotent.Services.Demiurge
         /// long: one Commander sat 56 minutes "reading its brief" before its first thought. What was started
         /// goes on by itself, and a wake that comes meanwhile does not start the same work again.
         /// </summary>
-        internal async Task<T?> ReadOptionalAsync<T>(string owner, string part, Func<Task<T>> read) where T : class
+        internal Task<T?> ReadOptionalAsync<T>(string owner, string part, Func<Task<T>> read) where T : class =>
+            ReadOptionalAsync(owner, part, (CancellationToken _) => read());
+
+        /// <param name="read">Its token is cancelled when the wake goes on without it, for work that can stop then.</param>
+        internal async Task<T?> ReadOptionalAsync<T>(string owner, string part, Func<CancellationToken, Task<T>> read) where T : class
         {
             string key = owner + "/" + part;
             DateTime began = DateTime.UtcNow;
@@ -112,12 +116,14 @@ namespace Omnipotent.Services.Demiurge
                 Log?.Invoke($"Demiurge: a wake went on without its {part}, which an earlier wake has been reading for {(began - earlier).TotalMinutes:0.#} minutes.");
                 return null;
             }
-            var work = Task.Run(read);
+            var givenUp = new CancellationTokenSource(); // no timer and no wait handle, so nothing to dispose
+            var work = Task.Run(() => read(givenUp.Token));
             _ = work.ContinueWith(done => { _ = done.Exception; readingOptional.TryRemove(new KeyValuePair<string, DateTime>(key, began)); }, TaskScheduler.Default);
             try { return await work.WaitAsync(OptionalPartBudget); }
             catch (TimeoutException)
             {
                 Log?.Invoke($"Demiurge: a wake went on without its {part}, which took longer than {OptionalPartBudget.TotalSeconds:0} s.");
+                givenUp.Cancel();
                 return null;
             }
             catch { return null; }
@@ -168,9 +174,17 @@ namespace Omnipotent.Services.Demiurge
                 string.Join(" ", digest.NextSteps
                     .Where(step => !StewardPromptHygiene.ContainsContextBookkeeping(step))
                     .Take(3)));
-            var found = await ReadOptionalAsync(steward.StewardID, "log search",
-                () => Task.FromResult(retrieval.Search(steward.StewardID, retrievalQuery))) ?? new();
-            Read("log search");
+            // Two different costs: reading what the log has and the index has not, and the search.
+            string logPart = "log index catch-up";
+            var found = await ReadOptionalAsync(steward.StewardID, "log search", givenUp =>
+            {
+                retrieval.EnsureFresh(steward.StewardID);
+                givenUp.ThrowIfCancellationRequested();
+                Read(logPart);
+                logPart = "log search";
+                return Task.FromResult(retrieval.SearchIndexed(steward.StewardID, retrievalQuery, cancellationToken: givenUp));
+            }) ?? new();
+            Read(logPart);
             var hits = found
                 .Where(h => recent.Count == 0 || h.Sequence < recent[0].Sequence)
                 .Where(StewardPromptHygiene.IsAgentVisibleRetrievalHit)

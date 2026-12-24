@@ -115,7 +115,10 @@ namespace Omnipotent.Services.Demiurge
                     // A concurrent Ingest/refresh may already have inserted these rows. Inserts
                     // are idempotent and the cursor is recalculated from the committed rows.
                     foreach (var evt in newer) Insert(write, tx, evt);
-                    AdvanceContiguousCursor(write, tx, stewardID);
+                    // The log is read in order, so what is missing before its first event cannot be read at all, now
+                    // or later. The cursor goes past it: stuck there, every search read everything after it again,
+                    // and with 2,000 events after it this loop never ended.
+                    AdvanceContiguousCursor(write, tx, stewardID, unreadableUpTo: newer[0].Sequence - 1);
                     tx.Commit();
                 }
                 if (newer.Count < 2000) break;
@@ -125,22 +128,48 @@ namespace Omnipotent.Services.Demiurge
         public List<RetrievalHit> Search(string stewardID, string query, int topK = 12)
         {
             EnsureFresh(stewardID);
+            return SearchIndexed(stewardID, query, topK);
+        }
+
+        /// <summary>The search of <see cref="Search"/> over what is indexed already. Cancelling stops the query itself.</summary>
+        /// <remarks>The inner query touches only the full-text index and the covering index on (steward_id, sequence):
+        /// the event rows, bodies and all, are read for the hits alone and not for every match of a common word.</remarks>
+        internal List<RetrievalHit> SearchIndexed(string stewardID, string query, int topK = 12, CancellationToken cancellationToken = default)
+        {
             var terms = Tokenize(query).Distinct(StringComparer.Ordinal).Take(24).ToList();
             if (terms.Count == 0) return new();
             string ftsQuery = BuildFtsQuery(terms);
 
             using var conn = Open();
+            // Disposed before the connection goes back to the pool, and Dispose waits for a running callback, so an
+            // interrupt never reaches the connection's next user.
+            using var interrupt = cancellationToken.Register(() => SQLitePCL.raw.sqlite3_interrupt(conn.Handle));
+            try { return ReadHits(conn, stewardID, ftsQuery, topK, cancellationToken); }
+            catch (SqliteException ex) when (ex.SqliteErrorCode == SQLitePCL.raw.SQLITE_INTERRUPT && cancellationToken.IsCancellationRequested)
+            {
+                throw new OperationCanceledException("The log search was given up.", ex, cancellationToken);
+            }
+        }
+
+        private static List<RetrievalHit> ReadHits(SqliteConnection conn, string stewardID, string ftsQuery, int topK, CancellationToken cancellationToken)
+        {
             using var cmd = conn.CreateCommand();
             cmd.CommandText = @"
-SELECT e.sequence, e.event_id, e.type, e.timestamp_utc, e.snippet, bm25(steward_event_fts) AS rank
-FROM steward_event_fts
-JOIN steward_events e ON e.id = steward_event_fts.rowid
-WHERE steward_event_fts MATCH $query AND e.steward_id = $steward
-ORDER BY rank
-LIMIT $limit;";
+SELECT e.sequence, e.event_id, e.type, e.timestamp_utc, e.snippet, best.score
+FROM (
+    SELECT rowid AS id, bm25(steward_event_fts) AS score
+    FROM steward_event_fts
+    WHERE steward_event_fts MATCH $query
+      AND +rowid IN (SELECT id FROM steward_events WHERE steward_id = $steward)
+    ORDER BY score, id
+    LIMIT $limit
+) AS best
+JOIN steward_events e ON e.id = best.id
+ORDER BY best.score, best.id;";
             cmd.Parameters.AddWithValue("$query", ftsQuery);
             cmd.Parameters.AddWithValue("$steward", stewardID);
             cmd.Parameters.AddWithValue("$limit", Math.Clamp(topK, 1, 100));
+            cancellationToken.ThrowIfCancellationRequested();
             using var reader = cmd.ExecuteReader();
             var hits = new List<RetrievalHit>();
             while (reader.Read())
@@ -317,7 +346,7 @@ VALUES($steward, $sequence, $event, $type, $timestamp, $body, $snippet);";
             return cmd.ExecuteScalar() is long value ? value : 0;
         }
 
-        private static void AdvanceContiguousCursor(SqliteConnection conn, SqliteTransaction tx, string stewardID)
+        private static void AdvanceContiguousCursor(SqliteConnection conn, SqliteTransaction tx, string stewardID, long unreadableUpTo = 0)
         {
             long cursor;
             using (var get = conn.CreateCommand())
@@ -325,7 +354,7 @@ VALUES($steward, $sequence, $event, $type, $timestamp, $body, $snippet);";
                 get.Transaction = tx;
                 get.CommandText = "SELECT contiguous_sequence FROM steward_retrieval_cursors WHERE steward_id=$steward;";
                 get.Parameters.AddWithValue("$steward", stewardID);
-                cursor = get.ExecuteScalar() is long value ? value : 0;
+                cursor = Math.Max(unreadableUpTo, get.ExecuteScalar() is long value ? value : 0);
             }
             while (true)
             {
