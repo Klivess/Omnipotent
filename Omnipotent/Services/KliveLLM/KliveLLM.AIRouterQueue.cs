@@ -3,13 +3,14 @@ namespace Omnipotent.Services.KliveLLM;
 public partial class KliveLLM
 {
     /// <summary>The rules of the AIRouter queue that can be turned off one by one. Each is on unless its setting says
-    /// otherwise, and turning it off brings the rule before it back from the next decision on.</summary>
-    private (string Setting, Action<bool> Apply)[] AIRouterQueueSwitches() => new (string, Action<bool>)[]
+    /// otherwise, except the longer cache lifetime, which waits for Klives's word. Turning one off brings the rule before
+    /// it back from the next decision on.</summary>
+    private (string Setting, bool Default, Action<bool> Apply)[] AIRouterQueueSwitches() => new (string, bool, Action<bool>)[]
     {
-        ("AIRouterSeparatePermits", FairUse.SetSeparatePermits),
-        ("AIRouterLifetimeByGapBand", FairUse.SetLifetimeByBand),
-        ("AIRouterShortQuestionsCatchUp", FairUse.SetShortQuestionsCatchUp),
-        ("AIRouterReofferHeldSlots", FairUse.SetReofferHeldSlots),
+        ("AIRouterSeparatePermits", true, FairUse.SetSeparatePermits),
+        ("AIRouterLifetimeByGapBand", false, FairUse.SetLifetimeByBand),
+        ("AIRouterShortQuestionsCatchUp", true, FairUse.SetShortQuestionsCatchUp),
+        ("AIRouterReofferHeldSlots", true, FairUse.SetReofferHeldSlots),
     };
 
     /// <summary>The prompt estimate the queue tells a short question by. Null for the one-shots that keep waiting as they
@@ -22,12 +23,12 @@ public partial class KliveLLM
 
     internal async Task ReadAIRouterQueueSwitchesAsync()
     {
-        foreach (var (setting, apply) in AIRouterQueueSwitches()) apply(await GetBoolOmniSetting(setting, true));
+        foreach (var (setting, on, apply) in AIRouterQueueSwitches()) apply(await GetBoolOmniSetting(setting, on));
     }
 
     internal void ApplyAIRouterQueueSwitch(string setting, string? value)
     {
-        foreach (var (name, apply) in AIRouterQueueSwitches())
+        foreach (var (name, _, apply) in AIRouterQueueSwitches())
         {
             if (name != setting || !bool.TryParse(value, out bool on)) continue;
             apply(on);

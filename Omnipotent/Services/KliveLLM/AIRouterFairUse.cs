@@ -105,14 +105,19 @@
         private static readonly TimeSpan BufferedPrefill = TimeSpan.FromSeconds(60);
 
         /// <summary>On: one-shots and background work have a permit each, and the cold-prefill permit goes back when the
-        /// prefill is over. Off: they share one, and both are held until the answer is complete.</summary>
+        /// prefill is over. Off, and while a slot is kept for Klives: they share one, and both are held until the
+        /// answer is complete. With two slots left for everyone else, the fuller queue made new conversations wait
+        /// longer, not shorter.</summary>
         private bool separatePermits = true;
 
         /// <summary>On: the queue schedules on the lifetime judged by gap band. Off: on the one that a few misses of
-        /// any age pull down for the whole fleet.</summary>
-        private bool lifetimeByBand = true;
+        /// any age pull down for the whole fleet. Off unless it is asked for: it lets more conversations run at once, and
+        /// in simulated days with long answers a running conversation, and Klives's own call, then waited up to ten
+        /// seconds longer.</summary>
+        private bool lifetimeByBand;
 
-        /// <summary>On: a short question that has waited a minute is ranked with the agent turns, oldest first.</summary>
+        /// <summary>On: a short question that has waited a minute is ranked with the agent turns, oldest first. Not while a
+        /// slot is kept for Klives.</summary>
         private bool shortQuestionsCatchUp = true;
 
         /// <summary>On: a slot held for a returning conversation is offered again when the hold ends. Off: when a waiting
@@ -265,6 +270,8 @@
             if (expired != null) foreach (string key in expired) liveReserves.Remove(key);
             return liveReserves.Count > 0 && maxParallel > 1 ? 1 : 0;
         }
+
+        private bool SeparatePermitsLocked(DateTime now) => separatePermits && ReservedSlotsLocked(now) == 0;
 
         /// <summary>The slots background work may use right now.</summary>
         private int BackgroundParallelLocked(DateTime now) => maxParallel - ReservedSlotsLocked(now);
@@ -512,7 +519,7 @@
                         continue;
                     }
                     bool wouldPark = (enforcing || observing) && !residency.MayDispatch(waiter.Info, now,
-                        pastDeadline, coldInFlight, SlackInFlightLocked(waiter.Info.Class), warmService, out reason,
+                        pastDeadline, coldInFlight, SlackInFlightLocked(waiter.Info.Class, now), warmService, out reason,
                         takesLastSlot: TakesTheLastSlotLocked(waiter, now),
                         overdueShortQuestion: IsOverdueShortQuestion(waiter, now));
                     if (wouldPark && enforcing)
@@ -571,8 +578,8 @@
         }
 
         /// <summary>Calls in flight on the slack permit a request of this class needs.</summary>
-        private int SlackInFlightLocked(AIRouterWorkClass cls)
-            => !separatePermits ? oneShotInFlight + backgroundInFlight
+        private int SlackInFlightLocked(AIRouterWorkClass cls, DateTime now)
+            => !SeparatePermitsLocked(now) ? oneShotInFlight + backgroundInFlight
                 : cls == AIRouterWorkClass.Background ? backgroundInFlight : oneShotInFlight;
 
         /// <summary>
@@ -584,7 +591,7 @@
         /// </summary>
         private bool TakesTheLastSlotLocked(Waiter waiter, DateTime now)
         {
-            if (!separatePermits) return false;
+            if (!SeparatePermitsLocked(now)) return false;
             AIRouterWorkTicket info = waiter.Info;
             bool besideTheOther = AIRouterResidencyScheduler.IsSlackOnly(info.Class)
                 && (info.Class == AIRouterWorkClass.Background ? oneShotInFlight : backgroundInFlight) > 0;
@@ -609,7 +616,7 @@
             // a prompt that was never answered is as cold as the first try.
             TimeSpan stillCached = lifetimeByBand ? survival.VerifiedLifetime() : survival.EffectiveLifetime();
             bool cold = !wasResident && !self.Info.IsPrefixless
-                && !(separatePermits && gap is { } idle && idle <= stillCached
+                && !(SeparatePermitsLocked(now) && gap is { } idle && idle <= stillCached
                     && survival.AnsweredSince(self.Info.PrefixKey, now - idle));
             if (cold) coldInFlight++;
             CountSlackLocked(self.Info, +1);
@@ -668,7 +675,7 @@
 
         /// <summary>Not <see cref="AIRouterWorkTicket.ParkCeiling"/>: past that one a request ignores every rule and may
         /// take the slot kept for Klives. An overdue short question only moves up in the order and past two of them.</summary>
-        private bool IsOverdueShortQuestion(Waiter waiter, DateTime now) => shortQuestionsCatchUp
+        private bool IsOverdueShortQuestion(Waiter waiter, DateTime now) => shortQuestionsCatchUp && ReservedSlotsLocked(now) == 0
             && waiter.Info.IsShortQuestion && now >= waiter.EnqueuedAt + AIRouterResidencyScheduler.ShortQuestionPatience;
 
         /// <summary>Within a band the earliest deadline goes first. An overdue short question goes ahead of everything but
@@ -870,7 +877,7 @@
         {
             lock (sync)
             {
-                if (separatePermits && GiveBackColdPermitLocked(lease)) DispatchLocked();
+                if (SeparatePermitsLocked(nowUtc()) && GiveBackColdPermitLocked(lease)) DispatchLocked();
             }
         }
 

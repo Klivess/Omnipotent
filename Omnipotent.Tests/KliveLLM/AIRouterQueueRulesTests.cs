@@ -138,7 +138,7 @@ namespace Omnipotent.Tests.KliveLLM
         }
 
         [Fact]
-        public async Task TheSlotKeptForKlives_IsNotTheFreeSlotASecondSlackCallLeaves()
+        public async Task WhileASlotIsKeptForKlives_SlackCallsShareOnePermit_AsBefore()
         {
             var limiter = Limiter();
             limiter.EngageInteractiveReserve("talk", TimeSpan.FromHours(1));
@@ -152,9 +152,35 @@ namespace Omnipotent.Tests.KliveLLM
             clock.Advance(TimeSpan.FromMinutes(1));
             Assert.Empty(clock.Settle());
             limiter.ReleaseInteractiveReserve("talk");
+            Assert.Empty(clock.Settle()); // that call's prompt was read under the old rule, so it keeps the cold permit
+            reading.Dispose();
             Assert.Same(caption, Assert.Single(clock.Settle()));
             (await caption.Lease).Dispose();
-            reading.Dispose();
+
+            // From then on the two have a permit each again.
+            var later = await AtOnce(limiter, Background("later-reading"));
+            later.PrefillIsOver();
+            var beside = clock.Enqueue(limiter, 1_000, OneShot("later-caption"));
+            Assert.Same(beside, Assert.Single(clock.Settle()));
+            (await beside.Lease).Dispose();
+            later.Dispose();
+            Assert.Equal(0, limiter.Describe().InFlight);
+        }
+
+        [Fact]
+        public async Task WhileASlotIsKeptForKlives_AShortQuestionDoesNotCatchUp()
+        {
+            // One agent is reading its prompt and one slot is free for others: outside a talk the question would take it.
+            var limiter = Limiter();
+            var agent = await AtOnce(limiter, Agent("agent-1"));
+            limiter.EngageInteractiveReserve("talk", TimeSpan.FromMinutes(5));
+            var question = clock.Enqueue(limiter, 1_000, Question("triage"));
+            clock.Advance(TimeSpan.FromMinutes(4));
+            Assert.Empty(clock.Settle());
+            clock.Advance(TimeSpan.FromMinutes(2)); // the talk is over without anyone saying so
+            Assert.Same(question, Assert.Single(clock.Settle()));
+            (await question.Lease).Dispose();
+            agent.Dispose();
         }
 
         [Theory]
@@ -588,11 +614,11 @@ namespace Omnipotent.Tests.KliveLLM
         public void TheBudgetForLiveConversations_FollowsTheSwitch()
         {
             var limiter = new AIRouterFairUseLimiter(3, 240, 10_000_000, clock.Now, clock.DelayAsync, Watched(keptSeconds: 300));
-            int byBand = limiter.ConversationBudget();
+            int asBefore = limiter.ConversationBudget();
+            Assert.Equal(45, limiter.Describe().EffectiveLifetimeSeconds); // off unless it is asked for
+            limiter.SetLifetimeByBand(true);
             Assert.Equal(120, limiter.Describe().EffectiveLifetimeSeconds);
-            limiter.SetLifetimeByBand(false);
-            Assert.Equal(45, limiter.Describe().EffectiveLifetimeSeconds);
-            Assert.True(limiter.ConversationBudget() < byBand, $"{limiter.ConversationBudget()} against {byBand}");
+            Assert.True(asBefore < limiter.ConversationBudget(), $"{asBefore} against {limiter.ConversationBudget()}");
         }
     }
 }

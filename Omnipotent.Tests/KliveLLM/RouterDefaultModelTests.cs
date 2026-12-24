@@ -183,23 +183,27 @@ public sealed class RouterDefaultModelTests : IDisposable
         static Dictionary<string, bool> Rules(LlmService llm) => typeof(AIRouterFairUseLimiter)
             .GetFields(BindingFlags.Instance | BindingFlags.NonPublic).Where(f => f.FieldType == typeof(bool))
             .ToDictionary(f => f.Name, f => (bool)f.GetValue(llm.FairUse)!);
-        static void OnlyThisIsOff(LlmService llm, string rule) => Assert.Equal(rule, Assert.Single(Rules(llm), r => !r.Value).Key);
+        // The longer cache lifetime is the one rule that is off until it is asked for.
+        static bool Normally(string rule) => rule != "lifetimeByBand";
+        static void OnlyThisIsTurned(LlmService llm, string? rule) => Assert.All(Rules(llm), r => Assert.Equal(Normally(r.Key) != (r.Key == rule), r.Value));
+        string turned = Normally(rule) ? "false" : "true";
 
         var (first, _) = await StartAsync("11111111");
         first.FairUse = new AIRouterFairUseLimiter(); // never the one the whole process shares
         await first.ReadAIRouterQueueSwitchesAsync();
-        Assert.All(QueueSwitches, s => Assert.True(Rules(first)[(string)s[1]]));
+        Assert.All(QueueSwitches, s => Assert.Contains((string)s[1], Rules(first).Keys));
+        OnlyThisIsTurned(first, null);
         first.ApplyAIRouterQueueSwitch(setting, "not a yes or no");
         first.ApplyAIRouterQueueSwitch("SomethingElse", "false");
-        Assert.DoesNotContain(Rules(first), r => !r.Value);
-        first.ApplyAIRouterQueueSwitch(setting, "false");
-        OnlyThisIsOff(first, rule);
+        OnlyThisIsTurned(first, null);
+        first.ApplyAIRouterQueueSwitch(setting, turned);
+        OnlyThisIsTurned(first, rule);
 
-        await first.SaveOwnSettingAsync(setting, "false", OmniSettingType.Bool, "Klives");
+        await first.SaveOwnSettingAsync(setting, turned, OmniSettingType.Bool, "Klives");
         var (second, _) = await StartAsync("22222222");
         second.FairUse = new AIRouterFairUseLimiter();
         await second.ReadAIRouterQueueSwitchesAsync();
-        OnlyThisIsOff(second, rule);
+        OnlyThisIsTurned(second, rule);
     }
 
     [Fact]
