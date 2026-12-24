@@ -1025,8 +1025,7 @@ namespace Omnipotent.Services.Stratum
             {
                 return new StratumEngineerToolOutcome { ResultText = $"PlatformIO unavailable ({ex.Message}) — firmware cannot be compile-verified on this host. Treat the source as unverified." };
             }
-            if (!tc.Parent.PythonRunner.IsPlatformIOInstalled())
-                return new StratumEngineerToolOutcome { ResultText = "PlatformIO is not installed — firmware cannot be compile-verified on this host." };
+            // It throws unless its own version check passed, so asking again would only start Python a second time.
 
             EmitStatus(tc, "Running `pio run`…");
             string workDir = NewWorkDir(tc, "fw");
