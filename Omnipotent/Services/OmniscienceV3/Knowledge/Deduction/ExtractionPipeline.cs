@@ -137,7 +137,12 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
         /// <summary>What one reading runs under: cancellation, the job its model calls are audited against (none for a tactic
         /// run), and the class AIRouter schedules them in (background for the continuous pipeline; interactive when Klives asked
         /// and is waiting).</summary>
-        private sealed record SliceRun(CancellationToken Ct, long? JobId, AIRouterWorkClass WorkClass, SliceDone? AfterSlice = null);
+        private sealed record SliceRun(CancellationToken Ct, long? JobId, AIRouterWorkClass WorkClass, SliceDone? AfterSlice = null)
+        {
+            /// <summary>Told of every answer of a reading: a slice can take several, each written for up to half an hour, and only a
+            /// sign of progress keeps its job from being stopped as stuck.</summary>
+            public Func<Task> Answered { get; init; } = () => Task.CompletedTask;
+        }
 
         /// <param name="afterSlice">Called after every slice whose claims were committed, so the caller can turn them into
         /// facts while the job is still reading. A job reads for hours and can fail on a later slice; claims that waited
@@ -380,7 +385,11 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
                 run.Ct.ThrowIfCancellationRequested();
                 var part = context.Parts[i];
                 var focus = new ExtractionPrompt.Focus(part.Number, context.Parts.Count, part.FirstRef, part.LastRef);
-                if (!await ReadPartAsync(subject, context, s, focus, stats, run, sourceSeq, 0).ConfigureAwait(false)) return i;
+                var reading = run with
+                {
+                    Answered = () => progress(new { person = subject, stage = "reading", slice = i + 1, slices = context.Parts.Count, contextTokens = whole.EstimatedTokens, claims = stats.ClaimsVerified, rejected = stats.ClaimsRejected }),
+                };
+                if (!await ReadPartAsync(subject, context, s, focus, stats, reading, sourceSeq, 0).ConfigureAwait(false)) return i;
                 await progress(new { person = subject, slice = i + 1, slices = context.Parts.Count, contextTokens = whole.EstimatedTokens, claims = stats.ClaimsVerified, rejected = stats.ClaimsRejected })
                     .ConfigureAwait(false);
                 // A provider that serves nothing from its cache prefills the whole context for every question. The rest of the
@@ -422,7 +431,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
 
             int? answerTokens = depth >= MaxSplitDepth ? null : Llm.AnswerTokensWithinCacheLife(run.WorkClass);
             var pieces = Pieces(slice, focus, answerTokens, opening: !s.PrefixSent);
-            var a = await ReadingAsync(s, pieces, answerTokens, 1, ct).ConfigureAwait(false);
+            var a = await ReadingAsync(s, pieces, answerTokens, 1, run).ConfigureAwait(false);
             stats.LlmCalls += a.Calls;
             if (a.Outcome == StructuredOutcome.Overflow) return false;
             // A refusal of one piece says nothing about the others: the halves are read, and the refusal recorded, on their own.
@@ -445,7 +454,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             var rejected = new List<RejectedClaim>();
             {
                 var b = options.SecondReading
-                    ? await ReadingAsync(s, pieces, answerTokens, 2, ct).ConfigureAwait(false)
+                    ? await ReadingAsync(s, pieces, answerTokens, 2, run).ConfigureAwait(false)
                     : new StructuredAnswer<ExtractionAnswer>(null, StructuredOutcome.Ok, null, null, 0);
                 stats.LlmCalls += b.Calls;
                 var aClaims = a.Value?.Claims ?? new List<RawClaim>();
@@ -589,7 +598,7 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
         /// goes round in circles writes 72,000 tokens) is cut off there and only its own piece is asked again, in halves, so
         /// what the other pieces found is kept. A single message is asked about with the whole ceiling.
         /// </summary>
-        private async Task<StructuredAnswer<ExtractionAnswer>> ReadingAsync(CacheShapedSession s, IReadOnlyList<ExtractionPrompt.Focus> pieces, int? answerTokens, int seed, CancellationToken ct)
+        private async Task<StructuredAnswer<ExtractionAnswer>> ReadingAsync(CacheShapedSession s, IReadOnlyList<ExtractionPrompt.Focus> pieces, int? answerTokens, int seed, SliceRun run)
         {
             var claims = new List<RawClaim>();
             StructuredAnswer<ExtractionAnswer>? answer = null;
@@ -601,7 +610,8 @@ namespace Omnipotent.Services.OmniscienceV3.Knowledge.Deduction
             {
                 bool single = piece.LastRef <= piece.FirstRef;
                 answer = await StructuredLlm.AskAsync<ExtractionAnswer>(s, ExtractionPrompt.ExtractQuestion(piece), ExtractionPrompt.ExtractSchema, single ? MaxOutput() : ceiling, Sampling(seed),
-                    ExtractionPrompt.Validate, ct).ConfigureAwait(false);
+                    ExtractionPrompt.Validate, run.Ct).ConfigureAwait(false);
+                await run.Answered().ConfigureAwait(false);
                 calls += answer.Calls;
                 if (answer.Outcome == StructuredOutcome.Truncated && answerTokens != null && !single)
                 {

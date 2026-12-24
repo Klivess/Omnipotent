@@ -315,6 +315,30 @@ namespace Omnipotent.Tests.OmniscienceV3.Knowledge
             Assert.Equal(0L, intel.Scalar<long>(null, "SELECT COUNT(*) FROM kn_evidence_queue WHERE person_id='dee'"));
         }
 
+        /// <summary>One answer may be written for half an hour, and only a sign of progress keeps the job from being stopped as stuck.</summary>
+        [Fact]
+        public async Task EveryAnswerOfAReading_IsASignOfProgress()
+        {
+            await using var h = await KnowledgeHarness.StartAsync(Now);
+            Wire(h);
+            await SeedAsync(h, 300);
+            int n = 0, signs = 0;
+            var quiet = new List<int>(); // for each reading, the signs seen before it was asked
+            h.Llm.Intercept = request =>
+            {
+                if (request.Purpose != "deduction.extract" || IsCritic(request.Turns[^1].Content)) return null;
+                quiet.Add(signs);
+                return ++n > 2 ? null : new LlmResult(false, "", null, LlmErrorKind.Truncated, "cut off", "length", "fake-model", "fake", 9_000, 8_000, 4_500, 30_000, 1);
+            };
+            await h.Runtime.Host.Jobs.EnqueueAsync(new JobRequest { ModuleId = "knowledge.deduction", Kind = "extract-under-test", Lane = Lane.Coordinator, Priority = 999 });
+            var job = await h.Runtime.Host.Jobs.LeaseNextAsync(Lane.Coordinator, "test", TimeSpan.FromMinutes(10));
+            await new ExtractionPipeline(h.Kit, new ClaimStore(h.Stores, h.Clock), new ExtractionOptions())
+                .RunAsync("dee", new JobContext(job!, h.Clock, CancellationToken.None, _ => { signs++; return Task.FromResult(true); }));
+
+            Assert.True(quiet.Count >= 5, $"{quiet.Count} readings");
+            for (int i = 1; i < quiet.Count; i++) Assert.True(quiet[i] > quiet[i - 1], $"reading {i + 1} followed the one before it without a sign");
+        }
+
         [Fact]
         public async Task WhenTheProviderServesNothingFromItsCache_TheJobStopsAfterASlice_AndTheRestWaits()
         {
