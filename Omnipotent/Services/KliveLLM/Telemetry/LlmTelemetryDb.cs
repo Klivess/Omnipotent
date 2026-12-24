@@ -39,6 +39,9 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
         };
     }
 
+    /// <summary>What router_hours keeps of one router_1h row: its counts, without the histogram and gauges.</summary>
+    public readonly record struct LlmRouterHourCounts(long Ts, string Router, int Up, int Degraded, int Down, int NoData, long ProbeOk, long ProbeFail);
+
     public sealed class LlmCallFilter
     {
         public long FromMs;
@@ -55,6 +58,8 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
         public bool FailedOnly;
         public bool FallbackOnly;
         public bool ContentOnly;
+        /// <summary>False leaves <see cref="LlmCallRecord.AttemptLog"/> out: a list does not show it.</summary>
+        public bool WithAttemptLog = true;
         public long? MinTotalMs;
         /// <summary>newest, oldest, slowest, largest, costliest or ttft.</summary>
         public string Sort = "newest";
@@ -267,6 +272,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                     cmd.Parameters.AddWithValue("$r", router);
                     cmd.Parameters.AddWithValue("$p", json);
                     cmd.ExecuteNonQuery();
+                    if (table == "router_1h") StoreRouterHour(conn, tx, ts, router, json);
                 }
                 foreach (var (ts, kind, title, detail) in batch.Marks)
                 {
@@ -282,6 +288,196 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 tx.Commit();
             }
             finally { WriteLock.Release(); }
+        }
+
+        // ── router_hours: the counts of router_1h ──
+
+        // The routers list adds up 30 days of hours and a router's page shows 90: four to six numbers from a row whose
+        // JSON also holds a histogram and gauges. router_hours keeps only those numbers, by router.
+        //
+        // router_1h is the source of truth. It is written by Write (LlmTelemetry.Process: closed minutes, those held
+        // through a fault included) and Prune, and both change router_hours in the same transaction. Recovered and
+        // imported calls and renamed services do not touch it. An older build writes router_1h alone; CheckRouterHours
+        // finds that at the next start. A router_1h row changed by hand is not noticed: drop router_hours and restart,
+        // and it is filled again. Nothing else reads it, so it can be dropped at any time.
+        //
+        // The row with no router says from when it is complete. Without that row it is not used.
+
+        /// <summary>Days of router_1h copied when router_hours is filled: the longest any page reads, and a day.</summary>
+        private const int RouterHoursDays = 91;
+        /// <summary>One seek for each router there is, not a walk of every hour kept.</summary>
+        private const string EachRouter = "WITH RECURSIVE r(router) AS (SELECT MIN(router) FROM router_hours WHERE router > '' " +
+            "UNION ALL SELECT (SELECT MIN(router) FROM router_hours WHERE router > r.router) FROM r WHERE r.router IS NOT NULL) ";
+        private volatile bool routerHoursChecked;
+        private volatile bool routerHoursDamaged;
+
+        private static void CreateRouterHours(SqliteConnection conn, SqliteTransaction tx)
+            => Execute(conn, tx, "CREATE TABLE IF NOT EXISTS router_hours (router TEXT NOT NULL, ts INTEGER NOT NULL, up INTEGER NOT NULL, degraded INTEGER NOT NULL, " +
+                                 "down INTEGER NOT NULL, nodata INTEGER NOT NULL, probe_ok INTEGER NOT NULL, probe_fail INTEGER NOT NULL, PRIMARY KEY (router, ts)) WITHOUT ROWID;");
+
+        private static void Execute(SqliteConnection conn, SqliteTransaction tx, string sql)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = sql;
+            cmd.ExecuteNonQuery();
+        }
+
+        /// <summary>The counts in a router_1h payload; null for an empty one. Throws <see cref="JsonException"/> when it is damaged.</summary>
+        private static LlmRouterHourCounts? CountsOf(long ts, string router, string json)
+        {
+            var hour = JsonConvert.DeserializeObject<LlmRouterHour>(json);
+            if (hour == null) return null;
+            if (hour.Ts != ts) throw new JsonSerializationException($"The hour of {router} at {ts} says it is {hour.Ts}.");
+            return new LlmRouterHourCounts(ts, router, hour.Up, hour.Degraded, hour.Down, hour.NoData, hour.ProbeOk, hour.ProbeFail);
+        }
+
+        private static void PutRouterHour(SqliteConnection conn, SqliteTransaction tx, LlmRouterHourCounts h, bool replace)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = $"INSERT OR {(replace ? "REPLACE" : "IGNORE")} INTO router_hours(router, ts, up, degraded, down, nodata, probe_ok, probe_fail) VALUES ($r, $ts, $up, $deg, $down, $none, $ok, $fail);";
+            cmd.Parameters.AddWithValue("$r", h.Router);
+            cmd.Parameters.AddWithValue("$ts", h.Ts);
+            cmd.Parameters.AddWithValue("$up", h.Up);
+            cmd.Parameters.AddWithValue("$deg", h.Degraded);
+            cmd.Parameters.AddWithValue("$down", h.Down);
+            cmd.Parameters.AddWithValue("$none", h.NoData);
+            cmd.Parameters.AddWithValue("$ok", h.ProbeOk);
+            cmd.Parameters.AddWithValue("$fail", h.ProbeFail);
+            cmd.ExecuteNonQuery();
+        }
+
+        private void StoreRouterHour(SqliteConnection conn, SqliteTransaction tx, long ts, string router, string json)
+        {
+            CreateRouterHours(conn, tx);
+            // The check at this run's start failed: this hour would hide from the next one what an older build wrote.
+            if (!routerHoursChecked) Execute(conn, tx, "DELETE FROM router_hours WHERE router = '';");
+            LlmRouterHourCounts? counts = null;
+            try { counts = CountsOf(ts, router, json); } catch (JsonException) { }
+            if (counts is { } h && router.Length > 0) { PutRouterHour(conn, tx, h, replace: true); return; }
+            // An hour that cannot be copied: from here on only router_1h has everything.
+            routerHoursDamaged = true;
+            Execute(conn, tx, "DELETE FROM router_hours WHERE router = '';");
+        }
+
+        /// <summary>
+        /// Whether router_hours is complete and in step. Call it before this run's first write: an older build that
+        /// ran in between always leaves its last write in the newest hour of router_1h, as a row router_hours lacks or
+        /// one with more minutes in it. When it is not in step it is emptied, for <see cref="FillRouterHours"/>.
+        /// </summary>
+        public bool CheckRouterHours()
+        {
+            WriteLock.Wait();
+            try
+            {
+                using var conn = Open();
+                using var tx = conn.BeginTransaction();
+                CreateRouterHours(conn, tx);
+                bool complete = CoveredFrom(conn, tx) != null && NewestRouterHoursMatch(conn, tx);
+                if (!complete) Execute(conn, tx, "DELETE FROM router_hours;");
+                tx.Commit();
+                routerHoursChecked = true;
+                return complete;
+            }
+            finally { WriteLock.Release(); }
+        }
+
+        private static long? CoveredFrom(SqliteConnection conn, SqliteTransaction tx)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = "SELECT ts FROM router_hours WHERE router = '';";
+            return cmd.ExecuteScalar() is long from ? from : null;
+        }
+
+        private static bool NewestRouterHoursMatch(SqliteConnection conn, SqliteTransaction tx)
+        {
+            var newest = new List<(long Ts, string Router, string Json)>();
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.Transaction = tx;
+                cmd.CommandText = "SELECT ts, router, payload FROM router_1h WHERE ts = (SELECT MAX(ts) FROM router_1h);";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read()) newest.Add((reader.GetInt64(0), reader.GetString(1), reader.GetString(2)));
+            }
+            foreach (var (ts, router, json) in newest)
+            {
+                LlmRouterHourCounts? counts;
+                try { counts = CountsOf(ts, router, json); } catch (JsonException) { return false; }
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                cmd.CommandText = "SELECT ts, router, up, degraded, down, nodata, probe_ok, probe_fail FROM router_hours WHERE router = $r AND ts = $ts;";
+                cmd.Parameters.AddWithValue("$r", router);
+                cmd.Parameters.AddWithValue("$ts", ts);
+                using var reader = cmd.ExecuteReader();
+                if (!reader.Read() || ReadCounts(reader) != counts) return false;
+            }
+            return newest.Count > 0;
+        }
+
+        private static LlmRouterHourCounts ReadCounts(SqliteDataReader r)
+            => new(r.GetInt64(0), r.GetString(1), r.GetInt32(2), r.GetInt32(3), r.GetInt32(4), r.GetInt32(5), r.GetInt64(6), r.GetInt64(7));
+
+        /// <summary>
+        /// Copies the counts of the last <see cref="RouterHoursDays"/> days into the emptied router_hours, a day at a
+        /// time. router_1h is read without the write lock, and a row <see cref="Write"/> has put there meanwhile is
+        /// newer and stays. Throws on a damaged hour; router_hours then stays unused.
+        /// </summary>
+        public void FillRouterHours(CancellationToken ct)
+        {
+            const long day = 86_400_000;
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            long from = LlmTiers.Align(now - RouterHoursDays * day, LlmTier.H1);
+            for (long start = from; ; start += day)
+            {
+                ct.ThrowIfCancellationRequested();
+                bool last = start + day > now;
+                var hours = new List<LlmRouterHourCounts>();
+                foreach (var (ts, router, json) in ReadRouterRows("router_1h", start, last ? long.MaxValue : start + day))
+                    if (router.Length > 0 && CountsOf(ts, router, json) is { } h) hours.Add(h);
+                if (hours.Count > 0 || last)
+                {
+                    WriteLock.Wait(ct);
+                    try
+                    {
+                        using var conn = Open();
+                        using var tx = conn.BeginTransaction();
+                        foreach (var h in hours) PutRouterHour(conn, tx, h, replace: false);
+                        if (last && !routerHoursDamaged) PutRouterHour(conn, tx, new LlmRouterHourCounts(from, "", 0, 0, 0, 0, 0, 0), replace: true);
+                        tx.Commit();
+                    }
+                    finally { WriteLock.Release(); }
+                }
+                if (last) return;
+            }
+        }
+
+        /// <summary>The counts of router_1h's hours in [from, to), each router's in time order, or null when
+        /// router_hours cannot answer: then read router_1h itself.</summary>
+        public List<LlmRouterHourCounts>? ReadRouterHours(long fromMs, long toMs, string? router = null)
+        {
+            if (!routerHoursChecked || routerHoursDamaged) return null;
+            try
+            {
+                using var conn = Open();
+                using var tx = conn.BeginTransaction(deferred: true);
+                if (CoveredFrom(conn, tx) is not { } covered || covered > fromMs) return null;
+                using var cmd = conn.CreateCommand();
+                cmd.Transaction = tx;
+                const string columns = "h.ts, h.router, h.up, h.degraded, h.down, h.nodata, h.probe_ok, h.probe_fail";
+                cmd.CommandText = router == null
+                    ? EachRouter + $"SELECT {columns} FROM r CROSS JOIN router_hours h WHERE h.router = r.router AND h.ts >= $from AND h.ts < $to;"
+                    : $"SELECT {columns} FROM router_hours h WHERE h.router = $r AND h.router > '' AND h.ts >= $from AND h.ts < $to ORDER BY h.ts;";
+                cmd.Parameters.AddWithValue("$from", fromMs);
+                cmd.Parameters.AddWithValue("$to", toMs);
+                if (router != null) cmd.Parameters.AddWithValue("$r", router);
+                var rows = new List<LlmRouterHourCounts>();
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read()) rows.Add(ReadCounts(reader));
+                return rows;
+            }
+            catch (SqliteException) { return null; }
         }
 
         // ── a one-time import's progress ──
@@ -485,6 +681,26 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             return rows;
         }
 
+        /// <summary>Calls and tokens of each router in [from, to), without decoding the rows' histograms.</summary>
+        public Dictionary<string, (long Calls, long Tokens)> ReadTraffic(LlmTier tier, long fromMs, long toMs)
+        {
+            var traffic = new Dictionary<string, (long Calls, long Tokens)>(StringComparer.OrdinalIgnoreCase);
+            using var conn = Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = $"SELECT router, payload FROM {LlmTiers.Table(tier)} WHERE ts >= $from AND ts < $to;";
+            cmd.Parameters.AddWithValue("$from", fromMs);
+            cmd.Parameters.AddWithValue("$to", toMs);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                string router = reader.GetString(0);
+                var (calls, tokens) = LlmAggregate.CallsAndTokens((byte[])reader.GetValue(1));
+                traffic.TryGetValue(router, out var t);
+                traffic[router] = (t.Calls + calls, t.Tokens + tokens);
+            }
+            return traffic;
+        }
+
         private static readonly Dictionary<string, string> FilterColumns = new(StringComparer.OrdinalIgnoreCase)
         {
             ["service"] = "service",
@@ -563,7 +779,89 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         /// <summary>The longest window a sort other than newest/oldest may cover: it reads every row in range.</summary>
         public const long MaxSortedWindowMs = 31L * 86_400_000;
 
+        /// <summary>What <see cref="LlmCallFilter.FailedOnly"/> asks. ix_calls_failed holds the rows it is true for, and SQLite uses that index only
+        /// for a query with the same condition.</summary>
+        private const string FailedCondition = "outcome NOT IN ('ok', 'cancelled')";
+
+        /// <summary>
+        /// Indexes for one lane's calls and for the failed ones, which are otherwise looked for among every call in the
+        /// window. The failed one also holds the columns that narrow failures down, so a lane's or router's few are found
+        /// in the index alone. They are not in the schema: on a long ledger they are built beside the running writer.
+        /// </summary>
+        private static readonly (string Name, string Sql)[] CallIndexes =
+        {
+            // The small one first.
+            ("ix_calls_failed", $"CREATE INDEX IF NOT EXISTS ix_calls_failed ON calls(ended_ms, id, service, lane, router) WHERE {FailedCondition};"),
+            ("ix_calls_lane", "CREATE INDEX IF NOT EXISTS ix_calls_lane ON calls(service, lane, ended_ms, id);"),
+        };
+
+        private static bool HasIndex(SqliteConnection conn, string name)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = $n;";
+            cmd.Parameters.AddWithValue("$n", name);
+            return cmd.ExecuteScalar() != null;
+        }
+
+        /// <summary>
+        /// Builds the <see cref="CallIndexes"/> that are missing. A build reads every call and nothing can be written
+        /// meanwhile, so the calls are first read without any lock, a few at a time: the build then finds them in the
+        /// system's file cache rather than on the disk. One that still takes longer than <paramref name="longestHold"/>
+        /// is undone and left for the next start, and the next one is still tried; the calls recorded meanwhile wait in
+        /// the queue. Returns each one tried, how long it kept writers waiting, and what stopped it if it was not built.
+        /// </summary>
+        public List<(string Index, TimeSpan Held, string? Error)> BuildCallIndexes(TimeSpan longestHold, CancellationToken ct)
+        {
+            var tried = new List<(string, TimeSpan, string?)>();
+            var missing = new List<(string Name, string Sql)>();
+            using (var conn = Open())
+                foreach (var index in CallIndexes)
+                    if (!HasIndex(conn, index.Name)) missing.Add(index);
+            if (missing.Count == 0) return tried;
+
+            for (object last = long.MinValue; last is long;)
+            {
+                ct.ThrowIfCancellationRequested();
+                using var conn = Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT MAX(id), SUM(LENGTH(outcome)) FROM (SELECT id, outcome FROM calls NOT INDEXED WHERE id > $last ORDER BY id LIMIT 5000);";
+                cmd.Parameters.AddWithValue("$last", last);
+                last = cmd.ExecuteScalar() ?? DBNull.Value;
+            }
+
+            foreach (var (name, sql) in missing)
+            {
+                WriteLock.Wait(ct);
+                try
+                {
+                    using var conn = Open();
+                    using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    limit.CancelAfter(longestHold);
+                    using var deadline = KliveRAG.KliveRAGDb.BindDeadline(conn, limit.Token);
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = sql;
+                    var held = System.Diagnostics.Stopwatch.StartNew();
+                    string? error = null;
+                    try { cmd.ExecuteNonQuery(); }
+                    catch (SqliteException ex) when (!ct.IsCancellationRequested) { error = ex.Message; }
+                    tried.Add((name, held.Elapsed, error));
+                }
+                finally { WriteLock.Release(); }
+            }
+            return tried;
+        }
+
         public List<LlmCallRecord> QueryCalls(LlmCallFilter f, out bool capped)
+        {
+            using var conn = Open();
+            using var cmd = CallsCommand(conn, f, out capped);
+            var result = new List<LlmCallRecord>();
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read()) result.Add(ReadCall(reader));
+            return result;
+        }
+
+        internal static SqliteCommand CallsCommand(SqliteConnection conn, LlmCallFilter f, out bool capped)
         {
             capped = false;
             string sort = (f.Sort ?? "newest").ToLowerInvariant();
@@ -575,8 +873,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 capped = true;
             }
 
-            using var conn = Open();
-            using var cmd = conn.CreateCommand();
+            var cmd = conn.CreateCommand();
             var where = new StringBuilder("ended_ms >= $from AND ended_ms < $to");
             cmd.Parameters.AddWithValue("$from", from);
             cmd.Parameters.AddWithValue("$to", to);
@@ -585,6 +882,18 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             else if (!string.IsNullOrWhiteSpace(f.Subject)) { index = "ix_calls_subject"; where.Append(" AND subject = $subject"); cmd.Parameters.AddWithValue("$subject", f.Subject); }
             else if (f.Services is { Length: 1 }) index = "ix_calls_service";
             else if (f.Routers is { Length: 1 }) index = "ix_calls_router";
+            if (index is not ("ix_calls_session" or "ix_calls_subject"))
+            {
+                // Every condition below still applies; these only decide which rows are looked at.
+                if (f.FailedOnly && HasIndex(conn, "ix_calls_failed")) index = "ix_calls_failed";
+                else if (f.Lanes is { Length: 1 } && f.Lanes[0]?.Split('/') is { Length: 2 } lane && HasIndex(conn, "ix_calls_lane"))
+                {
+                    index = "ix_calls_lane";
+                    where.Append(" AND service = $lservice AND lane = $llane");
+                    cmd.Parameters.AddWithValue("$lservice", lane[0]);
+                    cmd.Parameters.AddWithValue("$llane", lane[1]);
+                }
+            }
             if (!string.IsNullOrWhiteSpace(f.Session) && !string.IsNullOrWhiteSpace(f.Subject)) { where.Append(" AND subject = $subject"); cmd.Parameters.AddWithValue("$subject", f.Subject); }
 
             int n = 0;
@@ -601,7 +910,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             In("model", f.Models);
             In("outcome", f.Outcomes);
             In("kind", f.Kinds);
-            if (f.FailedOnly) where.Append(" AND outcome NOT IN ('ok', 'cancelled')");
+            if (f.FailedOnly) where.Append($" AND {FailedCondition}");
             if (f.FallbackOnly) where.Append($" AND (flags & {(int)LlmCallFlags.Fallback}) <> 0");
             if (f.ContentOnly) where.Append($" AND (flags & {(int)LlmCallFlags.ContentKept}) <> 0");
             if (f.MinTotalMs is > 0) { where.Append(" AND total_ms >= $min"); cmd.Parameters.AddWithValue("$min", f.MinTotalMs.Value); }
@@ -625,13 +934,11 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             // The service/router indexes lead with that column; give SQLite the equality so it can seek.
             if (index == "ix_calls_service") { where.Append(" AND service = $only"); cmd.Parameters.AddWithValue("$only", f.Services![0]); }
             if (index == "ix_calls_router") { where.Append(" AND router = $only"); cmd.Parameters.AddWithValue("$only", f.Routers![0]); }
-            cmd.CommandText = $"SELECT {CallColumns} FROM calls INDEXED BY {index} WHERE {where} ORDER BY {order} LIMIT $limit OFFSET $offset;";
+            string columns = f.WithAttemptLog ? CallColumns : CallColumns.Replace(", attempt_log", ", NULL");
+            cmd.CommandText = $"SELECT {columns} FROM calls INDEXED BY {index} WHERE {where} ORDER BY {order} LIMIT $limit OFFSET $offset;";
             cmd.Parameters.AddWithValue("$limit", Math.Clamp(f.Limit, 1, 1000));
             cmd.Parameters.AddWithValue("$offset", keyset ? 0 : Math.Clamp(f.Offset, 0, 100_000));
-            var result = new List<LlmCallRecord>();
-            using var reader = cmd.ExecuteReader();
-            while (reader.Read()) result.Add(ReadCall(reader));
-            return result;
+            return cmd;
         }
 
         public LlmCallRecord? GetCall(long id)
@@ -742,10 +1049,20 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             try
             {
                 using var conn = Open();
+                using var tx = conn.BeginTransaction();
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = $"DELETE FROM {table} WHERE {column} < $cut;";
+                cmd.Transaction = tx;
                 cmd.Parameters.AddWithValue("$cut", olderThanMs);
-                return cmd.ExecuteNonQuery();
+                if (table == "router_1h")
+                {
+                    CreateRouterHours(conn, tx);
+                    cmd.CommandText = $"DELETE FROM router_hours WHERE router IN ({EachRouter}SELECT router FROM r WHERE router IS NOT NULL) AND ts < $cut;";
+                    cmd.ExecuteNonQuery();
+                }
+                cmd.CommandText = $"DELETE FROM {table} WHERE {column} < $cut;";
+                int removed = cmd.ExecuteNonQuery();
+                tx.Commit();
+                return removed;
             }
             finally { WriteLock.Release(); }
         }
