@@ -39,6 +39,9 @@ public sealed class ModelContextRegistry
     public const int DefaultMaxOutputTokens = 4_096;
     public const int RouterMaxOutputTokens = 16_384;
     private static readonly TimeSpan CatalogTtl = TimeSpan.FromHours(6);
+    /// <summary>How long a limit stated in a refusal counts. It may have been a smaller deployment that stood in for an hour, or
+    /// have been raised since, and prompts planned below it never find out: once a day the next one is planned without it.</summary>
+    internal static readonly TimeSpan RefusalLife = TimeSpan.FromDays(1);
 
     /// <summary>One catalogue row (OpenRouter or a provider's own /models).</summary>
     public sealed record CatalogEntry(string Id, string? CanonicalSlug, int ContextWindowTokens, int? MaxOutputTokens);
@@ -49,6 +52,8 @@ public sealed class ModelContextRegistry
         /// <summary>The limit stated in a refusal (<see cref="RecordRefusal"/>). Apart from <see cref="StatedLimit"/>, so that
         /// with the switch off it is as if it had never been learned.</summary>
         public int? RefusalLimit { get; set; }
+        /// <summary>When it was last stated. It counts for <see cref="RefusalLife"/> from then.</summary>
+        public DateTime? RefusedAtUtc { get; set; }
         public long MaxOkPromptTokens { get; set; }
         public long? RefusedBytes { get; set; }
         public long MaxOkBytes { get; set; }
@@ -99,11 +104,11 @@ public sealed class ModelContextRegistry
                 && learned.TryGetValue(Key(provider, model), out var shared))
                 l = new Learned
                 {
-                    StatedLimit = l.StatedLimit, RefusalLimit = l.RefusalLimit, RefusedBytes = l.RefusedBytes ?? shared.RefusedBytes,
+                    StatedLimit = l.StatedLimit, RefusalLimit = l.RefusalLimit, RefusedAtUtc = l.RefusedAtUtc, RefusedBytes = l.RefusedBytes ?? shared.RefusedBytes,
                     MaxOkPromptTokens = Math.Max(l.MaxOkPromptTokens, shared.MaxOkPromptTokens), MaxOkBytes = Math.Max(l.MaxOkBytes, shared.MaxOkBytes),
                 };
         }
-        int? limit = limitsKey == null ? null : Smaller(l.StatedLimit, l.RefusalLimit);
+        int? limit = limitsKey == null ? null : Smaller(l.StatedLimit, RefusalNow(l));
 
         (int window, int? output, string source, string? matched) = (DefaultContextWindowTokens, null, "default", null);
 
@@ -185,22 +190,26 @@ public sealed class ModelContextRegistry
     }
 
     /// <summary>Learns the window a provider stated when it refused a prompt as too long. Used only by callers that resolve with
-    /// a limits key; the smallest one stated holds until a larger prompt succeeds.</summary>
+    /// a limits key; the smallest one stated holds until a larger prompt succeeds, or for <see cref="RefusalLife"/>. Only a
+    /// number the text calls the context's is taken: "maximum of 8192 tokens" may be an answer's limit, or a minute's.</summary>
     public int? RecordRefusal(string limitsKey, string model, string? errorMessage)
     {
-        if (ParseStatedLimit(errorMessage) is not { } stated) return null;
+        if (FirstCount(errorMessage, ContextPatterns) is not { } stated) return null;
         lock (sync)
         {
             var l = Get(limitsKey, model);
-            l.RefusalLimit = Smaller(l.RefusalLimit, stated);
+            if (RefusalNow(l) is not { } held || stated <= held) (l.RefusalLimit, l.RefusedAtUtc) = (stated, utcNow());
         }
         Save();
         return stated;
     }
 
+    private int? RefusalNow(Learned l) => l.RefusedAtUtc is { } at && utcNow() - at < RefusalLife ? l.RefusalLimit : null;
+
     private static int? Smaller(int? a, int? b) => a is > 0 && b is > 0 ? Math.Min(a.Value, b.Value) : a is > 0 ? a : b is > 0 ? b : null;
 
-    public void RecordSuccess(string provider, string model, long promptTokens, long requestBytes)
+    /// <param name="sentAs">The model the request named, which refusals are filed under, where the answer names another.</param>
+    public void RecordSuccess(string provider, string model, long promptTokens, long requestBytes, string? sentAs = null)
     {
         bool changed = false;
         lock (sync)
@@ -208,6 +217,7 @@ public sealed class ModelContextRegistry
             var l = Get(provider, model);
             if (promptTokens > l.MaxOkPromptTokens) { l.MaxOkPromptTokens = promptTokens; changed = true; }
             if (promptTokens > l.RefusalLimit) { l.RefusalLimit = null; changed = true; } // the limit has been raised since
+            if (sentAs != null && learned.TryGetValue(Key(provider, sentAs), out var sent) && promptTokens > sent.RefusalLimit) { sent.RefusalLimit = null; changed = true; }
             if (requestBytes > l.MaxOkBytes) { l.MaxOkBytes = requestBytes; changed = true; }
         }
         if (changed) Save();
@@ -233,15 +243,19 @@ public sealed class ModelContextRegistry
 
     // ── parsing & matching ───────────────────────────────────────────────────
 
+    private static readonly Regex UnnamedLimit = new(@"(?:max(?:imum)?|limit)\s+(?:of\s+)?([\d,_]+)\s+tokens", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static readonly Regex[] LimitPatterns =
     {
         new(@"maximum context length is\s+([\d,_]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled),
         new(@"context(?:\s+window)?\s+(?:length|size|limit)\s+(?:of|is)\s+([\d,_]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled),
-        new(@"(?:max(?:imum)?|limit)\s+(?:of\s+)?([\d,_]+)\s+tokens", RegexOptions.IgnoreCase | RegexOptions.Compiled),
+        UnnamedLimit,
         new(@"max_model_len\D{0,20}([\d,_]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled),
         // "Input length (617033) exceeds model's maximum context length (262144)." (AIRouter, 23 Dec 2026)
         new(@"maximum context length\s*\(\s*([\d,_]+)\s*\)", RegexOptions.IgnoreCase | RegexOptions.Compiled),
     };
+
+    private static readonly Regex[] ContextPatterns = LimitPatterns.Where(p => p != UnnamedLimit).ToArray();
 
     private static readonly Regex[] PromptPatterns =
     {

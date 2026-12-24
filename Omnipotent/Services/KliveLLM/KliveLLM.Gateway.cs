@@ -318,7 +318,7 @@ public partial class KliveLLM
                 return Fail(kind, resp.ErrorMessage, resp, sw.ElapsedMilliseconds);
             }
 
-            ContextRegistry.RecordSuccess(limitsKey, model, resp.PromptTokens, resp.RequestBytes);
+            ContextRegistry.RecordSuccess(limitsKey, model, resp.PromptTokens, resp.RequestBytes, resp.ModelSent);
 
             // A kept session that just answered with tool calls must carry matching tool results before the
             // next user turn (OpenAI-compatible APIs reject an assistant tool_call followed by a user message).

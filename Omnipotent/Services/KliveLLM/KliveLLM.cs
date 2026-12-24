@@ -4226,6 +4226,8 @@ namespace Omnipotent.Services.KliveLLM
             public long CallId { get; set; }
             /// <summary>The KliveLLM router that served the call (openrouter, airouter, an added router's id…).</summary>
             public string? RouterId { get; set; }
+            /// <summary>The model the request named; <see cref="Model"/> is the one the answer names.</summary>
+            public string? ModelSent { get; set; }
             public string? RouterName { get; set; }
             /// <summary>per_token, flat or free.</summary>
             public string? Billing { get; set; }

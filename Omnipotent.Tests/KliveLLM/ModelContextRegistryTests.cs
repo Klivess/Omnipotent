@@ -11,14 +11,15 @@ namespace Omnipotent.Tests.KliveLLM
             IReadOnlyList<ModelContextRegistry.CatalogEntry>? provider = null,
             Dictionary<string, int>? overrides = null,
             int? stated = null,
-            string? persist = null)
+            string? persist = null,
+            Func<DateTime>? utcNow = null)
         {
             return new ModelContextRegistry(
                 _ => Task.FromResult(openRouter),
                 (_, _) => Task.FromResult(provider),
                 (_, model) => overrides != null && overrides.TryGetValue(model, out int v) ? v : null,
                 p => p == "AIRouter" ? stated : null,
-                persist);
+                persist, utcNow);
         }
 
         private static readonly ModelContextRegistry.CatalogEntry[] OpenRouterCatalog =
@@ -201,6 +202,54 @@ namespace Omnipotent.Tests.KliveLLM
                 Assert.DoesNotContain("learned", other.Source);
             }
             finally { File.Delete(path); }
+        }
+
+        /// <summary>Prompts are planned below a stated limit, so none of them can disprove it: it lapses by itself.</summary>
+        [Fact]
+        public async Task ALimitFromARefusal_LapsesAfterADay_AlsoOverARestart_AndIsLearnedAgain()
+        {
+            string path = Path.Combine(Path.GetTempPath(), "model-limits-" + Guid.NewGuid().ToString("N") + ".json");
+            var now = new DateTime(2026, 12, 24, 12, 0, 0, DateTimeKind.Utc);
+            async Task<int> Window(ModelContextRegistry r) => (await r.ResolveAsync("AIRouter", "Qwen3.8", limitsKey: "airouter")).ContextWindowTokens;
+            try
+            {
+                var r = Registry(openRouter: LongAnswers, stated: 260_000, persist: path, utcNow: () => now);
+                r.RecordRefusal("airouter", "Qwen3.8", "This model's maximum context length is 32768 tokens.");
+                now = now.AddHours(20);
+                Assert.Equal(32_768, await Window(r));
+                r.RecordRefusal("airouter", "Qwen3.8", RequestedTooMuch); // a larger one does not make the smaller last longer
+                Assert.Equal(32_768, await Window(Registry(openRouter: LongAnswers, stated: 260_000, persist: path, utcNow: () => now)));
+
+                now = now.AddHours(5);
+                Assert.Equal(260_000, await Window(r));
+                Assert.Equal(260_000, await Window(Registry(openRouter: LongAnswers, stated: 260_000, persist: path, utcNow: () => now)));
+                r.RecordRefusal("airouter", "Qwen3.8", "This model's maximum context length is 131072 tokens.");
+                Assert.Equal(131_072, await Window(r)); // what is said now, not the smaller one that lapsed
+            }
+            finally { File.Delete(path); }
+        }
+
+        [Fact]
+        public async Task ALargerPromptThatWorked_ClearsTheLimit_WhateverTheAnswerCallsTheModel()
+        {
+            var r = Registry(openRouter: LongAnswers);
+            r.RecordRefusal("airouter", "Qwen3.8", "This model's maximum context length is 32768 tokens.");
+            r.RecordSuccess("airouter", "Qwen3.8-FP8", 30_000, 100_000, sentAs: "Qwen3.8");
+            Assert.Equal(32_768, (await r.ResolveAsync("AIRouter", "Qwen3.8", limitsKey: "airouter")).ContextWindowTokens);
+            r.RecordSuccess("airouter", "Qwen3.8-FP8", 90_000, 400_000, sentAs: "Qwen3.8");
+            Assert.Equal(1_000_000, (await r.ResolveAsync("AIRouter", "Qwen3.8", limitsKey: "airouter")).ContextWindowTokens);
+        }
+
+        [Theory]
+        [InlineData("too many tokens: maximum of 8192 tokens")]
+        [InlineData("max_tokens is too large: this model supports at most a maximum of 16384 tokens in its answer. Please reduce the length of the completion.")]
+        [InlineData("Too many tokens for one minute: limit of 30000 tokens per minute, requested 45000.")]
+        public async Task ANumberTheRefusalDoesNotCallTheContexts_IsNotTakenForIt(string message)
+        {
+            Assert.True(ModelContextRegistry.LooksLikeContextOverflow(message));
+            var r = Registry(openRouter: LongAnswers);
+            Assert.Null(r.RecordRefusal("airouter", "Qwen3.8", message));
+            Assert.Equal(1_000_000, (await r.ResolveAsync("AIRouter", "Qwen3.8", limitsKey: "airouter")).ContextWindowTokens);
         }
 
         [Fact]

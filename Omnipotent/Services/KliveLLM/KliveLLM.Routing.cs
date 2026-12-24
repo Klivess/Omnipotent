@@ -404,6 +404,7 @@ public partial class KliveLLM
     {
         response.CallId = record?.Id ?? trace.Id;
         response.RouterId = trace.Router;
+        response.ModelSent = trace.Model;
         response.RouterName = trace.RouterName;
         response.Billing = trace.Billing;
         response.FlatFee = trace.Billing != "per_token";
