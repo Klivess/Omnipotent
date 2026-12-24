@@ -341,6 +341,7 @@ namespace Omnipotent.Tests.Demiurge
             public int ScreenshotCalls;
             /// <summary>How long a picture takes.</summary>
             public TimeSpan ScreenshotDelay { get; init; }
+            public volatile bool WindowManager = true;
             public readonly List<string> InputEvents = new();
 
             public FakeDaemon()
@@ -351,13 +352,13 @@ namespace Omnipotent.Tests.Demiurge
                 _ = Task.Run(ServeAsync);
             }
 
-            internal static string HealthJson(bool auth, int width, int height) => JsonSerializer.Serialize(new
+            internal static string HealthJson(bool auth, int width, int height, bool windowManager = true) => JsonSerializer.Serialize(new
             {
                 ok = true, browserUp = false, service = "klive-computerd", protocol = 2, uptimeSeconds = 5,
                 screen = new { width, height },
                 components = new Dictionary<string, bool>
                 {
-                    ["display"] = true, ["xvfb"] = true, ["x11vnc"] = false, ["windowManager"] = true,
+                    ["display"] = true, ["xvfb"] = true, ["x11vnc"] = false, ["windowManager"] = windowManager,
                     ["panel"] = false, ["session"] = true, ["desktop"] = true, ["browserProcess"] = false, ["browserCdp"] = false,
                 },
                 browser = new { process = false, cdp = false, tabs = (int?)null, processCount = 0, watch = new { } },
@@ -386,7 +387,7 @@ namespace Omnipotent.Tests.Demiurge
                     string path = context.Request.Url?.AbsolutePath ?? "";
                     string body = "";
                     using (var reader = new StreamReader(context.Request.InputStream)) body = reader.ReadToEnd();
-                    if (path == "/health") { Reply(context, 200, HealthJson(AuthConfigured, Width, Height)); return; }
+                    if (path == "/health") { Reply(context, 200, HealthJson(AuthConfigured, Width, Height, WindowManager)); return; }
                     if (!AuthConfigured) { Reply(context, 403, "{\"error\":\"no-token-configured\"}"); return; }
                     switch (path)
                     {

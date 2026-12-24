@@ -207,6 +207,29 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Equal(1, daemon.ScreenshotCalls);
         }
 
+        // With a picture there, only the window manager was missing, and its repair waited for a second picture.
+        [Fact]
+        public async Task ADeadWindowManagerIsRepairedWithoutWaitingForAPictureNobodyNeeds()
+        {
+            await using var screen = await ComputerUseReliabilityTests.FakeRfbServer.StartAsync();
+            using var daemon = new ComputerDaemonTests.FakeDaemon { ScreenshotDelay = TimeSpan.FromSeconds(20), WindowManager = false };
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            TimeSpan? repaired = null;
+            daemon.OnExec = body =>
+            {
+                if (body.Contains("xfwm4 --compositor")) { repaired ??= watch.Elapsed; daemon.WindowManager = true; }
+                return (200, "{\"exitCode\":0,\"stdout\":\"\",\"stderr\":\"\"}");
+            };
+            Computer('a', "running", daemonPort: daemon.Port).VncHostPort = screen.Port;
+
+            var ready = await manager.EnsureDesktopReadyAsync(new Steward { StewardID = Steward }, "commander", StewardSettings.Defaults.DesktopImage);
+
+            Assert.True(ready.Ok, ready.Summary);
+            Assert.Equal("vnc", ready.Capabilities["frame-route"]);
+            Assert.NotNull(repaired);
+            Assert.InRange(repaired.Value.TotalSeconds, 7, 16); // 8 seconds after the picture came
+        }
+
         [Theory]
         // Seconds at which the first VNC attempt and the first picture of the control program fail, and the end of the watch.
         [InlineData(0, 27, true, 27)]

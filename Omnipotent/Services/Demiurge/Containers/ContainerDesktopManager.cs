@@ -980,8 +980,8 @@ namespace Omnipotent.Services.Demiurge.Containers
             public static readonly TimeSpan FirstPicture = TimeSpan.FromSeconds(30);
 
             /// <summary>Whether to stop watching. All times are since the watch began.</summary>
-            /// <param name="firstPicture">The control program just answered, the display is up, and the first
-            /// attempt at a picture over VNC or from the control program is still under way.</param>
+            /// <param name="firstPicture">The control program just answered, the display is up, no usable picture
+            /// has come yet, and the first attempt at one over VNC or from the control program is still under way.</param>
             public bool IsOver(TimeSpan now, TimeSpan lastAnswer, TimeSpan lastChange, bool answers, bool firstPicture) =>
                 now >= Limit || now - lastAnswer >= Silent
                 || answers && now - lastChange >= Unchanged && !(firstPicture && now < FirstPicture);
@@ -1089,7 +1089,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                     nextStateCheck = clock.Elapsed + TimeSpan.FromSeconds(15);
                     stopped = await orchestrator.StoppedStateAsync(record.ContainerID, ct);
                 }
-                bool firstPicture = controls && caps.GetValueOrDefault("display") == "up"
+                bool firstPicture = controls && caps["frame"] != "usable" && caps.GetValueOrDefault("display") == "up"
                     && (firstVnc is { IsCompleted: false } || firstShot is { IsCompleted: false });
                 if (stopped != null || watch.IsOver(clock.Elapsed, lastAnswer, lastChange, answers, firstPicture))
                 {
