@@ -179,6 +179,7 @@ namespace Omnipotent.Services.OmniBlox
                 await ServiceLog($"[OmniBlox] experience {playtest.UniverseId} is the playtest experience (OmniBlox_PlaytestSlot), so it is not used as an experience slot.", false);
             // Mutate in place: the Roblox client holds a closure over this object.
             var t = ctx.Settings;
+            bool switchedOn = s.Enabled && !t.Enabled;
             t.Enabled = s.Enabled;
             if (Interlocked.Read(ref settingWrites) == writesAtStart)
             {
@@ -199,6 +200,7 @@ namespace Omnipotent.Services.OmniBlox
             t.MaintenanceIntervalDays = s.MaintenanceIntervalDays;
             t.MaxOutputTokens = s.MaxOutputTokens;
             t.ModelContextTokens = s.ModelContextTokens;
+            if (switchedOn) ctx.SignalReady();
             try { ModelGate = await ctx.Llm.CheckAvailableAsync(CancellationToken.None); } catch { }
         }
 

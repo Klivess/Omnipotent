@@ -68,6 +68,21 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         public Func<string, Task> Alert { get; init; } = _ => Task.CompletedTask;
         public StudioSettings Settings { get; set; } = new();
 
+        private readonly SemaphoreSlim readyWork = new(0, 1);
+
+        /// <summary>
+        /// The owner did something that makes a game ready: the idle control loop looks now instead of at its next
+        /// round. Call it after the store's Mutate or Update has returned, never inside one. Several calls count as one.
+        /// </summary>
+        public void SignalReady()
+        {
+            try { readyWork.Release(); }
+            catch (SemaphoreFullException) { /* one is waiting to be seen already */ }
+        }
+
+        /// <summary>Takes a signal that is waiting, or waits up to <paramref name="limit"/> for one.</summary>
+        internal Task<bool> TakeReadyAsync(TimeSpan limit, CancellationToken ct) => readyWork.WaitAsync(limit, ct);
+
         private Playtests? playtests;
 
         /// <summary>The owner's playtests: builds of any revision, published to a private experience or downloaded for Studio.</summary>

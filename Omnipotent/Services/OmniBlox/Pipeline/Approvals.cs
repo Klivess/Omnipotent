@@ -120,6 +120,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 s.Touch(g, now);
                 s.AddEvent(EventLevel.Success, build ? "owner.signoff" : "owner.approved", build ? $"\"{g.DisplayTitle}\" r{g.Build.Revision} signed off." : $"Launch of \"{g.DisplayTitle}\" approved.", gameId, now);
             });
+            ctx.SignalReady();
         }
 
         /// <summary>
@@ -154,6 +155,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 if (orchestrator != null) orchestrator.Enter(gameId, GameStage.Build, "the owner asked for changes");
                 else ctx.Update(gameId, g => { g.Stage = GameStage.Build; g.StageEnteredUtc = now; });
             }
+            ctx.SignalReady();
         }
     }
 }
