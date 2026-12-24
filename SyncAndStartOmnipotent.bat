@@ -59,7 +59,7 @@ if errorlevel 1 goto fail_untouched
 set "STEP=check the working tree"
 git status --porcelain --untracked-files=no > "%STATE%\tree-changes.txt"
 if errorlevel 1 goto fail_untouched
-git status --porcelain --untracked-files=all -- Omnipotent OmnipotentProcessMonitor KliveLink ":(icase)Directory.Build.props" ":(icase)Directory.Build.targets" ":(icase)Directory.Packages.props" ":(icase)global.json" ":(icase)NuGet.config" >> "%STATE%\tree-changes.txt"
+git status --porcelain --untracked-files=all -- Omnipotent OmnipotentProcessMonitor ":(icase)Directory.Build.props" ":(icase)Directory.Build.targets" ":(icase)Directory.Packages.props" ":(icase)global.json" ":(icase)NuGet.config" >> "%STATE%\tree-changes.txt"
 if errorlevel 1 goto fail_untouched
 for %%F in ("%STATE%\tree-changes.txt") do if %%~zF GTR 0 goto refuse_tree
 
@@ -136,12 +136,6 @@ call :stage 6 "Publishing OmnipotentProcessMonitor"
 call :publish OmnipotentProcessMonitor "OmnipotentProcessMonitor/OmnipotentProcessMonitor.csproj --output serverBuild"
 if errorlevel 1 goto fail_build
 
-REM Publish KliveLink project
-set "STEP=dotnet publish KliveLink"
-call :stage 7 "Publishing KliveLink"
-call :publish KliveLink "KliveLink/KliveLink/KliveLink.csproj --output serverBuild -r win-x64 -c Release /p:PublishSingleFile=true /p:CopyOutputSymbolsToPublishDirectory=false --self-contained true"
-if errorlevel 1 goto fail_build
-
 set "STEP=done"
 set "DETAIL=pulled, built and restarted"
 call :write_status ok
@@ -186,7 +180,7 @@ set "GIT_CONFIG_KEY_1="
 set "GIT_CONFIG_VALUE_1="
 cd /d "%REPO%serverBuild"
 cls
-call :stage 8 "Starting the server"
+call :stage 7 "Starting the server"
 start OmnipotentProcessMonitor.exe
 
 :report
@@ -216,15 +210,15 @@ exit /b 0
 
 REM Everything below only draws, except :publish. Nothing here may decide how a deploy goes.
 
-REM Prints the overall bar: %1 is the stage now starting, so %1 - 1 of the 8 are behind it. 9 is the end.
+REM Prints the overall bar: %1 is the stage now starting, so %1 - 1 of the 7 are behind it. 8 is the end.
 :stage
 set "STAGE=%~1"
 setlocal EnableDelayedExpansion
-set /a DONE=STAGE-1, FILLED=DONE*3, LEFT=24-FILLED, PERCENT=DONE*100/8
+set /a DONE=STAGE-1, FILLED=DONE*3, LEFT=24-FILLED, PERCENT=DONE*100/7
 set "FULL=########################"
 set "NONE=------------------------"
-set "LABEL=Stage %STAGE% of 8: %~2"
-if %STAGE% GTR 8 set "LABEL=%~2"
+set "LABEL=Stage %STAGE% of 7: %~2"
+if %STAGE% GTR 7 set "LABEL=%~2"
 echo.
 echo [!FULL:~0,%FILLED%!!NONE:~0,%LEFT%!] !PERCENT!%%  !LABEL!
 exit /b 0
