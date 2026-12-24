@@ -55,6 +55,67 @@ namespace Omnipotent.Tests.Demiurge
         }
 
         /// <summary>
+        /// How long a viewer of a real computer looks at nothing, with a whole processor and with a tenth of one,
+        /// just woken and warm. Opt-in: set DEMIURGE_MEASURE_SCREENS=1.
+        /// </summary>
+        [Fact]
+        public async Task MeasureFirstPictures()
+        {
+            if (Environment.GetEnvironmentVariable("DEMIURGE_MEASURE_SCREENS") != "1") return;
+            string dir = Path.Combine(Path.GetTempPath(), "first-pictures", Guid.NewGuid().ToString("N"));
+            var registry = new ContainerRegistry(output.WriteLine, Path.Combine(dir, "registry.json"));
+            var orchestrator = new ContainerOrchestrator(registry, output.WriteLine, _ => StewardSettings.Defaults.DesktopImage, StewardContainerConfig.ResolveDockerUri());
+            var manager = new ContainerDesktopManager(registry, orchestrator, picturesDirectory: Path.Combine(dir, "screens"));
+            var steward = new Steward { StewardID = "measure-" + Guid.NewGuid().ToString("N")[..8], Name = "Measurement" };
+            using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(6));
+            async Task Watch(string id, string what)
+            {
+                await using var viewer = await ScreenStreamTests.Viewer.OpenAsync(manager.ScreenOf(id)!);
+                double? stored = null;
+                bool live = false;
+                while (true)
+                {
+                    var (note, picture) = await viewer.NextAsync();
+                    if (note is { } n) live = n.GetProperty("live").GetBoolean();
+                    else if (!live) stored = viewer.Open.Elapsed.TotalSeconds;
+                    else { output.WriteLine($"MEASURED {what}: stored {(stored is { } s ? $"{s:0.000}s" : "none")}, live {viewer.Open.Elapsed.TotalSeconds:0.00}s, {picture!.Length / 1024} KB"); break; }
+                }
+                while (true) // what a viewer waited for before: a picture over VNC
+                    try { await manager.ScreenOf(id)!.OverVncAsync(); output.WriteLine($"MEASURED {what}: over VNC {viewer.Open.Elapsed.TotalSeconds:0.00}s"); return; }
+                    catch when (!limit.IsCancellationRequested) { await Task.Delay(200, limit.Token); }
+            }
+            async Task Processors(string id, string count) =>
+                await ContainerDependencyBootstrapper.RunProcessAsync("docker.exe", new[] { "update", "--cpus", count, id }, TimeSpan.FromSeconds(20), limit.Token);
+            try
+            {
+                Assert.Null(await manager.TryBootstrapAsync(StewardSettings.Defaults.DesktopImage, limit.Token)); // no build beside the measurement
+                var ready = await manager.EnsureDesktopReadyAsync(steward, "a0", StewardSettings.Defaults.DesktopImage, limit.Token);
+                Assert.True(ready.Ok, ready.Summary);
+                var record = registry.ForSteward(steward.StewardID).Single();
+                string id = record.ContainerID;
+                await Watch(id, "first viewer ever");
+                await manager.TakePicturesAsync(limit.Token);
+                await Watch(id, "warm");
+                await Processors(id, "0.1");
+                await Watch(id, "warm, a tenth of a processor");
+                foreach (string count in new[] { "2", "0.3", "0.2" })
+                {
+                    await Processors(id, count);
+                    await orchestrator.SuspendContainerAsync(registry.ForSteward(steward.StewardID).Single(), limit.Token);
+                    await orchestrator.ResumeContainerAsync(registry.ForSteward(steward.StewardID).Single(), limit.Token);
+                    await Watch(id, $"just woken, {count} of a processor");
+                }
+            }
+            finally
+            {
+                foreach (var record in registry.ForSteward(steward.StewardID).ToList())
+                    try { await orchestrator.StopContainerAsync(record.ContainerID, CancellationToken.None); }
+                    catch (Exception ex) { output.WriteLine($"Could not remove {record.ContainerID}: {ex.Message}"); }
+                Directory.Delete(dir, true);
+            }
+        }
+
+        /// <summary>
         /// Breaks this machine's own Docker twice and watches the real recovery put it right: an engine that
         /// hangs for a minute must be left alone, and one whose programs were ended must come back with its
         /// computers. Opt-in: set DEMIURGE_BREAK_DOCKER=1, and only where nothing else uses Docker or WSL.

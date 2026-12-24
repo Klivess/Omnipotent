@@ -1,3 +1,4 @@
+using Omnipotent.Data_Handling;
 using System.Collections.Concurrent;
 using System.Runtime.Versioning;
 
@@ -35,6 +36,9 @@ namespace Omnipotent.Services.Demiurge.Containers
         private readonly SemaphoreSlim admissionGate = new(1, 1);
         // Klives watching or driving a desktop from the website counts as use.
         private readonly ConcurrentDictionary<string, DateTime> lastViewedUtc = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, ComputerScreen> screens = new(StringComparer.Ordinal);
+        private readonly LastPictures pictures;
+        private int takingPictures;
         private readonly string vncHost;
         private long daemonMemoryTotalBytes;
         private DateTime daemonMemorySampledUtc = DateTime.MinValue;
@@ -74,6 +78,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             this.log = log ?? (_ => { });
             this.vncHost = vncHost;
             registry = new ContainerRegistry(log);
+            pictures = new LastPictures(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeScreensDirectory), this.log);
             orchestrator = new ContainerOrchestrator(registry, log, imageForSteward, dockerUri, vncHost);
             orchestrator.BrowserStarted += (containerID, took, error) =>
             {
@@ -94,9 +99,11 @@ namespace Omnipotent.Services.Demiurge.Containers
         }
 
         /// <summary>Test seam: a manager over a given registry and orchestrator.</summary>
-        internal ContainerDesktopManager(ContainerRegistry registry, ContainerOrchestrator orchestrator, IDockerHost? host = null)
+        internal ContainerDesktopManager(ContainerRegistry registry, ContainerOrchestrator orchestrator, IDockerHost? host = null,
+            string? picturesDirectory = null)
         {
             log = _ => { };
+            pictures = new LastPictures(picturesDirectory, log);
             vncHost = "127.0.0.1";
             this.registry = registry;
             this.orchestrator = orchestrator;
@@ -283,6 +290,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             {
                 if (SupervisionStopped) return; // a timer callback already on its way when it was stopped
                 lastSupervisionUtc = DateTime.UtcNow;
+                _ = TakePicturesAsync(supervisionLifetime.Token); // needs no Docker, and nothing here waits for it
                 using var cts = CancellationTokenSource.CreateLinkedTokenSource(supervisionLifetime.Token);
                 cts.CancelAfter(TimeSpan.FromMinutes(15));
                 // Recovery runs by itself; this only makes sure one is under way when it is needed.
@@ -306,6 +314,39 @@ namespace Omnipotent.Services.Demiurge.Containers
             catch (OperationCanceledException) when (SupervisionStopped) { }
             catch (Exception ex) { log($"Desktop supervisor tick failed: {ex.Message}"); }
             finally { Interlocked.Exchange(ref supervising, 0); }
+        }
+
+        /// <summary>
+        /// Keeps a picture of every running computer that is at most about a minute old, for whoever opens it
+        /// next. Asked from the control program inside: about 30 KB and a few hundredths of a second, where a
+        /// picture over VNC moves 8 MB. A computer whose agent has just looked at its screen is left alone.
+        /// </summary>
+        internal async Task TakePicturesAsync(CancellationToken ct)
+        {
+            if (Interlocked.Exchange(ref takingPictures, 1) == 1) return;
+            try
+            {
+                await Task.WhenAll(registry.All().Where(r => !r.Lost && !r.Suspended).Select(async record =>
+                {
+                    if (pictures.Of(record.ContainerID) is { } last && DateTime.UtcNow - last.TakenAt < TimeSpan.FromSeconds(45)) return;
+                    if (await DaemonFor(record.ContainerID).CaptureJpegAsync(quality: 60, maxWidth: 1280, ct) is { } shot)
+                        pictures.Keep(record.ContainerID, shot.Jpeg);
+                }));
+                var existing = registry.All().Select(r => r.ContainerID).ToHashSet(StringComparer.Ordinal);
+                pictures.Save(existing);
+                foreach (string gone in screens.Keys.Where(id => !existing.Contains(id)).ToList()) screens.TryRemove(gone, out _);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            catch (Exception ex) { log($"Taking pictures of the computers failed: {ex.Message}"); }
+            finally { Interlocked.Exchange(ref takingPictures, 0); }
+        }
+
+        /// <summary>A computer's screen for the live view, or null for one that is unknown or retired.</summary>
+        internal IScreenSource? ScreenOf(string containerID)
+        {
+            if (registry.All().All(r => r.ContainerID != containerID || r.Lost)) return null;
+            return screens.GetOrAdd(containerID, id => new ComputerScreen(id, registry, pictures, GetTransport,
+                known => transports.TryGetValue(known, out var open) ? open : null, DaemonFor));
         }
 
         /// <summary>Builds a missing or outdated image without anything waiting for it. A build that failed
@@ -1234,7 +1275,8 @@ namespace Omnipotent.Services.Demiurge.Containers
                 browserServiceHostPort: record.BrowserServiceHostPort,
                 browserServiceHost: vncHost,
                 desktopWidth: record.Width,
-                desktopHeight: record.Height);
+                desktopHeight: record.Height,
+                pictureTaken: jpeg => pictures.Keep(record.ContainerID, jpeg));
         }
 
         /// <summary>The control daemon of a desktop, for health pages and repair actions.</summary>
@@ -1691,7 +1733,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             return bgra.LongLength >= checked((long)width * height * 4);
         }
 
-        /// <summary>The transport for a container by ID (for the live-view stream route), or null if unknown.</summary>
+        /// <summary>The transport for a container by ID, or null if unknown.</summary>
         public VncTransport? GetTransportByContainerID(string containerID)
         {
             var record = registry.All().FirstOrDefault(r => r.ContainerID == containerID && !r.Lost);

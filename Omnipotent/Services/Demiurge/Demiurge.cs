@@ -4703,10 +4703,10 @@ namespace Omnipotent.Services.Demiurge
         private async Task StreamContainerScreenAsync(WebSocket socket, NameValueCollection query)
         {
             string containerID = query["containerID"] ?? "";
-            var transport = Desktops?.GetTransportByContainerID(containerID);
-            if (transport == null)
+            string shortID = containerID.Length >= 12 ? containerID[..12] : containerID;
+            if (Desktops?.ScreenOf(containerID) is not { } screen)
             {
-                ServiceLog($"Demiurge: screen stream requested unknown or retired container {(containerID.Length > 12 ? containerID[..12] : containerID)}.");
+                ServiceLog($"Demiurge: screen stream requested unknown or retired container {shortID}.");
                 try { await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "unknown container", CancellationToken.None); } catch { }
                 return;
             }
@@ -4715,85 +4715,27 @@ namespace Omnipotent.Services.Demiurge
             // idle wall tiles (which keep the downscaled 1280px default).
             int quality = Math.Clamp(int.TryParse(query["quality"], out var q) ? q : 45, 10, 92);
             int maxWidth = Math.Clamp(int.TryParse(query["maxWidth"], out var mw) ? mw : 1280, 320, 3840);
-            int delayMs = Math.Max(33, 1000 / fps);
             // The overview wall streams every desktop at tile quality; only an interactive viewer
             // (Klives actually looking at one machine) keeps that desktop from idle suspension.
             bool interactiveViewer = quality > 45 || maxWidth > 1280;
-            string shortID = containerID.Length >= 12 ? containerID[..12] : containerID;
-            long lastVersion = -1;
-            byte[]? lastJpeg = null;
-            DateTime lastSentUtc = DateTime.MinValue;
-            bool sentFirstFrame = false;
-            string? lastCaptureError = null;
-            DateTime lastCaptureErrorLoggedUtc = DateTime.MinValue;
-            // A desktop that never produces a first frame (x11vnc still starting, or a container
-            // wedged in a restart loop) must not leave the viewer spinning on "Waiting for first
-            // frame…" forever. Give the first frame a bounded budget of retries; if it never
-            // arrives, close the socket so the client reconnects cleanly — a fresh connection
-            // re-resolves the container's live host port instead of holding a zombie stream open.
-            var firstFrameDeadline = DateTime.UtcNow + TimeSpan.FromSeconds(90);
+            var opened = System.Diagnostics.Stopwatch.StartNew();
+            bool first = true;
             try
             {
-                while (socket.State == WebSocketState.Open)
+                await new ScreenStream(screen, fps, quality, maxWidth, msg => ServiceLog($"Demiurge: computer {shortID} {msg}"))
                 {
-                    byte[] jpeg;
-                    try
+                    Sent = () =>
                     {
-                        // Bound each capture so a stalled handshake (docker-proxy up but x11vnc
-                        // silent) can't wedge the loop; the loop below just retries on timeout.
-                        using var captureCts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-                        var (bgra, w, h, version) = await transport.CaptureFrameWithVersionAsync(captureCts.Token);
-                        if (lastCaptureError != null)
-                        {
-                            ServiceLog($"Demiurge: container {shortID} live-view capture recovered after: {lastCaptureError}");
-                            lastCaptureError = null;
-                        }
-                        bool heartbeatDue = DateTime.UtcNow - lastSentUtc >= TimeSpan.FromSeconds(2);
-                        if (version == lastVersion && lastJpeg != null && !heartbeatDue)
-                        {
-                            await Task.Delay(delayMs);
-                            continue;
-                        }
-                        jpeg = version == lastVersion && lastJpeg != null
-                            ? lastJpeg
-                            : VncFrameEncoder.EncodeJpeg(bgra, w, h, maxWidth, quality);
-                        lastVersion = version;
-                        lastJpeg = jpeg;
-                    }
-                    catch (Exception ex)
-                    {
-                        lastCaptureError = $"{ex.GetType().Name}: {ex.Message}";
-                        if (DateTime.UtcNow - lastCaptureErrorLoggedUtc >= TimeSpan.FromSeconds(10))
-                        {
-                            ServiceLog($"Demiurge: container {shortID} live-view capture failed: {lastCaptureError}");
-                            lastCaptureErrorLoggedUtc = DateTime.UtcNow;
-                        }
-                        if (!sentFirstFrame && DateTime.UtcNow > firstFrameDeadline)
-                        {
-                            ServiceLog($"Demiurge: container {shortID} produced no first frame within the live-view warm-up window — closing so the viewer reconnects.");
-                            break;
-                        }
-                        await Task.Delay(delayMs);
-                        continue;
-                    }
-                    await socket.SendAsync(new ArraySegment<byte>(jpeg), WebSocketMessageType.Binary, true, CancellationToken.None);
-                    if (interactiveViewer) Desktops?.MarkViewed(containerID);
-                    if (!sentFirstFrame)
-                    {
-                        sentFirstFrame = true;
-                        ServiceLog($"Demiurge: container {shortID} live view delivered its first frame.");
-                    }
-                    lastSentUtc = DateTime.UtcNow;
-                    await Task.Delay(delayMs);
-                }
+                        if (interactiveViewer) Desktops?.MarkViewed(containerID);
+                        // The stored picture is there at once; this is how long the live one took.
+                        if (first) ServiceLog($"Demiurge: computer {shortID} live view had its first live picture after {opened.Elapsed.TotalSeconds:0.0}s.");
+                        first = false;
+                    },
+                }.RunAsync(socket);
             }
             catch (Exception ex)
             {
-                ServiceLog($"Demiurge: container {shortID} live-view socket ended: {ex.GetType().Name}: {ex.Message}");
-            }
-            finally
-            {
-                try { if (socket.State == WebSocketState.Open) await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None); } catch { }
+                ServiceLog($"Demiurge: computer {shortID} live view ended: {ex.GetType().Name}: {ex.Message}");
             }
         }
 
