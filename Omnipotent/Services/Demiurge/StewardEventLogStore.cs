@@ -91,7 +91,7 @@ namespace Omnipotent.Services.Demiurge
             if (events.Any(e => e.StewardID != stewardID))
                 throw new ArgumentException("events appended together must belong to one Steward");
             using var step = StewardToolCallWatch.During("event append");
-            using (LockFor(stewardID).Enter())
+            using (LockFor(stewardID).Enter(nameof(Append)))
             {
                 long next = GetLastSequenceLocked(stewardID);
                 // This is the Steward's source of truth, including side-effecting tool-call/result

@@ -7,6 +7,8 @@ using Omnipotent.Services.Demiurge.Stimulus;
 namespace Omnipotent.Tests.Demiurge
 {
     /// <summary>A timer is never judged, and of its waiting firings only the newest is delivered.</summary>
+    // A replay takes up the waiting files of every queue, so tests that use queues must take turns.
+    [Collection("DemiurgeSerial")]
     public sealed class StewardTimerQueueTests
     {
         private readonly string steward = "test_" + Guid.NewGuid().ToString("N");
