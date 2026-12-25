@@ -6,6 +6,8 @@ using Omnipotent.Services.OmniTumblr.Api;
 using Omnipotent.Services.OmniTumblr.Engine;
 using Omnipotent.Services.OmniTumblr.Models;
 using System.Net;
+using System.Collections.Concurrent;
+using System.Threading;
 using static Omnipotent.Profiles.KMProfileManager;
 using KliveApi = Omnipotent.Services.KliveAPI.KliveAPI;
 using UserRequest = Omnipotent.Services.KliveAPI.KliveAPI.UserRequest;
@@ -46,6 +48,33 @@ namespace Omnipotent.Services.OmniTumblr
 
         private static RouteException Bad(string message) => new(HttpStatusCode.BadRequest, message);
         private static RouteException NotFound(string message) => new(HttpStatusCode.NotFound, message);
+        // Analytics re-aggregates the whole insight window inside the store lock on every call
+        // (GET /omnitumblr/analytics measured slow cold: 11.8s, 2026-12-25 harness). The view is
+        // pure and the data is append-only, so a short-TTL memo of the rendered payload is safe:
+        // worst case a viewer sees data up to 30s stale. Same pattern as KliveLLMRoutes' overview memo.
+        private static readonly ConcurrentDictionary<string, (DateTime ExpiresUtc, object Value)> AnalyticsMemo = new(StringComparer.Ordinal);
+        private static readonly SemaphoreSlim AnalyticsMemoGate = new(Math.Max(1, Environment.ProcessorCount));
+
+        private static async Task<T> Memoised<T>(string key, Func<T> build) where T : class
+        {
+            if (AnalyticsMemo.TryGetValue(key, out var hit) && hit.ExpiresUtc > DateTime.UtcNow) return (T)hit.Value;
+            await AnalyticsMemoGate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                if (AnalyticsMemo.TryGetValue(key, out hit) && hit.ExpiresUtc > DateTime.UtcNow) return (T)hit.Value;
+                var value = build();
+                if (AnalyticsMemo.Count > 32)
+                {
+                    var now = DateTime.UtcNow;
+                    foreach (var k in AnalyticsMemo.Keys.Where(k => AnalyticsMemo[k].ExpiresUtc <= now).ToList())
+                        AnalyticsMemo.TryRemove(k, out _);
+                }
+                AnalyticsMemo[key] = (DateTime.UtcNow.AddSeconds(30), value);
+                return value;
+            }
+            finally { AnalyticsMemoGate.Release(); }
+        }
+
         private static RouteException Conflict(string message) => new(HttpStatusCode.Conflict, message);
 
         // ─────────────────────────────── Registration ───────────────────────────────
@@ -468,11 +497,11 @@ namespace Omnipotent.Services.OmniTumblr
             string? blogId = Query(req, "blogId");
             int days = int.TryParse(Query(req, "days"), out var d) ? Math.Clamp(d, 1, 730) : 30;
             DateTime now = DateTime.UtcNow;
-            var dto = Store.Read(s =>
+            var dto = await Memoised("omnitumblr:analytics:" + (blogId ?? "*") + ":" + days, () => Store.Read(s =>
             {
                 if (blogId != null && s.Blog(blogId) == null) throw NotFound("No such blog.");
                 return OmniTumblrViews.Analytics(s, blogId, days, now);
-            });
+            }));
             await Respond(req, dto);
         }
 
