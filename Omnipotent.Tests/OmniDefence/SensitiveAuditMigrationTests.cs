@@ -170,7 +170,7 @@ public sealed class SensitiveAuditMigrationTests
     }
 
     [Fact]
-    public void SnapshotCleanup_RemovesLegacyGeneratedFilesAndKeepsCurrentAndUnrelatedFiles()
+    public void SnapshotCleanup_RemovesEveryGeneratedFile_AndKeepsUnrelatedFiles()
     {
         string directory = Path.Combine(Path.GetTempPath(), "snapshot-security-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(directory);
@@ -186,7 +186,7 @@ public sealed class SensitiveAuditMigrationTests
 
             Assert.False(File.Exists(Path.Combine(directory, "requests-old.json")));
             Assert.False(File.Exists(Path.Combine(directory, "ip-old.json.random.tmp")));
-            Assert.True(File.Exists(Path.Combine(directory, "requests-current.json")));
+            Assert.False(File.Exists(Path.Combine(directory, "requests-current.json")));
             Assert.Equal("preserve", File.ReadAllText(Path.Combine(directory, "unrelated.json")));
         }
         finally { Directory.Delete(directory, recursive: true); }

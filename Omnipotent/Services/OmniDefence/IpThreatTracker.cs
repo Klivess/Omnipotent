@@ -275,7 +275,7 @@ namespace Omnipotent.Services.OmniDefence
         private OmniDefenceGateSnapshot.Entry? Preloaded(string ip) =>
             !loaded && preloadedGate is { } early && early.TryGetValue(NetworkKey(ip), out var entry) ? entry : null;
 
-        /// <summary>Audit-row ids covered by one read of a profile-link pass, so no read holds a read slot for long.</summary>
+        /// <summary>Audit-row ids covered by one read of a profile-link pass, so no read holds the background read slot for long.</summary>
         internal const int ProfileLinkSpan = 5_000;
 
         /// <summary>What one pass covered: audit rows with ids in (FromId, ThroughId], and how many of them carried a profile.</summary>

@@ -32,6 +32,11 @@ namespace Omnipotent.Services.OmniDefence
         private readonly SemaphoreSlim readGate = new(ReadPoolSize, ReadPoolSize);
         private readonly string readConnectionString;
 
+        // Long reads nobody is waiting for take turns on one slot of their own. At a start the
+        // overview's count of the week and the fingerprint loading used to hold both slots above for
+        // minutes, and every read for a person was refused or queued behind them.
+        private readonly SemaphoreSlim backgroundReadGate = new(1, 1);
+
         public OmniDefenceStore(string dbPath)
         {
             this.dbPath = dbPath;
@@ -251,6 +256,13 @@ namespace Omnipotent.Services.OmniDefence
                 );",
                 "CREATE INDEX IF NOT EXISTS ix_fpd_ip ON fp_devices(ip);",
 
+                // The overview's running counts between starts (OmniDefenceOverviewCounts). Not in
+                // od_settings: every start reads all of that table before the routes open.
+                @"CREATE TABLE IF NOT EXISTS overview_counts (
+                    key TEXT PRIMARY KEY,
+                    value TEXT
+                );",
+
                 // Durable OmniDefence settings (key/value, JSON values).
                 @"CREATE TABLE IF NOT EXISTS od_settings (
                     key TEXT PRIMARY KEY,
@@ -402,6 +414,8 @@ namespace Omnipotent.Services.OmniDefence
                 for (int index = 0; index < redactIds.Count; index++)
                     update.Parameters.AddWithValue(parameterNames[index], redactIds[index]);
                 await update.ExecuteNonQueryAsync();
+                // The overview counts origins by client_page, which these rows have just lost.
+                await ForgetSavedOverviewCountsAsync(Connection, transaction);
                 await transaction.CommitAsync();
                 changed = true;
             }
@@ -449,6 +463,7 @@ namespace Omnipotent.Services.OmniDefence
                 try { await upkeepLoop; } catch { }
             }
             try { await FlushRequestsAsync(); } catch { }
+            try { await OverviewCounts.SaveOnStopAsync(); } catch { }
         }
 
         private async Task EnsureColumnAsync(string table, string column, string type)
@@ -517,6 +532,26 @@ namespace Omnipotent.Services.OmniDefence
             }
         }
 
+        /// <summary>
+        /// <see cref="WithReadAsync"/> for long reads nobody waits for: one at a time, on a slot of
+        /// their own. Never call either from inside the other. <paramref name="cancellationToken"/>
+        /// ends the wait for the slot, not the read.
+        /// </summary>
+        internal async Task<T> WithBackgroundReadAsync<T>(Func<SqliteConnection, Task<T>> work, CancellationToken cancellationToken = default)
+        {
+            await backgroundReadGate.WaitAsync(cancellationToken);
+            try
+            {
+                using var conn = new SqliteConnection(readConnectionString);
+                await conn.OpenAsync();
+                return await work(conn);
+            }
+            finally
+            {
+                backgroundReadGate.Release();
+            }
+        }
+
         private long readPoolTimeouts;
 
         /// <summary>Snapshot reads refused because every read slot stayed busy past the deadline.</summary>
@@ -532,7 +567,7 @@ namespace Omnipotent.Services.OmniDefence
             if (!await readGate.WaitAsync(TimeSpan.FromSeconds(2), cancellationToken))
             {
                 Interlocked.Increment(ref readPoolTimeouts);
-                throw new TimeoutException("OmniDefence read pool is busy.");
+                throw new OmniDefenceReadPoolBusyException();
             }
             try
             {
@@ -783,7 +818,7 @@ namespace Omnipotent.Services.OmniDefence
             {
                 ct.ThrowIfCancellationRequested();
                 long upTo = Math.Min(after + UpkeepBatch, through);
-                var changed = await WithReadAsync(async conn =>
+                var changed = await WithBackgroundReadAsync(async conn =>
                 {
                     using var cmd = conn.CreateCommand();
                     cmd.CommandText = "SELECT id, query FROM requests WHERE id > $a AND id <= $b AND query IS NOT NULL AND query <> ''";
@@ -799,7 +834,7 @@ namespace Omnipotent.Services.OmniDefence
                         if (redacted != null && !string.Equals(redacted, query, StringComparison.Ordinal)) list.Add((rdr.GetInt64(0), redacted));
                     }
                     return list;
-                });
+                }, ct);
                 if (changed.Count > 0)
                 {
                     await WithLockAsync(async conn =>
@@ -853,7 +888,7 @@ namespace Omnipotent.Services.OmniDefence
             {
                 ct.ThrowIfCancellationRequested();
                 long upTo = Math.Min(after + BodyScrubBatch, through);
-                var changed = await WithReadAsync(async conn =>
+                var changed = await WithBackgroundReadAsync(async conn =>
                 {
                     using var cmd = conn.CreateCommand();
                     cmd.CommandText = @"SELECT id, route, body_text, body_hash FROM requests
@@ -870,7 +905,7 @@ namespace Omnipotent.Services.OmniDefence
                         if (redacted && (kept != body || hash != null)) list.Add((rdr.GetInt64(0), kept));
                     }
                     return list;
-                });
+                }, ct);
                 if (changed.Count > 0)
                 {
                     await WithLockAsync(async conn =>
@@ -936,9 +971,18 @@ namespace Omnipotent.Services.OmniDefence
 
         /// <summary>
         /// Moves when request rows are deleted: odd while a delete pass runs, even between passes (one runs
-        /// at a time). The overview's running counts are good only for the value they were counted under.
+        /// at a time). The overview's running counts are good only for the value they were counted under, or where <see cref="RequestLogDeletedBefore"/>
+        /// shows that no deleted row was in their windows.
         /// </summary>
         internal long RequestLogDeletes => Interlocked.Read(ref requestLogDeletes);
+
+        private long requestLogDeletedBefore = long.MinValue;
+
+        /// <summary>
+        /// Since this store opened, only rows with a utc_ts below this have been deleted. Set before a
+        /// pass deletes its first row, so whoever can see a deleted row missing can see this too.
+        /// </summary>
+        internal long RequestLogDeletedBefore => Interlocked.Read(ref requestLogDeletedBefore);
 
         /// <summary>The overview's windowed counts, carried from build to build.</summary>
         internal OmniDefenceOverviewCounts OverviewCounts { get; }
@@ -948,28 +992,65 @@ namespace Omnipotent.Services.OmniDefence
             long boundary = await LastIdBeforeAsync(cutoff);
             long after = await ScalarLongAsync("SELECT COALESCE(MIN(id), 0) FROM requests", new()) - 1;
             if (after >= boundary) return;
+            // One pass runs at a time, so nothing else writes this in between.
+            if (cutoff > RequestLogDeletedBefore) Interlocked.Exchange(ref requestLogDeletedBefore, cutoff);
             Interlocked.Increment(ref requestLogDeletes);
             try
             {
+                bool first = true;
                 while (after < boundary)
                 {
                     ct.ThrowIfCancellationRequested();
                     long upTo = Math.Min(after + UpkeepBatch, boundary);
                     await WithLockAsync(async conn =>
                     {
+                        using var transaction = (SqliteTransaction)await conn.BeginTransactionAsync(ct);
+                        // Gone before, or with, the first row: a start must never carry on from counts
+                        // that still hold rows this pass took.
+                        if (first) await ForgetSavedOverviewCountsAsync(conn, transaction);
                         using var cmd = conn.CreateCommand();
+                        cmd.Transaction = transaction;
                         cmd.CommandText = "DELETE FROM requests WHERE id > $a AND id <= $b AND utc_ts < $cut";
                         cmd.Parameters.AddWithValue("$a", after);
                         cmd.Parameters.AddWithValue("$b", upTo);
                         cmd.Parameters.AddWithValue("$cut", cutoff);
                         await cmd.ExecuteNonQueryAsync(ct);
+                        await transaction.CommitAsync(ct);
                     });
+                    first = false;
                     after = upTo;
                     await Task.Delay(UpkeepYield, ct);
                 }
             }
             finally { Interlocked.Increment(ref requestLogDeletes); }
         }
+
+        private const string SavedOverviewCountsKey = "running_v1";
+        internal const string SavedOverviewCountsSql = "SELECT value FROM overview_counts WHERE key = '" + SavedOverviewCountsKey + "'";
+
+        private static async Task ForgetSavedOverviewCountsAsync(SqliteConnection conn, SqliteTransaction transaction)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = transaction;
+            cmd.CommandText = "DELETE FROM overview_counts";
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        /// <summary>
+        /// Saves the overview's running counts, unless a delete pass has begun since they were made
+        /// (<paramref name="deletes"/>). Checked under the write lock: a pass moves the counter before it
+        /// takes the lock for its first rows, so either it is seen here or it removes this copy.
+        /// </summary>
+        internal Task<bool> SaveOverviewCountsAsync(string text, long deletes) => WithLockAsync(async conn =>
+        {
+            if (deletes % 2 != 0 || RequestLogDeletes != deletes) return false;
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "INSERT INTO overview_counts (key, value) VALUES ($k,$v) ON CONFLICT(key) DO UPDATE SET value=excluded.value";
+            cmd.Parameters.AddWithValue("$k", SavedOverviewCountsKey);
+            cmd.Parameters.AddWithValue("$v", text);
+            await cmd.ExecuteNonQueryAsync();
+            return true;
+        });
 
         // ---------- Overview totals ----------
         // The overview's all-time counters, carried forward from a rowid watermark. It used to recount
@@ -1418,7 +1499,7 @@ namespace Omnipotent.Services.OmniDefence
             await transaction.CommitAsync();
         });
 
-        public Task<List<FingerprintRow>> LoadFingerprintsAsync() => WithReadAsync(async conn =>
+        public Task<List<FingerprintRow>> LoadFingerprintsAsync() => WithBackgroundReadAsync(async conn =>
         {
             using var cmd = conn.CreateCommand();
             cmd.CommandText = "SELECT ip, updated_utc, class, confidence, json FROM ip_fingerprints";
@@ -1460,7 +1541,7 @@ namespace Omnipotent.Services.OmniDefence
         public Task<long> MaxRequestIdAsync() => ScalarLongAsync("SELECT COALESCE(MAX(id),0) FROM requests", new());
 
         /// <summary>One chunk of audit rows in id order (fingerprint backfill). Each chunk is its own read.</summary>
-        public Task<List<AuditRowForBackfill>> ReadRequestChunkAsync(long afterId, int limit) => WithReadAsync(async conn =>
+        public Task<List<AuditRowForBackfill>> ReadRequestChunkAsync(long afterId, int limit) => WithBackgroundReadAsync(async conn =>
         {
             using var cmd = conn.CreateCommand();
             cmd.CommandText = @"SELECT id, utc_ts, ip, method, route, query, status_code, user_agent, request_origin, profile_id, profile_rank, matched_route, deny_reason, headers_json
@@ -1517,7 +1598,7 @@ namespace Omnipotent.Services.OmniDefence
         public sealed record ProfileLinkRow(long Id, string Ip, string ProfileId, string? ProfileName, int? ProfileRank, long UtcTs);
 
         /// <summary>Audit rows that carry a profile, ids in (afterId, throughId], in id order. One bounded read.</summary>
-        public Task<List<ProfileLinkRow>> ReadProfileLinkRowsAsync(long afterId, long throughId) => WithReadAsync(async conn =>
+        public Task<List<ProfileLinkRow>> ReadProfileLinkRowsAsync(long afterId, long throughId) => WithBackgroundReadAsync(async conn =>
         {
             using var cmd = conn.CreateCommand();
             cmd.CommandText = ProfileLinkRowsSql;
@@ -1552,7 +1633,7 @@ namespace Omnipotent.Services.OmniDefence
             await cmd.ExecuteNonQueryAsync();
         });
 
-        public Task<List<(string Ip, string Provider, long FetchedUtc, string? Json)>> LoadIntelAsync(long minFetchedUtc) => WithReadAsync(async conn =>
+        public Task<List<(string Ip, string Provider, long FetchedUtc, string? Json)>> LoadIntelAsync(long minFetchedUtc) => WithBackgroundReadAsync(async conn =>
         {
             using var cmd = conn.CreateCommand();
             cmd.CommandText = "SELECT ip, provider, fetched_utc, json FROM ip_intel WHERE fetched_utc >= $min";
@@ -1568,11 +1649,16 @@ namespace Omnipotent.Services.OmniDefence
 
         // ---------- Beacon devices ----------
 
+        /// <summary>
+        /// Counts a beacon and keeps the latest one. Two beacons of a device can be written in the other
+        /// order than they arrived: the earlier one is counted, but never moves the row back.
+        /// </summary>
         public Task UpsertDeviceAsync(string deviceId, string ip, long seenUtc, string? beaconJson) => WithLockAsync(async conn =>
         {
             using var cmd = conn.CreateCommand();
             cmd.CommandText = @"INSERT INTO fp_devices (device_id, ip, first_seen, last_seen, beacons, beacon_json) VALUES ($d,$ip,$t,$t,1,$j)
-                ON CONFLICT(device_id, ip) DO UPDATE SET last_seen=excluded.last_seen, beacons=fp_devices.beacons+1, beacon_json=excluded.beacon_json";
+                ON CONFLICT(device_id, ip) DO UPDATE SET last_seen=MAX(fp_devices.last_seen, excluded.last_seen), beacons=fp_devices.beacons+1,
+                    beacon_json=CASE WHEN excluded.last_seen >= fp_devices.last_seen THEN excluded.beacon_json ELSE fp_devices.beacon_json END";
             cmd.Parameters.AddWithValue("$d", deviceId);
             cmd.Parameters.AddWithValue("$ip", ip);
             cmd.Parameters.AddWithValue("$t", seenUtc);
@@ -1629,8 +1715,116 @@ namespace Omnipotent.Services.OmniDefence
         /// <summary>What one read cost: waiting for a read slot, opening a connection, reading; the rows and the database pages read.</summary>
         public sealed record ReadCost(long SlotWaitMs, long OpenMs, long ReadMs, long Rows, int PagesRead)
         {
+            /// <summary>Readers that shared the table, and how long the slowest took; 1 reader is the whole read.</summary>
+            public int Readers { get; init; } = 1;
+            public long SlowestReaderMs { get; init; }
+
             public override string ToString() =>
-                $"{Rows:N0} rows, {PagesRead:N0} pages read in {ReadMs:N0} ms; {SlotWaitMs:N0} ms waiting for a read slot, {OpenMs:N0} ms opening";
+                $"{Rows:N0} rows, {PagesRead:N0} pages read in {ReadMs:N0} ms; {SlotWaitMs:N0} ms waiting for a read slot, {OpenMs:N0} ms opening"
+                + (Readers > 1 ? $"; {Readers} readers side by side, the slowest {SlowestReaderMs:N0} ms" : "");
+        }
+
+        /// <summary>
+        /// Whether start-up reads a large ip_records table in several ranges at once (setting
+        /// OmniDefence_ParallelRecordLoad). Off: one statement on one connection, as before.
+        /// </summary>
+        internal bool ParallelRecordLoad { get; set; } = true;
+        /// <summary>The spread of row ids from which it is worth sharing the table between readers.</summary>
+        internal int ParallelRecordLoadFrom { get; set; } = 1000;
+        private const int RecordReaders = 8;
+
+        private sealed record RecordRange(List<IpRecord> Records, int Pages, long ReadMs);
+
+        /// <summary>
+        /// The table read by several readers, each its own part of the row ids, joined in the order one
+        /// read gives. One reader has one page on order at a time, and on a busy disk each waited its turn
+        /// behind other programs: 458 pages took 399 s on 25 Dec 2026, with every /omnidefence route shut.
+        /// Outside the read slots, because only start-up does this, before the routes open.
+        ///
+        /// Complete or failed, never partial: blocking and scoring stand on these records. The parts need
+        /// no common view of the table: an update keeps its row id, so no row moves between them, and the
+        /// first and last have no outer end. Null: too small to share.
+        /// </summary>
+        private async Task<(List<IpRecord> Records, ReadCost Cost)?> LoadIpRecordsSideBySideAsync()
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            long lowest, highest;
+            using (var conn = new SqliteConnection(readConnectionString))
+            {
+                await conn.OpenAsync();
+                using var cmd = conn.CreateCommand();
+                // Two selects: MIN and MAX in one would walk the table.
+                cmd.CommandText = "SELECT (SELECT MIN(rowid) FROM ip_records), (SELECT MAX(rowid) FROM ip_records)";
+                using var rdr = await cmd.ExecuteReaderAsync();
+                if (!await rdr.ReadAsync() || rdr.IsDBNull(0) || rdr.IsDBNull(1)) return null;
+                lowest = rdr.GetInt64(0);
+                highest = rdr.GetInt64(1);
+            }
+            long spread = highest - lowest;
+            if (spread < Math.Max(RecordReaders, ParallelRecordLoadFrom)) return null;
+            long opened = clock.ElapsedMilliseconds;
+
+            using var stop = new CancellationTokenSource();
+            Exception? failure = null;
+            long StartOf(int part) => lowest + spread / RecordReaders * part;
+            var readers = new Task<RecordRange?>[RecordReaders];
+            for (int i = 0; i < RecordReaders; i++)
+            {
+                int part = i;
+                // A thread each: SQLite blocks its thread while it reads, and eight pool threads held
+                // for minutes would hold up everything else that is starting.
+                readers[i] = Task.Factory.StartNew<RecordRange?>(() =>
+                {
+                    try
+                    {
+                        return ReadIpRecordRange(part == 0 ? null : StartOf(part), part == RecordReaders - 1 ? null : StartOf(part + 1), stop.Token);
+                    }
+                    catch (Exception ex)
+                    {
+                        // The first failure is the one reported; the others only stopped because of it.
+                        Interlocked.CompareExchange(ref failure, ex, null);
+                        stop.Cancel();
+                        return null;
+                    }
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            }
+            RecordRange?[] parts = await Task.WhenAll(readers);
+            if (failure != null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+
+            var list = new List<IpRecord>(parts.Sum(part => part!.Records.Count));
+            foreach (var part in parts) list.AddRange(part!.Records);
+            return (list, new ReadCost(0, opened, clock.ElapsedMilliseconds - opened, list.Count, parts.Sum(part => part!.Pages))
+            {
+                Readers = RecordReaders,
+                SlowestReaderMs = parts.Max(part => part!.ReadMs)
+            });
+        }
+
+        internal const string IpRecordRangeSql = "SELECT * FROM ip_records WHERE rowid >= $from AND rowid < $to ORDER BY rowid";
+
+        /// <summary>The records with a row id from <paramref name="from"/> up to but not including <paramref name="to"/>; null is no end.</summary>
+        private RecordRange ReadIpRecordRange(long? from, long? to, CancellationToken cancellationToken)
+        {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            using var conn = new SqliteConnection(readConnectionString);
+            conn.Open();
+            SQLitePCL.raw.sqlite3_db_status(conn.Handle, SQLitePCL.raw.SQLITE_DBSTATUS_CACHE_MISS, out _, out _, 1);
+            var list = new List<IpRecord>();
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = IpRecordRangeSql;
+                if (to == null) cmd.CommandText = cmd.CommandText.Replace(" AND rowid < $to", "");
+                else cmd.Parameters.AddWithValue("$to", to.Value);
+                cmd.Parameters.AddWithValue("$from", from ?? long.MinValue);
+                using var rdr = cmd.ExecuteReader();
+                while (rdr.Read())
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    list.Add(ReadIpRecord(rdr));
+                }
+            }
+            SQLitePCL.raw.sqlite3_db_status(conn.Handle, SQLitePCL.raw.SQLITE_DBSTATUS_CACHE_MISS, out int pages, out _, 0);
+            return new RecordRange(list, pages, clock.ElapsedMilliseconds);
         }
 
         /// <summary>
@@ -1640,6 +1834,8 @@ namespace Omnipotent.Services.OmniDefence
         /// </summary>
         public async Task<(List<IpRecord> Records, ReadCost Cost)> LoadAllIpRecordsMeasuredAsync()
         {
+            if (ParallelRecordLoad && await LoadIpRecordsSideBySideAsync() is { } shared) return shared;
+
             var clock = System.Diagnostics.Stopwatch.StartNew();
             await readGate.WaitAsync();
             long waited = clock.ElapsedMilliseconds;
@@ -1913,6 +2109,15 @@ namespace Omnipotent.Services.OmniDefence
                 AsName = rdr["as_name"] as string
             };
         }
+    }
+
+    /// <summary>
+    /// No read slot came free in time: the read never started. A type of its own, so that "not now" is
+    /// told apart from a read that timed out. Still a <see cref="TimeoutException"/> to those who catch that.
+    /// </summary>
+    internal sealed class OmniDefenceReadPoolBusyException : TimeoutException
+    {
+        public OmniDefenceReadPoolBusyException() : base("OmniDefence read pool is busy.") { }
     }
 
     public class RequestRow
