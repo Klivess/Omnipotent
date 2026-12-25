@@ -141,8 +141,11 @@ fi
 # This script stays process 1 and does not become x11vnc. Every program whose parent has gone is handed to
 # process 1, which has to collect it once it ends. x11vnc never did, so a browser that had died stayed in
 # the process table for good, looked alive, and could not be started again before the computer restarted.
+#
+# x11vnc's tricks for slow lines are off. On its own it sends next to nothing while a wheel turns or a button is
+# held, for up to five seconds, draws a dragged window as an outline and throws away repeated keys that scroll.
 x11vnc -display :1 -rfbport 5901 -shared -forever "${VNC_AUTH[@]}" -noxdamage \
-    -wait 10 -defer 10 -xkb -repeat -ncache 0 -o /tmp/x11vnc.log &
+    -noscrollcopyrect -nowireframe -pointer_mode 1 -wait 10 -defer 10 -xkb -repeat -ncache 0 -o /tmp/x11vnc.log &
 VNC_PID=$!
 # Process 1 gets no default signal handling, so without this "docker stop" would wait out its grace period.
 trap 'kill -TERM "$VNC_PID" 2>/dev/null' TERM INT

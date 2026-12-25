@@ -4902,6 +4902,7 @@ namespace Omnipotent.Services.Demiurge
             {
                 await new ScreenStream(screen, fps, quality, maxWidth, msg => ServiceLog($"Demiurge: computer {shortID} {msg}"))
                 {
+                    Answers = query["answers"] == "1",
                     Sent = () =>
                     {
                         if (interactiveViewer) Desktops?.MarkViewed(containerID);
@@ -4921,8 +4922,9 @@ namespace Omnipotent.Services.Demiurge
         /// Klives' remote-control input session for one container desktop — the control half of
         /// the live view. Each WebSocket text frame is one JSON input event (see
         /// <see cref="ContainerRemoteInput"/>) replayed on the container's VNC transport. Events
-        /// serialise on the same per-container action gate agent tool transactions use, so a human
-        /// drag can never interleave with an agent's observe→act→settle. On disconnect every held
+        /// take the same per-container action gate agent tool transactions use, so a human
+        /// drag can never interleave with an agent's observe→act→settle, and keep it while he is at
+        /// work (see <see cref="RemoteControlSession"/>). On disconnect every held
         /// button/modifier is released; if Klives actually drove the desktop, the owning agent is
         /// nudged so a wake blocked on a human-only obstacle (a captcha) re-checks the screen
         /// instead of waiting indefinitely for a Discord reply.
@@ -4938,64 +4940,20 @@ namespace Omnipotent.Services.Demiurge
                 try { await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "unknown container", CancellationToken.None); } catch { }
                 return;
             }
-            var (transport, actionGate, record) = control.Value;
+            var (route, actionGate, record) = control.Value;
             string shortID = containerID.Length >= 12 ? containerID[..12] : containerID;
             ServiceLog($"Demiurge: Klives opened a remote-control session on container {shortID} (Steward {record.StewardID}, agent {record.AgentID ?? "shared"}).");
 
-            var buffer = new byte[16 * 1024];
-            var sb = new StringBuilder();
-            int applied = 0;
-            string? lastEventError = null;
-            DateTime lastEventErrorLoggedUtc = DateTime.MinValue;
-            try
+            var session = new RemoteControlSession(record.ContainerID, actionGate, route, msg => ServiceLog($"Demiurge: computer {shortID}: {msg}"))
             {
-                while (socket.State == WebSocketState.Open)
-                {
-                    sb.Clear();
-                    WebSocketReceiveResult res;
-                    do
-                    {
-                        res = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), CancellationToken.None);
-                        if (res.MessageType == WebSocketMessageType.Close) return;
-                        if (res.MessageType == WebSocketMessageType.Text)
-                            sb.Append(Encoding.UTF8.GetString(buffer, 0, res.Count));
-                    } while (!res.EndOfMessage);
-
-                    var ev = ContainerRemoteInput.Parse(sb.ToString());
-                    if (ev == null) continue;
-                    try
-                    {
-                        // Bound each event so a wedged transport (or an agent holding the gate for
-                        // a long action) can't stall the session loop forever; the operator's next
-                        // event simply retries against a fresh gate wait.
-                        using var evCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-                        await actionGate.WaitAsync(evCts.Token);
-                        bool appliedThis = false;
-                        try { if (await ContainerRemoteInput.ApplyAsync(transport, ev, evCts.Token)) { applied++; appliedThis = true; } }
-                        finally { actionGate.Release(); }
-                        if (appliedThis && ExternalDesktopOwners.IsExternal(record.StewardID))
-                        {
-                            try { ExternalDesktopInputApplied?.Invoke(record); } catch { }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        // A single failed event (unknown key name, transient VNC reconnect, gate
-                        // timeout) must not end Klives' control session. Log throttled and move on.
-                        lastEventError = $"{ex.GetType().Name}: {ex.Message}";
-                        if (DateTime.UtcNow - lastEventErrorLoggedUtc >= TimeSpan.FromSeconds(10))
-                        {
-                            ServiceLog($"Demiurge: remote-input event on container {shortID} failed: {lastEventError}");
-                            lastEventErrorLoggedUtc = DateTime.UtcNow;
-                        }
-                    }
-                }
-            }
-            catch { /* viewer disconnected mid-frame → unwind */ }
+                Played = () => { if (ExternalDesktopOwners.IsExternal(record.StewardID)) ExternalDesktopInputApplied?.Invoke(record); },
+            };
+            try { await session.RunAsync(socket); }
             finally
             {
+                int applied = session.PlayedCount;
                 // Never leave a human's half-finished drag or held modifier pinned on the desktop.
-                await Desktops!.ReleaseTransportInputsAsync(record.ContainerID, transport);
+                await Desktops!.ReleaseRemoteControlAsync(record.ContainerID);
                 try { if (socket.State == WebSocketState.Open) await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None); } catch { }
                 ServiceLog($"Demiurge: remote-control session on container {shortID} ended ({applied} input event(s) applied).");
                 if (applied > 0)

@@ -264,13 +264,16 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// A desktop whose x11vnc has wedged therefore keeps working instead of failing every pointer and
         /// keyboard tool until it is restarted.
         /// </summary>
-        private async Task<IDesktopInput> ResolveInputAsync(CancellationToken ct)
+        private Task<IDesktopInput> ResolveInputAsync(CancellationToken ct) => InputRouteAsync(transport, daemon, containerID, FramebufferSize, ct);
+
+        internal static async Task<IDesktopInput> InputRouteAsync(VncTransport transport, ComputerDaemonClient daemon, string containerID,
+            Func<(int Width, int Height)> framebufferSize, CancellationToken ct)
         {
-            if (await TryVncAsync(ct)) return transport;
+            if (await TryVncAsync(transport, daemon, containerID, ct)) return transport;
             var health = await daemon.ControlPlaneAsync("input", ct);
             if (health == null) return transport;   // nothing better: let VNC report its own error
-            int width = health.Screen?.Width > 0 ? health.Screen.Width : FramebufferSize().Width;
-            int height = health.Screen?.Height > 0 ? health.Screen.Height : FramebufferSize().Height;
+            int width = health.Screen?.Width > 0 ? health.Screen.Width : framebufferSize().Width;
+            int height = health.Screen?.Height > 0 ? health.Screen.Height : framebufferSize().Height;
             var route = DaemonInputs.AddOrUpdate(containerID,
                 _ => new DaemonDesktopInput(daemon, width, height, transport.PointerX, transport.PointerY),
                 (_, existing) => existing.Width == width && existing.Height == height && existing.Reaches(daemon)
@@ -280,7 +283,7 @@ namespace Omnipotent.Services.Demiurge.Containers
 
         /// <summary>True when VNC is (or can quickly be made) usable. A failure parks VNC for a minute so
         /// the following actions do not each pay the handshake timeout before using the daemon.</summary>
-        private async Task<bool> TryVncAsync(CancellationToken ct)
+        private static async Task<bool> TryVncAsync(VncTransport transport, ComputerDaemonClient daemon, string containerID, CancellationToken ct)
         {
             if (transport.Connected) return true;
             if (VncDownUntil.TryGetValue(containerID, out var until) && DateTime.UtcNow < until && daemon.Configured) return false;
@@ -366,12 +369,17 @@ namespace Omnipotent.Services.Demiurge.Containers
                 // nothing at all. Every action ahead of this one is now individually bounded, so
                 // waiting longer than this means something is wrong rather than merely slow.
                 doc?.Dispose();
+                if (DesktopTurns.KlivesControls(containerID))
+                    return ContainerToolResult.Fail("Klives is controlling this computer himself right now, so your action was not started. "
+                        + "Do something that does not need the desktop, then take a fresh screenshot.", ContainerToolFailureKind.Contention);
                 return ContainerToolResult.Fail(
                     $"Another action on this desktop has been running for over {visualGateWait.TotalSeconds:0}s and still holds it. "
                     + "The desktop is wedged rather than busy — do not queue more desktop actions behind it; "
                     + "use a non-desktop tool, or report the host as degraded.",
                     ContainerToolFailureKind.Contention);
             }
+            using var turn = usesVisualGate ? DesktopTurns.Begin(containerID, tool) : null;
+            if (turn != null) klivesWants = turn.Stop;
             try
             {
                 if (IsMutating(tool) && inputLock != null && agentID != null && !inputLock.TryAcquire(containerID, agentID))
@@ -393,6 +401,12 @@ namespace Omnipotent.Services.Demiurge.Containers
                     return ContainerToolResult.Fail("Action cancelled; held input was released.", ContainerToolFailureKind.Cancelled);
                 }
                 return ContainerToolResult.Fail("Container terminal command cancelled.", ContainerToolFailureKind.Cancelled);
+            }
+            catch (OperationCanceledException) when (klivesWants.IsCancellationRequested)
+            {
+                await TryReleaseAsync();
+                return ContainerToolResult.Fail("Klives took control of this computer, so this stopped part-way; some of the text may be there already. "
+                    + "Take a fresh screenshot before you go on.", ContainerToolFailureKind.Contention);
             }
             catch (ContainerDaemonTimeoutException ex)
             {
@@ -2066,7 +2080,10 @@ namespace Omnipotent.Services.Demiurge.Containers
             // depends on the persona and the text, and a slow one needs well over 400 ms a character.
             using (var typing = DeclareLongAction(human.Enabled ? TimeSpan.Zero : TimeSpan.FromMilliseconds((long)text.Length * (typingDelayMs + 20)),
                 $"typing {text.Length} characters"))
-                await (human.Enabled ? human.TypeTextAsync(text, ct, typing.Expect) : input.TypeTextAsync(text, typingDelayMs, ct));
+            {
+                using var stops = CancellationTokenSource.CreateLinkedTokenSource(ct, klivesWants);
+                await (human.Enabled ? human.TypeTextAsync(text, stops.Token, typing.Expect) : input.TypeTextAsync(text, typingDelayMs, stops.Token));
+            }
             await Task.Delay(actionSettleMs, ct);
 
             if (forApplication)
@@ -2369,6 +2386,10 @@ namespace Omnipotent.Services.Demiurge.Containers
                 () => input.KeyChordAsync(chord, holdMs, repeats, ct), ct);
         }
 
+        /// <summary>Set while an action runs: cancelled when Klives wants the computer and the action can end early.</summary>
+        private CancellationToken klivesWants;
+        private const string KlivesCame = "Klives took control of this computer; your next action waits until he is done";
+
         private async Task<ContainerToolResult> WaitAsync(JsonElement a, CancellationToken ct)
         {
             int maxMs = Math.Clamp(Int(a, "maxMs", Int(a, "ms", 1000)), 100, 600000);
@@ -2382,8 +2403,12 @@ namespace Omnipotent.Services.Demiurge.Containers
             if (!untilChange && string.IsNullOrWhiteSpace(untilText))
             {
                 byte[]? cached = RecentFrameJpeg();
-                await Task.Delay(maxMs, ct);
-                return await ScreenshotAsync($"Waited {maxMs}ms (time elapsed).", ct, cached);
+                var waited = System.Diagnostics.Stopwatch.StartNew();
+                using var ends = CancellationTokenSource.CreateLinkedTokenSource(ct, klivesWants);
+                try { await Task.Delay(maxMs, ends.Token); }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+                return await ScreenshotAsync(klivesWants.IsCancellationRequested ? $"Waited {waited.ElapsedMilliseconds}ms ({KlivesCame})."
+                    : $"Waited {maxMs}ms (time elapsed).", ct, cached);
             }
 
             var before = await CaptureRawAsync(ct);
@@ -2392,6 +2417,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             string reason = "time elapsed";
             while (sw.ElapsedMilliseconds < maxMs)
             {
+                if (klivesWants.IsCancellationRequested) { reason = KlivesCame; break; }
                 int remaining = Math.Max(1, maxMs - (int)sw.ElapsedMilliseconds);
                 await Task.Delay(Math.Min(400, remaining), ct);
                 var frame = await CaptureFrameWithRetryAsync(ct);
@@ -2636,7 +2662,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             var size = CoordinateSpace();
             var framebuffer = FramebufferSize();
             if (size.Width > 0 && size.Height > 0 && framebuffer.Width > 0 && framebuffer.Height > 0) return;
-            if (await TryVncAsync(ct)) return;
+            if (await TryVncAsync(transport, daemon, containerID, ct)) return;
             // No VNC session to learn the geometry from: the daemon knows its own screen.
             var health = await daemon.HealthAsync(ct);
             if (health?.Screen is { Width: > 0, Height: > 0 } screen) NoteFrame(screen.Width, screen.Height, frameState.FrameRoute);

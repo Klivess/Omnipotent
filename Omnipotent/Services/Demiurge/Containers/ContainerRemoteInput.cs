@@ -53,32 +53,44 @@ namespace Omnipotent.Services.Demiurge.Containers
         };
 
         /// <summary>
-        /// Replays one parsed event on the container's VNC transport. Returns false when the event
+        /// Two events that are still waiting as one, or null when both have to be played: only where the pointer
+        /// ended up matters, wheel turns add up, and text is typed in one go. Keeps a wait from becoming a replay.
+        /// </summary>
+        internal static InputEvent? Join(InputEvent earlier, InputEvent later) => (earlier.Type, later.Type) switch
+        {
+            ("move", "move") => later,
+            ("scroll", "scroll") => later with { Dy = Math.Clamp(earlier.Dy + later.Dy, -20, 20), Dx = Math.Clamp(earlier.Dx + later.Dx, -20, 20) },
+            ("text", "text") => earlier with { Text = earlier.Text + later.Text },
+            _ => null,
+        };
+
+        /// <summary>
+        /// Replays one parsed event on the container's display. Returns false when the event
         /// type is unknown (silently ignored). May throw for transport failures or unknown key
         /// names — callers should swallow per-event and keep the session alive.
         /// </summary>
-        public static async Task<bool> ApplyAsync(VncTransport transport, InputEvent ev, CancellationToken ct)
+        public static async Task<bool> ApplyAsync(IDesktopInput input, InputEvent ev, CancellationToken ct)
         {
-            var (x, y) = ToPixels(ev.X, ev.Y, transport.Width, transport.Height);
+            var (x, y) = ToPixels(ev.X, ev.Y, input.Width, input.Height);
             switch (ev.Type)
             {
-                case "move": await transport.MoveMouseAsync(x, y, ct); return true;
-                case "down": await transport.MouseDownAsync(x, y, ev.Button, ct); return true;
-                case "up": await transport.MouseUpAsync(x, y, ev.Button, ct); return true;
-                case "click": await transport.ClickAsync(x, y, ev.Button, ev.Clicks, ct); return true;
-                case "dblclick": await transport.ClickAsync(x, y, ev.Button, 2, ct); return true;
-                case "scroll": await transport.ScrollAsync(x, y, ev.Dy, ev.Dx, ct); return true;
+                case "move": await input.MoveMouseAsync(x, y, ct); return true;
+                case "down": await input.MouseDownAsync(x, y, ev.Button, ct); return true;
+                case "up": await input.MouseUpAsync(x, y, ev.Button, ct); return true;
+                case "click": await input.ClickAsync(x, y, ev.Button, ev.Clicks, ct); return true;
+                case "dblclick": await input.ClickAsync(x, y, ev.Button, 2, ct); return true;
+                case "scroll": await input.ScrollAsync(x, y, ev.Dy, ev.Dx, ct, notchDelayMs: 0); return true;
                 case "text":
-                    if (!string.IsNullOrEmpty(ev.Text)) await transport.TypeTextAsync(ev.Text, charDelayMs: 8, ct: ct);
+                    if (!string.IsNullOrEmpty(ev.Text)) await input.TypeTextAsync(ev.Text, charDelayMs: 4, ct: ct);
                     return true;
                 case "key":
-                    if (ev.Keys.Length > 0) await transport.KeyChordAsync(string.Join('+', ev.Keys), ct: ct);
+                    if (ev.Keys.Length > 0) await input.KeyChordAsync(string.Join('+', ev.Keys), holdMs: 12, ct: ct); // a held key repeats every 30 ms
                     return true;
                 case "keydown":
-                    if (ev.Keys.Length > 0) await transport.KeyDownAsync(ev.Keys[0], ct);
+                    if (ev.Keys.Length > 0) await input.KeyDownAsync(ev.Keys[0], ct);
                     return true;
                 case "keyup":
-                    if (ev.Keys.Length > 0) await transport.KeyUpAsync(ev.Keys[0], ct);
+                    if (ev.Keys.Length > 0) await input.KeyUpAsync(ev.Keys[0], ct);
                     return true;
                 default: return false;
             }
