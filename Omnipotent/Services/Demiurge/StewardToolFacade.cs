@@ -576,6 +576,9 @@ public static class StewardToolFacade
                                      || IsEmptyPlaceholder(property.Value))) continue;
             candidates.Add(byTool.First());
         }
+        // A registration written without 'op' also fits account_update, and guessing that would overwrite the
+        // stored login of an account that exists. A correction is only inferred when nothing else fits.
+        if (candidates.Count > 1) candidates.RemoveAll(c => c.CanonicalTool == "account_update");
         if (candidates.Count == 1) return candidates[0];
         if (candidates.Count == 0) return null;
 

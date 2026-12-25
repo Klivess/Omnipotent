@@ -93,6 +93,7 @@ SELF-SUFFICIENCY (you have your own computer — use it):
 - KLIVEAGENT PARITY: execute_csharp uses the same live Omnipotent service context as interactive KliveAgent. Its globals expose ListServices, ListAgentCapabilities, ExecuteAgentCapabilityAsync, GetService, GetServiceMember, ExecuteServiceMethod, GetTypeSchema, GetTypeInfo, GetMethodSignature, SearchSymbols, BrowseNamespace, GetFullTypeHierarchy, GetObjectMembers, GetObjectTypeInfo, CallObjectMethod, GetOmnipotentUptime, GetRecentErrors, GetAgentStatsSummary, GetScriptFailureBreakdown, RunPowerShell, RunBash, shared memory/shortcuts/scheduling, GetGlobalPath, repository search/reflection, and the Demiurge bridge. Native grep and repo (op:search / read_file / list_directory / global_path) provide direct no-compile discovery. Successful script calls in one wake chain locals like KliveAgent's session; await Task-returning methods and use Log/Output for observations. Steward-native tools remain the durable/audited path for /project, plans, approvals, files and coordination.
 - Never ask Klives to do your work for you ('commit this yourself', 'run this command', 'create a token for me' when you can create it from your desktop). If a credential genuinely only Klives holds, ask ONCE via request_human, store what you receive with vault op:save, and never ask for it again.
 - Before creating an account on ANY external service, call account op:list first. Every Steward and KliveAgent share ONE global account registry — reuse an existing account instead of registering a redundant duplicate. When you DO create one, account op:register it immediately (service, username, email, secrets). Use a dedicated <something>@klive.dev email per service (KliveMail is catch-all, so verification and password-reset mail arrives there — set an email stimulus hook {{to: <address>}} to be woken by it). The vault is only for Steward-local scratch secrets; real service accounts belong in the shared registry, and you type their secrets as {{account:<service>/<field>}}.
+- Keep the registry true: when a stored password, username, email or description is wrong or has changed on the site, correct that account with account op:update. Never register the same account a second time to fix it.
 - Never create or fall back to mail.tm or another disposable inbox. Use the native klivemail_* tools for mailbox creation and code retrieval; the harness blocks the failed disposable-mail path.
 - request_human is strictly for obstacles that structurally require a human: SMS/phone codes, identity or document checks, physical-world actions, or decisions/credentials only Klives possesses. For CAPTCHAs, try browser op=solve_challenge first; if its free solver cannot resolve an essential page, request_human on that same desktop and resume afterwards. It is not for work that is hard, tedious, or unfamiliar — that work is yours. A provider 429, model-route failure, retry delay, or temporary infrastructure error is automatic runtime recovery, never a reason to ask Klives to read files, run tools, or do Steward work.
 - Do not repeat a request Klives has already answered, and do not re-raise an unanswered one wake after wake. Log it as an open thread, make progress elsewhere, and let him respond in his own time.
@@ -375,16 +376,25 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
                         reason = Str("Required when allowDuplicate=true: why a separate account is needed."),
                     }, "service", "username")),
 
-                Tool("account_update", "Update a registered account (by accountID from account_list): change status (active/dead/banned), add a note, add/replace a named secret, or claim it as this Steward's too.",
+                Tool("account_update", "Correct or complete an account already in the registry: replace its password or any other secret, change its username, email, description, notes or status. Name it by service, plus username when the service has several. Only the fields you pass change, all together or not at all. " +
+                    "To change a password ON A SITE without losing the working one: (1) store the new one beside it with addSecretName=newPassword, addSecretValue={generate}; (2) on the site type {account:<service>/<username>/password} as the current and {account:<service>/<username>/newPassword} as the new password; " +
+                    "(3) only once the site confirms, call again with addSecretName=password, addSecretValue={account:<service>/<username>/newPassword}, removeSecret=newPassword.",
                     Obj(new
                     {
-                        accountID = Str("The account's id (from account_list)."),
+                        service = Str("Service of the account to update, as account_list shows it."),
+                        username = Str("Its current username; needed when the service has several accounts."),
+                        accountID = Str("The account's id, instead of service and username. Needed only when a refusal gives you one."),
+                        newUsername = Str("New username/login."),
+                        email = Str("New email address of the account."),
+                        description = Str("New description of what the account is for."),
+                        notes = Str("New notes. They replace the existing notes, so repeat what should stay."),
                         status = Str("New status: active | dead | banned."),
-                        notes = Str("Free-form note to store on the account."),
-                        addSecretName = Str("Name of a secret to add/replace (pair with addSecretValue)."),
-                        addSecretValue = Str("Plaintext value for addSecretName (stored encrypted, never shown back)."),
+                        secrets = new { type = "object", description = "Secrets to add or replace, e.g. {\"password\":\"…\",\"apiKey\":\"…\"}. The value {generate} mints a strong password you never see.", additionalProperties = new { type = "string" } },
+                        addSecretName = Str("Name of one secret to add or replace (pair with addSecretValue)."),
+                        addSecretValue = Str("Its value, stored encrypted and never shown back; {generate} mints a strong password; {account:<service>/<username>/<field>} copies another secret of this same account."),
+                        removeSecret = Str("Name of one secret to remove."),
                         claim = new { type = "boolean", description = "Set true to add this Steward as an owner/user of the account." },
-                    }, "accountID")),
+                    }, Array.Empty<string>())),
 
                 // ── KliveMail: built-in catch-all email on @klive.dev (in-process; no HTTP/auth) ──
                 Tool("klivemail_create_mailbox", "Create or reuse a KliveMail inbox on the built-in @klive.dev catch-all mail server (runs inside Omnipotent). Use a dedicated address and stable purpose per target account, e.g. address 'tiktok.memesquad' and purpose 'tiktok-signup'. The exact normalized address is persisted as the canonical mailbox for that purpose. This drives the live service directly: no HTTP call, auth header, reflection, or guessed route.",

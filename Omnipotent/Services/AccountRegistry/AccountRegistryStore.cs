@@ -319,6 +319,127 @@ namespace Omnipotent.Services.AccountRegistry
             }
         }
 
+        /// <summary>What an agent wants changed on one account. A null field stays as it is.</summary>
+        public sealed record AccountChanges
+        {
+            public string? Username { get; init; }
+            public string? Email { get; init; }
+            public string? Description { get; init; }
+            public string? Notes { get; init; }
+            public AccountStatus? Status { get; init; }
+            /// <summary>Secrets to add or replace. A value may also be <see cref="GenerateSentinel"/>, or an
+            /// {account:…} reference to another secret of the SAME account, which is copied without being shown.</summary>
+            public IReadOnlyDictionary<string, string>? SetSecrets { get; init; }
+            /// <summary>A secret to remove, after <see cref="SetSecrets"/> has been applied.</summary>
+            public string? RemoveSecret { get; init; }
+            /// <summary>An owner to add.</summary>
+            public string? ClaimFor { get; init; }
+        }
+
+        /// <summary><paramref name="Changed"/> says what is different now, never with a secret value.</summary>
+        public sealed record UpdateResult(RegisteredAccount? Account, List<string> Changed, string? Error);
+
+        /// <summary>
+        /// Applies every change in one write, or none of them: a refused part (an unusable reference, a
+        /// username another account has) leaves the account exactly as it was, so a half-done password
+        /// change can never cost the password that still works.
+        /// </summary>
+        public UpdateResult Update(string accountID, AccountChanges changes)
+        {
+            static UpdateResult Refused(string why) => new(null, new(), why);
+            lock (gate)
+            {
+                var all = LoadLocked();
+                var a = all.FirstOrDefault(x => x.AccountID == accountID);
+                if (a == null) return Refused($"No account with id '{accountID}'.");
+                var changed = new List<string>();
+
+                // Copies are read before anything is replaced, so the order of the changes cannot matter.
+                var values = new List<(string Name, string Value)>();
+                foreach (var (rawName, rawValue) in changes.SetSecrets ?? new Dictionary<string, string>())
+                {
+                    string name = rawName.Trim();
+                    if (name.Length == 0) return Refused("A secret name is required.");
+                    if (string.IsNullOrWhiteSpace(rawValue)) return Refused($"The value given for '{name}' is empty.");
+                    var reference = PlaceholderRegex.Match(rawValue.Trim());
+                    if (reference.Success)
+                    {
+                        // Only from the same account: a login may be typed on its own site alone, and a copy
+                        // stored under another service would be typed on that service's site.
+                        var (serviceKey, username, field, error) = ParseRef(reference.Groups[1].Value);
+                        if (error != null) return Refused(error);
+                        var source = a.Secrets.FirstOrDefault(s => string.Equals(s.Name, field, StringComparison.OrdinalIgnoreCase));
+                        if (reference.Value.Length != rawValue.Trim().Length || serviceKey != a.ServiceKey
+                            || username != null && !string.Equals(username, a.Username, StringComparison.OrdinalIgnoreCase)
+                            || source == null)
+                            return Refused($"'{name}' can only be copied from a secret this account already has, written as "
+                                + $"{{account:{a.ServiceKey}/{a.Username}/<field>}} and nothing else. It has: "
+                                + (a.Secrets.Count == 0 ? "none" : string.Join(", ", a.Secrets.Select(s => s.Name))) + ".");
+                        if (Decrypt(a.AccountID, source.CipherB64) is not { } copied)
+                            return Refused($"Secret '{source.Name}' could not be decrypted, so it cannot be copied.");
+                        values.Add((name, copied));
+                    }
+                    else values.Add((name, MaterializeSecret(rawValue)));
+                }
+
+                if (changes.Username?.Trim() is { Length: > 0 } newUsername && newUsername != a.Username)
+                {
+                    if (all.Any(x => x != a && x.ServiceKey == a.ServiceKey && string.Equals(x.Username, newUsername, StringComparison.OrdinalIgnoreCase)))
+                        return Refused($"'{a.ServiceKey}' already has another account named '{newUsername}'.");
+                    changed.Add($"username {a.Username} → {newUsername}");
+                    a.Username = newUsername;
+                }
+                if (changes.Email?.Trim() is { Length: > 0 } newEmail && newEmail != a.Email)
+                {
+                    if (!newEmail.Contains('@')) return Refused($"'{newEmail}' is not an email address.");
+                    changed.Add($"email {a.Email ?? "none"} → {newEmail}");
+                    a.Email = newEmail;
+                }
+                if (TrimOrNull(changes.Description, MaxDescriptionLength) is { } description && description != a.Description)
+                {
+                    changed.Add("description");
+                    a.Description = description;
+                }
+                if (TrimOrNull(changes.Notes, MaxNotesLength) is { } notes && notes != a.Notes)
+                {
+                    changed.Add("notes");
+                    a.Notes = notes;
+                }
+                if (changes.Status is { } status && status != a.Status)
+                {
+                    changed.Add($"status {a.Status} → {status}");
+                    a.Status = status;
+                }
+                foreach (var (name, value) in values)
+                {
+                    var secret = a.Secrets.FirstOrDefault(s => string.Equals(s.Name, name, StringComparison.OrdinalIgnoreCase));
+                    changed.Add(secret == null ? $"{name} added" : $"{secret.Name} replaced");
+                    if (secret == null) a.Secrets.Add(secret = new AccountSecret { Name = name });
+                    secret.CipherB64 = Encrypt(a.AccountID, value);
+                    secret.UpdatedAt = DateTime.UtcNow;
+                }
+                if (changes.RemoveSecret?.Trim() is { Length: > 0 } unwanted)
+                {
+                    if (a.Secrets.RemoveAll(s => string.Equals(s.Name, unwanted, StringComparison.OrdinalIgnoreCase)) == 0)
+                        return Refused($"This account has no secret '{unwanted}' to remove. It has: "
+                            + (a.Secrets.Count == 0 ? "none" : string.Join(", ", a.Secrets.Select(s => s.Name))) + ".");
+                    changed.Add($"{unwanted} removed");
+                }
+                if (!string.IsNullOrWhiteSpace(changes.ClaimFor) && !a.Owners.Contains(changes.ClaimFor, StringComparer.OrdinalIgnoreCase))
+                {
+                    changed.Add("claimed");
+                    a.Owners.Add(changes.ClaimFor);
+                }
+
+                if (changed.Count > 0)
+                {
+                    a.UpdatedAt = DateTime.UtcNow;
+                    SaveLocked(all);
+                }
+                return new UpdateResult(Clone(a), changed, null);
+            }
+        }
+
         /// <summary>Add-or-replace a named secret (case-insensitive on name). Value is encrypted.</summary>
         public bool SetSecret(string accountID, string name, string plaintext)
         {

@@ -107,7 +107,7 @@ namespace Omnipotent.Services.Demiurge
             // next, since the match ends at the first block that churned. See PromptPrefixStability.
             if (!string.IsNullOrWhiteSpace(accountsBlock))
             {
-                sb.BeginSection("accounts","── SHARED ACCOUNTS (global registry — reuse before creating; account op:list for details) ──");
+                sb.BeginSection("accounts","── SHARED ACCOUNTS (global registry — reuse before creating; account op:list for details, op:update to correct one) ──");
                 sb.AppendLine(DemiurgeContextBudget.TruncateToTokens(accountsBlock, DemiurgeContextBudget.AccountsBudget));
             }
 

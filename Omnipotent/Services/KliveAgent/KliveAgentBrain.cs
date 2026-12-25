@@ -761,14 +761,16 @@ namespace Omnipotent.Services.KliveAgent
                     }, required = new[] { "service", "username" } }),
 
                 Tool("account_update",
-                    "Update a registered account: add or replace a named secret (e.g. the API key/secret you just obtained — stored encrypted, never shown back, typed or reported as {account:<service>/<username>/<name>}), or change its status/notes. Identify it by service (+ username if the service has several).",
+                    "Update a registered account: add or replace a named secret (e.g. the API key/secret you just obtained — stored encrypted, never shown back, typed or reported as {account:<service>/<username>/<name>}), or change its username, email, description, status or notes. To change a password ON A SITE without losing the working one: store the new one beside it (addSecretName=newPassword, addSecretValue={generate}), type both on the site, and once the site confirms call again with addSecretName=password, addSecretValue={account:<service>/<username>/newPassword}, removeSecretName=newPassword. Identify it by service (+ username if the service has several).",
                     new { type = "object", properties = new {
                         service = new { type = "string", description = "Service name or URL, as registered." },
                         username = new { type = "string", description = "Username, needed only when the service has several accounts." },
                         addSecretName = new { type = "string", description = "Name of the secret to add/replace, e.g. \"consumerKey\"." },
-                        addSecretValue = new { type = "string", description = "Its value (\"{generate}\" mints a strong password)." },
+                        addSecretValue = new { type = "string", description = "Its value (\"{generate}\" mints a strong password; \"{account:<service>/<username>/<field>}\" copies another secret of this same account)." },
+                        removeSecretName = new { type = "string", description = "Name of a secret to remove." },
                         status = new { type = "string", description = "active | dead | banned." },
-                        notes = new { type = "string", description = "Free-form notes." },
+                        notes = new { type = "string", description = "New notes. They replace the existing notes, so repeat what should stay." },
+                        description = new { type = "string", description = "New description of what the account is for." },
                         newUsername = new { type = "string", description = "Correct the login/username (e.g. the site rejected the one you registered)." },
                         newEmail = new { type = "string", description = "Correct the email used." }
                     }, required = new[] { "service" } }),
@@ -1151,7 +1153,7 @@ namespace Omnipotent.Services.KliveAgent
                     var service = Str("service");
                     if (string.IsNullOrWhiteSpace(service)) return "Error: 'service' is required.";
                     return await globals.UpdateAccount(service, Str("username"), Str("addSecretName"), Str("addSecretValue"), Str("status"), Str("notes"),
-                        Str("newUsername"), Str("newEmail"));
+                        Str("newUsername"), Str("newEmail"), Str("description"), Str("removeSecretName"));
                 }
                 case "klivemail_create_mailbox":
                     return globals.AgentService == null ? "KliveAgent is not ready." :

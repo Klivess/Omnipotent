@@ -1433,7 +1433,7 @@ THE STEWARD'S GOAL (context, not your whole job): {steward.Goal}";
             try { accounts = parent.WakeCycle.DescribeAccounts?.Invoke(steward.StewardID) ?? ""; } catch { }
             if (!string.IsNullOrWhiteSpace(accounts))
             {
-                sb.BeginSection("accounts","── SHARED ACCOUNTS (global registry — reuse before creating; account op:list for details) ──");
+                sb.BeginSection("accounts","── SHARED ACCOUNTS (global registry — reuse before creating; account op:list for details, op:update to correct one) ──");
                 sb.AppendLine(DemiurgeContextBudget.TruncateToTokens(accounts, DemiurgeContextBudget.AccountsBudget));
             }
 

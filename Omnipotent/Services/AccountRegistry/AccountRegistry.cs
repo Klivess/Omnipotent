@@ -82,6 +82,7 @@ namespace Omnipotent.Services.AccountRegistry
                 var sb = new StringBuilder();
                 sb.AppendLine($"An account for '{AccountRegistryStore.NormalizeService(service)}' already exists — reuse it instead of creating a duplicate:");
                 foreach (var a in result.Existing) sb.AppendLine("  " + FormatAccountLine(a));
+                sb.AppendLine("If what is stored for one of them is wrong or out of date (password, username, email…), correct it with account_update; do not register it again.");
                 sb.Append("If you genuinely need a SEPARATE account, call account_register again with allowDuplicate=true and a reason.");
                 return new AccountRegistrationOutcome(false, false, null, sb.ToString(), "DuplicatePrevented");
             }
@@ -98,6 +99,63 @@ namespace Omnipotent.Services.AccountRegistry
             confirm.Append("Reference its secrets when typing as shown above; they are never shown back to you.");
             return new AccountRegistrationOutcome(true, false, result.Account, confirm.ToString(),
                 mailboxWarning == null ? null : "MailboxEnsureFailed");
+        }
+
+        // ── façade: corrections ──
+
+        public sealed record AccountUpdateOutcome(RegisteredAccount? Account, List<string> Changed, string Message)
+        {
+            public bool Updated => Changed.Count > 0;
+        }
+
+        /// <summary>
+        /// Corrects one account, named the way account_list shows it (service, plus the username when the
+        /// service has several) or by its id. Returns an agent-readable message without any secret value.
+        /// </summary>
+        public async Task<AccountUpdateOutcome> UpdateAccountAsync(string? accountID, string? service, string? username,
+            AccountRegistryStore.AccountChanges changes)
+        {
+            static AccountUpdateOutcome Refused(string why) => new(null, new(), why + " Nothing was changed.");
+
+            var account = string.IsNullOrWhiteSpace(accountID) ? null : Store.Get(accountID.Trim());
+            if (account == null)
+            {
+                if (string.IsNullOrWhiteSpace(service))
+                    return Refused((string.IsNullOrWhiteSpace(accountID) ? "Name the account" : $"No account with id '{accountID}'; name it")
+                        + " by service, plus username when the service has several (account_list shows both).");
+                var onService = Store.List(service);
+                var found = string.IsNullOrWhiteSpace(username) ? onService
+                    : onService.Where(a => string.Equals(a.Username, username.Trim(), StringComparison.OrdinalIgnoreCase)).ToList();
+                if (found.Count == 0)
+                    return Refused($"No registered account for '{service}'{(string.IsNullOrWhiteSpace(username) ? "" : $" / '{username}'")}. "
+                        + (onService.Count > 0 ? $"That service has: {string.Join(", ", onService.Select(a => a.Username))}."
+                            : "account_list shows what exists; account_register adds one."));
+                if (found.Count > 1)
+                    return Refused($"{found.Count} accounts match; pass the username, or the accountID where the usernames are the same: "
+                        + string.Join("; ", found.Select(a => $"{a.Username} ({a.Email ?? "no email"}, {a.Status}, made {a.CreatedAt:yyyy-MM-dd}) accountID={a.AccountID}")) + ".");
+                account = found[0];
+            }
+
+            var result = Store.Update(account.AccountID, changes);
+            if (result.Error != null) return Refused(result.Error);
+            var updated = result.Account!;
+            if (result.Changed.Count == 0)
+                return new(updated, result.Changed, $"Nothing changed on {updated.ServiceKey} · {updated.Username}: no new detail or secret was given.");
+            if (!string.Equals(updated.Email, account.Email, StringComparison.OrdinalIgnoreCase)) await EnsureMailboxForAccountAsync(updated);
+            return new(updated, result.Changed,
+                $"Updated {account.ServiceKey} · {account.Username}: {string.Join(", ", result.Changed)}. It now reads: {FormatAccountLine(updated)}. "
+                + "Secret values are never shown back. This corrects the registry only; the site itself changes when you change it there.");
+        }
+
+        /// <summary>The status an agent wrote, or null with a reason when it is not one.</summary>
+        public static AccountStatus? ParseStatus(string? text, out string? error)
+        {
+            error = null;
+            if (string.IsNullOrWhiteSpace(text)) return null;
+            foreach (var status in Enum.GetValues<AccountStatus>())
+                if (string.Equals(status.ToString(), text.Trim(), StringComparison.OrdinalIgnoreCase)) return status;
+            error = $"'{text}' is not a status: use active, dead or banned. Nothing was changed.";
+            return null;
         }
 
         // ── façade: listing / description ──
@@ -153,11 +211,7 @@ namespace Omnipotent.Services.AccountRegistry
 
         // ── façade: passthrough mutations ──
 
-        public bool ClaimForOwner(string accountID, string owner) => Store.AddOwner(accountID, owner);
         public bool TouchUsed(string accountID) => Store.TouchUsed(accountID);
-        public bool UpdateStatus(string accountID, AccountStatus status) => Store.UpdateStatus(accountID, status);
-        public bool UpdateNotes(string accountID, string? notes) => Store.UpdateNotes(accountID, notes);
-        public bool AddSecret(string accountID, string name, string value) => Store.SetSecret(accountID, name, value);
         public bool Delete(string accountID) => Store.Delete(accountID);
         public RegisteredAccount? Get(string accountID) => Store.Get(accountID);
         public List<RegisteredAccount> List(string? serviceKey = null) => Store.List(serviceKey);

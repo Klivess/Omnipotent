@@ -383,10 +383,13 @@ namespace Omnipotent.Services.Demiurge
                 }
                 else if (toolName == "vault_save" && args["value"] != null)
                     args["value"] = "[redacted]";
-                else if (toolName == "account_register" && args["secrets"] is JObject secrets)
-                    foreach (var property in secrets.Properties().ToList()) property.Value = "[redacted]";
-                else if (toolName == "account_update" && args["addSecretValue"] != null)
-                    args["addSecretValue"] = "[redacted]";
+                else if (toolName is "account_register" or "account_update")
+                {
+                    if (args["secrets"] is JObject secrets)
+                        foreach (var property in secrets.Properties().ToList()) property.Value = "[redacted]";
+                    else if (args["secrets"] != null) args["secrets"] = "[redacted]";
+                    if (args["addSecretValue"] != null) args["addSecretValue"] = "[redacted]";
+                }
                 else if (toolName == "http_request" && args["body"] is JToken body)
                 {
                     string value = body.Type == JTokenType.String ? body.Value<string>() ?? "" : body.ToString(Formatting.None);
@@ -1466,24 +1469,34 @@ namespace Omnipotent.Services.Demiurge
                 case "account_update":
                 {
                     if (Accounts == null) return FailedResult("Account registry unavailable.");
-                    string accountID = (string?)a["accountID"] ?? "";
-                    if (string.IsNullOrWhiteSpace(accountID)) return FailedResult("Provide accountID (from account_list).");
-                    if (Accounts.Get(accountID) == null) return FailedResult($"No account with id '{accountID}'.");
-                    var done = new List<string>();
-                    if (a["status"] != null && Enum.TryParse<Omnipotent.Services.AccountRegistry.AccountStatus>((string?)a["status"], true, out var st)
-                        && Accounts.UpdateStatus(accountID, st)) done.Add($"status={st}");
-                    if (a["notes"] != null && Accounts.UpdateNotes(accountID, (string?)a["notes"])) done.Add("notes");
-                    string? secretName = (string?)a["addSecretName"];
-                    string? secretValue = (string?)a["addSecretValue"];
-                    if (!string.IsNullOrWhiteSpace(secretName) && secretValue != null)
-                    { if (Accounts.AddSecret(accountID, secretName, secretValue)) done.Add($"secret '{secretName}'"); }
-                    if ((bool?)a["claim"] == true)
-                    { if (Accounts.ClaimForOwner(accountID, "steward:" + steward.StewardID)) done.Add("claimed"); }
-                    var updated = Accounts.Get(accountID);
-                    if (done.Count > 0 && updated != null)
-                        AppendAccountEvent(updated.ServiceKey, updated.Username, "update");
-                    return new CommanderToolResult(done.Count == 0 ? "Nothing changed (provide valid status, notes, addSecretName+addSecretValue, or claim)." : "Updated: " + string.Join(", ", done) + ".")
-                    { Succeeded = done.Count > 0 };
+                    string? newEmail = (string?)a["email"];
+                    if (AccountUsesDisposableMail(null, newEmail))
+                        return FailedResult("DISPOSABLE_MAIL_PROHIBITED: Stewards use native KliveMail for account email. Use an @klive.dev address (klivemail_create_mailbox). Nothing was changed.");
+                    var status = Omnipotent.Services.AccountRegistry.AccountRegistry.ParseStatus((string?)a["status"], out string? statusError);
+                    if (statusError != null) return FailedResult(statusError);
+                    // Some providers fill every optional argument with an empty value; those ask for nothing.
+                    var newSecrets = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    if (a["secrets"] is JObject given && given.Properties().Any(p => !string.IsNullOrWhiteSpace((string?)p.Value)))
+                        foreach (var property in given.Properties()) newSecrets[property.Name] = (string?)property.Value ?? "";
+                    string secretName = ((string?)a["addSecretName"] ?? "").Trim(), secretValue = (string?)a["addSecretValue"] ?? "";
+                    if (secretName.Length == 0 && !string.IsNullOrWhiteSpace(secretValue))
+                        return FailedResult("addSecretValue needs addSecretName, the name to store it under (e.g. password). Nothing was changed.");
+                    if (secretName.Length > 0) newSecrets[secretName] = secretValue;
+
+                    var outcome = await Accounts.UpdateAccountAsync((string?)a["accountID"], (string?)a["service"], (string?)a["username"], new()
+                    {
+                        Username = (string?)a["newUsername"],
+                        Email = newEmail,
+                        Description = (string?)a["description"],
+                        Notes = (string?)a["notes"],
+                        Status = status,
+                        SetSecrets = newSecrets,
+                        RemoveSecret = (string?)a["removeSecret"],
+                        ClaimFor = (bool?)a["claim"] == true ? "steward:" + steward.StewardID : null,
+                    });
+                    if (outcome.Updated)
+                        AppendAccountEvent(outcome.Account!.ServiceKey, outcome.Account.Username, "update", string.Join(", ", outcome.Changed));
+                    return new CommanderToolResult(outcome.Message) { Succeeded = outcome.Updated };
                 }
 
                 // ── KliveAgent shared memory (Demiurge is part of KliveAgent — memory transfers) ──
@@ -3744,12 +3757,12 @@ namespace Omnipotent.Services.Demiurge
         }
 
         /// <summary>Logs an account-registry mutation to the timeline (never any secret value).</summary>
-        private void AppendAccountEvent(string service, string username, string op)
+        private void AppendAccountEvent(string service, string username, string op, string? detail = null)
         {
             string author = actingAgentID == "commander" ? "commander" : "agent";
             string serviceKey = Omnipotent.Services.AccountRegistry.AccountRegistryStore.NormalizeService(service);
-            var evt = Evt(StewardEventTypes.AccountChanged, author, $"account {op}: {serviceKey} · {username}");
-            evt.PayloadJson = JsonConvert.SerializeObject(new { serviceKey, username, op });
+            var evt = Evt(StewardEventTypes.AccountChanged, author, $"account {op}: {serviceKey} · {username}" + (detail == null ? "" : $" ({detail})"));
+            evt.PayloadJson = JsonConvert.SerializeObject(new { serviceKey, username, op, detail });
             eventLog.Append(evt);
         }
 
