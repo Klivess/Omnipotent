@@ -59,19 +59,22 @@ namespace Omnipotent.Services.OmniBlox
                 if (library.OpenNote != null) await ServiceLog("[OmniBlox] " + library.OpenNote, false);
                 // One pass over the file first: the count, the index and the catalog below each read most of it, and on a
                 // cold, busy disk they kept each other waiting for half an hour.
-                var readAhead = Task.Run(() =>
+                library.CountFailed = ex => _ = ServiceLogError(ex, "[OmniBlox] counting the asset library failed", false);
+                var fileRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                // The overview's first poll used to work the counts out itself; now it waits a moment for these.
+                var counted = library.WarmStatsAfter(() =>
                 {
-                    var timer = System.Diagnostics.Stopwatch.StartNew();
-                    long bytes = library.ReadAhead();
-                    _ = ServiceLog($"[OmniBlox] asset library read into memory: {bytes / 1048576.0:0} MB in {timer.ElapsedMilliseconds} ms", false);
+                    try
+                    {
+                        var timer = System.Diagnostics.Stopwatch.StartNew();
+                        long bytes = library.ReadAhead();
+                        _ = ServiceLog($"[OmniBlox] asset library read into memory: {bytes / 1048576.0:0} MB in {timer.ElapsedMilliseconds} ms", false);
+                    }
+                    finally { fileRead.TrySetResult(); } // whatever happened, the catalog goes on
                 });
-                // The overview's first poll used to work the counts out itself, under the lock, behind whatever held it.
                 _ = Task.Run(async () =>
                 {
-                    await readAhead;
-                    var timer = System.Diagnostics.Stopwatch.StartNew();
-                    try { library.WarmStats(); _ = ServiceLog($"[OmniBlox] asset library counted in {timer.ElapsedMilliseconds} ms", false); }
-                    catch (Exception ex) { _ = ServiceLogError(ex, "[OmniBlox] counting the asset library failed", false); }
+                    if (await counted == null) _ = ServiceLog($"[OmniBlox] asset library counted in {library.LastCountTook.TotalMilliseconds:0} ms", false);
                     try { if (library.BuildDownloadableIndex() is { } note) _ = ServiceLog("[OmniBlox] " + note, false); }
                     catch (Exception ex) { _ = ServiceLogError(ex, "[OmniBlox] building the download index failed", false); }
                 });
@@ -121,7 +124,7 @@ namespace Omnipotent.Services.OmniBlox
                 // Reads every labelled model once; the first world tool would wait for it otherwise.
                 _ = Task.Run(async () =>
                 {
-                    await readAhead;
+                    await fileRead.Task;
                     var timer = System.Diagnostics.Stopwatch.StartNew();
                     try { ctx.Catalog(); _ = ServiceLog($"[OmniBlox] world catalog ready in {timer.ElapsedMilliseconds} ms", false); }
                     catch (Exception ex) { _ = ServiceLogError(ex, "[OmniBlox] building the world catalog failed", false); }

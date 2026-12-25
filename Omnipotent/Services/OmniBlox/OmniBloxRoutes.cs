@@ -42,6 +42,8 @@ namespace Omnipotent.Services.OmniBlox
         private const int WorldCacheEntries = 48;
         private const int WorldComputations = 2;
         private readonly SingleFlightCache worldCache = new(WorldCacheFor, WorldCacheEntries, WorldComputations);
+        // The compiled worlds those results are made from. Never waits on worldCache, so the two cannot block each other.
+        private readonly CompiledWorlds compiledWorlds = new();
 
         private readonly OmniBlox service;
         private KliveApi? api;
@@ -231,14 +233,7 @@ namespace Omnipotent.Services.OmniBlox
 
         private GameDossier RequireGame(string id) => Ctx.Game(id) ?? throw NotFound("No game " + id);
 
-        /// <summary>The workspace's state without reading any file: paths, sizes and write times.</summary>
-        private static string WorldStamp(Build.GameWorkspace workspace)
-        {
-            var sb = new StringBuilder();
-            foreach (var file in workspace.ListFiles())
-                sb.Append(file.Path).Append('|').Append(file.Bytes).Append('|').Append(file.ModifiedUtc.Ticks).Append('\n');
-            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())), 0, 12);
-        }
+        private static string WorldStamp(Build.GameWorkspace workspace) => CompiledWorlds.Stamp(workspace);
 
         private static string WeakETag(string key) =>
             "W/\"" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(key)), 0, 12) + "\"";
@@ -306,18 +301,19 @@ namespace Omnipotent.Services.OmniBlox
             long bucket = DateTime.UtcNow.Ticks / WorldCacheFor.Ticks;
             string key = $"render|{game.GameId}|{WorldStamp(workspace)}|{bucket}|{view}|{width}x{height}|{labels}|{marketing}";
             // Revalidated on every view: an unchanged world costs a 304 and no compile.
-            await req.ReturnValidatedBinaryResponse(WeakETag(key), () => worldCache.GetAsync(key, () =>
+            await req.ReturnValidatedBinaryResponse(WeakETag(key), () => worldCache.GetAwaitedAsync(key, async () =>
             {
                 var timer = System.Diagnostics.Stopwatch.StartNew();
-                var result = Ctx.Compile(game.GameId, placeFile: false);
+                var (result, reused) = await compiledWorlds.GetAsync(Ctx, game.GameId);
                 var compiled = timer.Elapsed;
-                if (result.Parts.Count == 0 && result.Terrain == null)
+                if (result.IsEmpty)
                     throw NotFound(result.Ok ? "The world is empty." : "The world does not build right now: " + result.Errors[0]);
                 try
                 {
-                    byte[] picture = Ctx.RenderCompiled(game.GameId, result, view, width, height, labels: labels, caption: false, marketing: marketing);
+                    var world = Ctx.RenderWorldFor(result);
+                    byte[] picture = StudioContext.RenderPicture(world, view, width, height, labels: labels, caption: false, marketing: marketing);
                     if (timer.Elapsed.TotalSeconds > 15)
-                        Ctx.Log($"[OmniBlox] the {view} picture of {game.DisplayTitle} took {timer.Elapsed.TotalSeconds:0.0} s ({compiled.TotalSeconds:0.0} s of it building the world, {result.Parts.Count} parts)");
+                        Ctx.Log($"[OmniBlox] the {view} picture of {game.DisplayTitle} took {timer.Elapsed.TotalSeconds:0.0} s ({compiled.TotalSeconds:0.0} s of it {(reused ? "waiting for the world another request built" : "building the world")}, {world.SpriteTime.TotalSeconds:0.0} s fetching the models' pictures, {result.Parts.Count} parts)");
                     return picture;
                 }
                 catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or FormatException) { throw Bad(ex.Message); }
@@ -354,8 +350,11 @@ namespace Omnipotent.Services.OmniBlox
             var game = RequireGame(RequiredQuery(req, "id"));
             var workspace = Ctx.Workspace(game.GameId);
             if (!workspace.Exists) throw NotFound("This game has no world yet.");
-            var map = await worldCache.GetAsync($"map|{game.GameId}|{WorldStamp(workspace)}",
-                () => OmniBloxViews.Map(Ctx, game.GameId) ?? throw NotFound("This game has no world yet."));
+            var map = await worldCache.GetAwaitedAsync($"map|{game.GameId}|{WorldStamp(workspace)}", async () =>
+            {
+                if (!workspace.Exists) throw NotFound("This game has no world yet."); // it may have waited its turn a while
+                return OmniBloxViews.Map(Ctx, (await compiledWorlds.GetAsync(Ctx, game.GameId)).World);
+            });
             await Respond(req, map);
         }
 

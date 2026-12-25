@@ -152,15 +152,25 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         public RenderWorld RenderWorldFor(string gameId, CompileResult result) =>
             new() { Parts = result.Parts, Scene = Workspace(gameId).LoadScene(), Terrain = result.Terrain, Sprite = SpriteFor };
 
+        /// <summary>The same for a world several requests share. A new one for each picture, because the renderer keeps its shapes in it.</summary>
+        public RenderWorld RenderWorldFor(CompiledWorld world) =>
+            new() { Parts = world.Parts, Scene = world.Scene, Terrain = world.Terrain, Sprite = SpriteFor };
+
+        /// <summary>Compiles a game's files and keeps only what pictures and map reports need.</summary>
+        public CompiledWorld CompileWorld(string gameId) => new(Compile(gameId, placeFile: false), Workspace(gameId));
+
         public byte[] RenderCompiled(string gameId, CompileResult result, string view, int width = 1280, int height = 760, bool labels = false, bool caption = true, bool marketing = false,
             (System.Numerics.Vector3 Eye, System.Numerics.Vector3 Target, float Fov)? camera = null)
         {
-            var world = RenderWorldFor(gameId, result);
-            return WorldRenderer.Render(world, new RenderRequest
+            return RenderPicture(RenderWorldFor(gameId, result), view, width, height, labels, caption, marketing, camera);
+        }
+
+        public static byte[] RenderPicture(RenderWorld world, string view, int width = 1280, int height = 760, bool labels = false, bool caption = true, bool marketing = false,
+            (System.Numerics.Vector3 Eye, System.Numerics.Vector3 Target, float Fov)? camera = null) =>
+            WorldRenderer.Render(world, new RenderRequest
             {
                 View = view, Width = width, Height = height, Labels = labels, Caption = caption && !marketing, Marketing = marketing, Camera = camera,
             });
-        }
 
         public RobloxCreator Creator => new(Settings.CreatorUserId, Settings.CreatorGroupId);
 

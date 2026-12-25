@@ -61,7 +61,8 @@ public partial class KliveLLM
             var assumedPrice = await ReadAssumedPriceAsync();
             // Before the ledger is opened: when that fails, the standby is what counts the budgets.
             if (Standby is { } standby) standby.AssumedPrice = assumedPrice;
-            var ledger = StartLedger(telemetryDir, callDays, contentDays, assumedPrice);
+            bool recentInMemory = await SwitchedOnAsync(RecentAggregatesSwitch);
+            var ledger = StartLedger(telemetryDir, callDays, contentDays, assumedPrice, recentInMemory);
             await ServiceLog($"KliveLLM ledger started ({ledger.Db.FileBytes / 1_048_576.0:0.0} MB, routing revision {Routing.Revision}).");
         }
         catch (Exception ex)
@@ -111,7 +112,7 @@ public partial class KliveLLM
     /// keeps its ledger: calls other services have in flight carry on and must end in the ledger they began
     /// in, once and with their real usage, and two ledgers must not write to one file.
     /// </summary>
-    internal LlmTelemetry StartLedger(string telemetryDir, int callDays, int contentDays, LlmPriceEntry assumedPrice)
+    internal LlmTelemetry StartLedger(string telemetryDir, int callDays, int contentDays, LlmPriceEntry assumedPrice, bool recentInMemory = false)
     {
         lock (ledgerStart)
         {
@@ -120,6 +121,7 @@ public partial class KliveLLM
                 running.Options.CallRetentionDays = callDays;
                 if (running.Content != null) running.Content.RetentionDays = contentDays;
                 running.AssumedPrice = assumedPrice;
+                running.Db.Recent.Enabled = recentInMemory;
                 running.AddMark("restart", "KliveLLM restarted", null);
                 return running;
             }
@@ -130,7 +132,9 @@ public partial class KliveLLM
             {
                 BillingOf = id => RouterById(id)?.Billing,
                 AssumedPrice = assumedPrice,
+                IndexBuildDelay = TimeSpan.FromMinutes(30),
             };
+            ledger.Db.Recent.Enabled = recentInMemory;
             ledger.Start();
             Queries = new LlmQueryEngine(ledger.Db, () => Prices, BillingOf, RouterNameOf);
             Ledger = ledger;
@@ -219,7 +223,11 @@ public partial class KliveLLM
             }
             if (tick % 6 == 0)
             {
-                if (Ledger is { } ledger) try { ledger.AssumedPrice = await ReadAssumedPriceAsync(); } catch { }
+                if (Ledger is { } ledger)
+                {
+                    try { ledger.AssumedPrice = await ReadAssumedPriceAsync(); } catch { }
+                    ledger.Db.Recent.Enabled = await SwitchedOnAsync(RecentAggregatesSwitch);
+                }
                 try { await ProbeRoutersAsync(ct); }
                 catch (Exception ex) when (ex is not OperationCanceledException) { try { _ = ServiceLog($"KliveLLM router probes failed: {ex.Message}"); } catch { } }
             }

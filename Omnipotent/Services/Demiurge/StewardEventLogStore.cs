@@ -73,26 +73,47 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>Appends an event, assigning the next sequence number. Returns the stored event.</summary>
         public StewardEvent Append(StewardEvent evt)
         {
-            if (evt == null || string.IsNullOrWhiteSpace(evt.StewardID))
-                throw new ArgumentException("event requires StewardID");
-            using var step = StewardToolCallWatch.During("event append");
-            using (LockFor(evt.StewardID).Enter())
-            {
-                long next = GetLastSequenceLocked(evt.StewardID) + 1;
-                evt.Sequence = next;
-                if (string.IsNullOrWhiteSpace(evt.EventID)) evt.EventID = Guid.NewGuid().ToString("N");
-                if (evt.Timestamp == default) evt.Timestamp = DateTime.UtcNow;
-                if (evt.PayloadJson != null && System.Text.Encoding.UTF8.GetByteCount(evt.PayloadJson) > MaxPayloadBytes)
-                    evt.PayloadJson = TruncateUtf8(evt.PayloadJson, MaxPayloadBytes - 64) + "…(truncated)";
+            AppendMany([evt]);
+            return evt;
+        }
 
-                string path = LogPath(evt.StewardID);
+        /// <summary>
+        /// Appends events of one Steward that belong together, with consecutive sequence numbers, in one write
+        /// that waits for the disk once instead of once per event. A power cut in the middle can leave the
+        /// first ones without the last, as one between two appends can.
+        /// </summary>
+        public void AppendMany(IReadOnlyList<StewardEvent> events)
+        {
+            if (events.Count == 0) return;
+            string stewardID = events[0]?.StewardID ?? "";
+            if (events.Any(e => e == null || string.IsNullOrWhiteSpace(e.StewardID)))
+                throw new ArgumentException("event requires StewardID");
+            if (events.Any(e => e.StewardID != stewardID))
+                throw new ArgumentException("events appended together must belong to one Steward");
+            using var step = StewardToolCallWatch.During("event append");
+            using (LockFor(stewardID).Enter(nameof(Append)))
+            {
+                long next = GetLastSequenceLocked(stewardID);
                 // This is the Steward's source of truth, including side-effecting tool-call/result
-                // pairs. Flush the complete JSONL record to disk before publishing it so a process
+                // pairs. Flush the complete JSONL records to disk before publishing them so a process
                 // restart cannot acknowledge an event that existed only in an OS write buffer.
-                byte[] record = System.Text.Encoding.UTF8.GetBytes(
-                    JsonConvert.SerializeObject(evt) + Environment.NewLine);
+                var records = new byte[events.Count][];
+                for (int i = 0; i < events.Count; i++)
+                {
+                    var evt = events[i];
+                    evt.Sequence = ++next;
+                    if (string.IsNullOrWhiteSpace(evt.EventID)) evt.EventID = Guid.NewGuid().ToString("N");
+                    if (evt.Timestamp == default) evt.Timestamp = DateTime.UtcNow;
+                    if (evt.PayloadJson != null && System.Text.Encoding.UTF8.GetByteCount(evt.PayloadJson) > MaxPayloadBytes)
+                        evt.PayloadJson = TruncateUtf8(evt.PayloadJson, MaxPayloadBytes - 64) + "…(truncated)";
+                    records[i] = System.Text.Encoding.UTF8.GetBytes(
+                        JsonConvert.SerializeObject(evt) + Environment.NewLine);
+                }
+                byte[] all = records.Length == 1 ? records[0] : records.SelectMany(r => r).ToArray();
+
+                string path = LogPath(stewardID);
                 long offset = 0, before = 0;
-                var newest = newestInMemory.GetOrAdd(evt.StewardID, _ => new NewestEvents());
+                var newest = newestInMemory.GetOrAdd(stewardID, _ => new NewestEvents());
                 newest.BeginAppend();
                 bool stored = false;
                 try
@@ -115,7 +136,7 @@ namespace Omnipotent.Services.Demiurge
                             }
                         }
                         offset = fs.Position;
-                        fs.Write(record, 0, record.Length);
+                        fs.Write(all, 0, all.Length);
                         fs.Flush(flushToDisk: true);
                     }
                     stored = true;
@@ -123,31 +144,39 @@ namespace Omnipotent.Services.Demiurge
                 finally
                 {
                     // Parsed back from the bytes written, so memory gives exactly what the file would.
-                    newest.EndAppend(stored ? ParseLine(record) : null, before, offset + record.Length);
+                    newest.EndAppendMany(stored ? records.Select(r => ParseLine(r)).ToList() : null, before, offset + all.Length);
+                    // Some of the records may have reached the file all the same: the next append asks the file
+                    // for the last number instead of giving one of theirs out again.
+                    if (!stored) seqCache.TryRemove(stewardID, out _);
                 }
-                seqCache[evt.StewardID] = next;
-                // Extend the sparse index only while it is complete. A partial index built from
-                // appends alone would leave earlier offsets missing, and the early-return in
-                // EnsureIndex would then accept it as authoritative.
-                if (fullyIndexed.ContainsKey(evt.StewardID) && (next - 1) % SparseStride == 0)
+                seqCache[stewardID] = next;
+                for (int i = 0; i < events.Count; i++)
                 {
-                    var offsets = sparseOffsets.GetOrAdd(evt.StewardID, _ => new());
-                    lock (offsets) offsets.Add((next, offset));
+                    var evt = events[i];
+                    // Extend the sparse index only while it is complete. A partial index built from
+                    // appends alone would leave earlier offsets missing, and the early-return in
+                    // EnsureIndex would then accept it as authoritative.
+                    if (fullyIndexed.ContainsKey(stewardID) && (evt.Sequence - 1) % SparseStride == 0)
+                    {
+                        var offsets = sparseOffsets.GetOrAdd(stewardID, _ => new());
+                        lock (offsets) offsets.Add((evt.Sequence, offset));
+                    }
+                    offset += records[i].Length;
+                    lastByType.GetOrAdd(stewardID, _ => new(StringComparer.Ordinal))[evt.Type] = evt;
+                    if (evt.Type == StewardEventTypes.ExternalAction
+                        && externalActions.TryGetValue(stewardID, out var ledger))
+                        lock (ledger) ledger.Add(evt);
                 }
-                lastByType.GetOrAdd(evt.StewardID, _ => new(StringComparer.Ordinal))[evt.Type] = evt;
-                if (evt.Type == StewardEventTypes.ExternalAction
-                    && externalActions.TryGetValue(evt.StewardID, out var ledger))
-                    lock (ledger) ledger.Add(evt);
                 // Bump under the append lock (write is durably visible above): invalidates
                 // any cached read of this Steward's log, and the coarse Steward-set key.
-                CacheDeps.Bump(CacheKey(evt.StewardID));
+                CacheDeps.Bump(CacheKey(stewardID));
                 CacheDeps.Bump(CacheKeyAll);
                 // Publish while holding the per-Steward append lock so concurrent writers cannot
                 // deliver sequence N+1 to retrieval/WebSocket subscribers before sequence N.
                 using (StewardToolCallWatch.During("publish"))
-                    try { EventAppended?.Invoke(evt); } catch { }
+                    foreach (var evt in events)
+                        try { EventAppended?.Invoke(evt); } catch { }
             }
-            return evt;
         }
 
         /// <summary>Reads events with Sequence &gt; <paramref name="sinceExclusive"/>, ascending, capped at <paramref name="max"/>.</summary>
@@ -669,8 +698,8 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>
         /// The newest events of one log: an unbroken run ending at the last durable record.
-        /// Source of truth: the log file. Its only writer is <see cref="Append"/>, which adds a record
-        /// here once it is on disk. A file of another length (another writer, a replaced file) is read
+        /// Source of truth: the log file. Its only writer is <see cref="AppendMany"/>, which adds records
+        /// here once they are on disk. A file of another length (another writer, a replaced file) is read
         /// again; an edit that keeps the length is found by the check every <see cref="CheckEvery"/>.
         /// While a write is being confirmed the file is not even asked its length: Windows answers that only
         /// once the write is through, so readers would wait for the disk after all.
@@ -690,16 +719,23 @@ namespace Omnipotent.Services.Demiurge
             public void BeginAppend() { lock (gate) { appending = true; version++; } }
 
             /// <summary>Null when the record could not be stored: what the file holds is then unknown.</summary>
-            public void EndAppend(StewardEvent? stored, long fileBefore, long fileAfter)
+            public void EndAppend(StewardEvent? stored, long fileBefore, long fileAfter) =>
+                EndAppendMany([stored], fileBefore, fileAfter);
+
+            /// <inheritdoc cref="EndAppend"/>
+            public void EndAppendMany(IReadOnlyList<StewardEvent?>? stored, long fileBefore, long fileAfter)
             {
                 lock (gate)
                 {
                     appending = false;
                     version++;
                     if (!known) return;
-                    if (stored == null || fileBefore != end) { Forget(); return; }
-                    events.Add(stored);
-                    characters += Size(stored);
+                    if (stored == null || stored.Contains(null) || fileBefore != end) { Forget(); return; }
+                    foreach (var e in stored)
+                    {
+                        events.Add(e!);
+                        characters += Size(e!);
+                    }
                     end = fileAfter;
                     Trim();
                 }

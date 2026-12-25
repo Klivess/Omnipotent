@@ -20,6 +20,8 @@ namespace Omnipotent.Klives_Management.General_Analytics
         private const int RefreshSeconds = 5;
         public readonly VitalsHistory History = new(capacity: 3600 / RefreshSeconds, stepSeconds: RefreshSeconds);
 
+        public readonly MasterComparison Master = new(BuildIdentity.Current.Commit);
+
         // Cached values that rarely change – refreshed once at startup
         private string cachedOSVersion;
         private string cachedMachineName;
@@ -74,6 +76,7 @@ namespace Omnipotent.Klives_Management.General_Analytics
 
                     stats.Build = BuildIdentity.Current;
                     stats.Updater = OmniUpdater.LatestStatus;
+                    stats.Master = Master.Latest;
                     stats.LastDeploy = DeployHandshake.LastStatus;
 
                     // --- Logging ---
@@ -347,6 +350,8 @@ namespace Omnipotent.Klives_Management.General_Analytics
             public BuildIdentity.Info Build;
             /// <summary>Null until the updater's first poll of this process has finished.</summary>
             public OmniUpdater.UpdaterStatus? Updater;
+            /// <summary>How far the running build is from master; null until GitHub has been asked.</summary>
+            public MasterComparison.Result? Master;
             /// <summary>How the last run of the update script ended; null until one has been recorded.</summary>
             public DeployHandshake.DeployStatus? LastDeploy;
 

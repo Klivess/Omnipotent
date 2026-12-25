@@ -1,4 +1,3 @@
-using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using System.Security.Cryptography;
 using System.Text;
@@ -12,15 +11,20 @@ namespace Omnipotent.Services.OmniDefence
     /// <summary>
     /// Bounded, query-keyed read materialization. HTTP only looks up an immutable body or
     /// enqueues a key; fixed background workers own every SQLite read and serialization.
+    /// Held in memory only. The default request list used to be saved after every refresh, thousands of
+    /// times a day, for a copy that counted for 45 s after a start that takes minutes.
     /// </summary>
     internal sealed class OmniDefenceReadSnapshotCache
     {
         private const int MaxEntries = 128;
-        private const int CurrentSecurityVersion = 1;
         private static readonly TimeSpan MaxAge = TimeSpan.FromSeconds(45);
         private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(5);
+        private static readonly TimeSpan MaxRetryDelay = TimeSpan.FromSeconds(60);
+        /// <summary>An entry nobody has asked for in this long is refreshed for nobody in particular.</summary>
+        private static readonly TimeSpan InUseFor = TimeSpan.FromMinutes(2);
         private readonly string directory;
         private readonly Action<Exception>? reportError;
+        private readonly Action<string>? log;
         private readonly object gate = new();
         private readonly Dictionary<string, Entry> entries = new(StringComparer.Ordinal);
         private readonly Channel<Entry> requestQueue = NewQueue();
@@ -35,28 +39,23 @@ namespace Omnipotent.Services.OmniDefence
             public required Func<CancellationToken, Task<string>> Build { get; set; }
             public bool Pinned { get; set; }
             public bool Queued { get; set; }
-            public bool RestoreAttempted { get; set; }
             public string? Json { get; set; }
             public DateTimeOffset AsOfUtc { get; set; }
             public DateTimeOffset LastAccessUtc { get; set; }
             public DateTimeOffset LastFailureUtc { get; set; }
+            public TimeSpan RetryAfter { get; set; } = RetryDelay;
             public long Version { get; set; }
         }
 
-        private sealed class SavedEntry
-        {
-            [JsonProperty(Order = -1)]
-            public int SecurityVersion { get; set; }
-            public string Key { get; set; } = "";
-            public bool IsIp { get; set; }
-            public string Json { get; set; } = "";
-            public DateTimeOffset AsOfUtc { get; set; }
-        }
+        // Entries whose last read found every read slot busy, and the refusals since the first of them.
+        private readonly HashSet<Entry> waitingForASlot = new();
+        private int slotRefusals;
 
-        public OmniDefenceReadSnapshotCache(string directory, Action<Exception>? reportError = null)
+        public OmniDefenceReadSnapshotCache(string directory, Action<Exception>? reportError = null, Action<string>? log = null)
         {
             this.directory = directory;
             this.reportError = reportError;
+            this.log = log;
         }
 
         public static string KeyFor(string kind, string value)
@@ -70,8 +69,7 @@ namespace Omnipotent.Services.OmniDefence
         internal void RemoveLegacyAuditSnapshots()
         {
             if (!Directory.Exists(directory)) return;
-            // These are disposable projections of the request database. Clearing
-            // them prevents old plaintext audit payloads being restored after scrub.
+            // Files of builds that still saved these lists: copies of audit rows that nothing reads.
             string root = Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
             foreach (string candidate in Directory.EnumerateFiles(root, "*", SearchOption.TopDirectoryOnly))
             {
@@ -80,21 +78,10 @@ namespace Omnipotent.Services.OmniDefence
                 if (!path.StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue;
                 if (!(name.StartsWith("requests-", StringComparison.Ordinal) || name.StartsWith("ip-", StringComparison.Ordinal))) continue;
                 if (!(name.EndsWith(".json", StringComparison.OrdinalIgnoreCase) || name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase))) continue;
-                if (name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) || !HasCurrentSecurityVersion(path)) File.Delete(path);
+                // One that cannot be deleted now is tried again at the next start; it must not fail this one.
+                try { File.Delete(path); }
+                catch (Exception ex) { reportError?.Invoke(ex); }
             }
-        }
-
-        private static bool HasCurrentSecurityVersion(string path)
-        {
-            try
-            {
-                using var text = File.OpenText(path);
-                using var reader = new JsonTextReader(text) { MaxDepth = 4 };
-                return reader.Read() && reader.TokenType == JsonToken.StartObject
-                    && reader.Read() && reader.TokenType == JsonToken.PropertyName && (string?)reader.Value == nameof(SavedEntry.SecurityVersion)
-                    && reader.Read() && reader.TokenType == JsonToken.Integer && Convert.ToInt32(reader.Value) == CurrentSecurityVersion;
-            }
-            catch { return false; }
         }
 
         public void Start(CancellationToken cancellationToken)
@@ -129,6 +116,7 @@ namespace Omnipotent.Services.OmniDefence
                     entry.Build = build;
                     entry.Pinned |= pinned;
                     entry.LastAccessUtc = now;
+                    entry.RetryAfter = RetryDelay; // someone is waiting for it again
                 }
 
                 if (entry.Json != null && IsFresh(entry.AsOfUtc, now))
@@ -163,7 +151,7 @@ namespace Omnipotent.Services.OmniDefence
 
         private void QueueIfNeeded(Entry entry, DateTimeOffset now)
         {
-            if (entry.Queued || now - entry.LastFailureUtc < RetryDelay) return;
+            if (entry.Queued || now - entry.LastFailureUtc < entry.RetryAfter) return;
             entry.Queued = (entry.IsIp ? ipQueue.Writer : requestQueue.Writer).TryWrite(entry);
         }
 
@@ -171,6 +159,50 @@ namespace Omnipotent.Services.OmniDefence
         {
             TimeSpan age = now - asOfUtc;
             return age >= TimeSpan.FromMinutes(-1) && age <= MaxAge;
+        }
+
+        /// <summary>How long an entry waits after finding every read slot busy: longer each time, but only while nobody asks for it.</summary>
+        internal static TimeSpan RetryAfterBusy(TimeSpan lastDelay, TimeSpan sinceAccess)
+        {
+            if (sinceAccess <= InUseFor) return RetryDelay;
+            return lastDelay * 2 < MaxRetryDelay ? lastDelay * 2 : MaxRetryDelay;
+        }
+
+        /// <summary>
+        /// The age at which an entry is read again. The pinned list slows down while nobody looks, but only
+        /// so far that it, a 5 s tick and a read of 12 s stay within <see cref="MaxAge"/>: the next visitor
+        /// still finds it ready.
+        /// </summary>
+        internal static TimeSpan RefreshAfter(bool pinned, TimeSpan sinceAccess)
+            => !pinned ? TimeSpan.FromSeconds(25) : sinceAccess <= InUseFor ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(15);
+
+        /// <summary>Counts a refusal. One line when a run of them starts; its end is told by <see cref="GotASlot"/>.</summary>
+        private void WasRefusedASlot(Entry entry)
+        {
+            bool first;
+            lock (gate)
+            {
+                DateTimeOffset now = DateTimeOffset.UtcNow;
+                // The first refusal waits the plain delay, later ones longer.
+                entry.RetryAfter = waitingForASlot.Contains(entry) ? RetryAfterBusy(entry.RetryAfter, now - entry.LastAccessUtc) : RetryDelay;
+                entry.LastFailureUtc = now;
+                waitingForASlot.Add(entry);
+                first = ++slotRefusals == 1;
+            }
+            if (first) log?.Invoke("OmniDefence read slots are all busy: background refreshes of its lists wait and try again.");
+        }
+
+        /// <summary>The entry no longer waits for a read slot: it had one, or nobody wants it any more. Caller does not hold the lock.</summary>
+        private void GotASlot(Entry entry)
+        {
+            int refusals;
+            lock (gate)
+            {
+                if (!waitingForASlot.Remove(entry) || waitingForASlot.Count > 0) return;
+                refusals = slotRefusals;
+                slotRefusals = 0;
+            }
+            log?.Invoke($"OmniDefence read slots are free again: {refusals} background refresh{(refusals == 1 ? "" : "es")} had to wait.");
         }
 
         private static Channel<Entry> NewQueue() => Channel.CreateBounded<Entry>(new BoundedChannelOptions(64)
@@ -190,37 +222,25 @@ namespace Omnipotent.Services.OmniDefence
                     lock (gate) version = entry.Version;
                     try
                     {
-                        // Disk recovery also happens on the worker. A cold HTTP request never
-                        // reads a file, and an expired file never becomes an API response.
-                        bool restore;
-                        lock (gate)
-                        {
-                            restore = !entry.RestoreAttempted;
-                            entry.RestoreAttempted = true;
-                        }
-                        SavedEntry? saved = restore && entry.Pinned
-                            ? await TryRestoreAsync(entry, cancellationToken) : null;
-                        if (saved != null)
-                        {
-                            Publish(entry, saved.Json, saved.AsOfUtc, version);
-                            continue;
-                        }
-
                         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                         deadline.CancelAfter(TimeSpan.FromSeconds(12));
                         DateTimeOffset observedFromUtc = DateTimeOffset.UtcNow;
                         string json = await entry.Build(deadline.Token);
                         ValidateBody(entry.IsIp, json);
                         deadline.Token.ThrowIfCancellationRequested();
-                        if (!Publish(entry, json, observedFromUtc, version)) continue;
-                        // Persist only the known default view. Arbitrary filters and IPs
-                        // must not create an unbounded number of files under attack.
-                        if (entry.Pinned) await SaveAsync(entry, json, observedFromUtc, cancellationToken);
+                        GotASlot(entry);
+                        Publish(entry, json, observedFromUtc, version);
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { return; }
+                    catch (OmniDefenceReadPoolBusyException) { WasRefusedASlot(entry); }
                     catch (Exception ex)
                     {
-                        lock (gate) entry.LastFailureUtc = DateTimeOffset.UtcNow;
+                        lock (gate)
+                        {
+                            entry.LastFailureUtc = DateTimeOffset.UtcNow;
+                            entry.RetryAfter = RetryDelay;
+                        }
+                        GotASlot(entry);
                         reportError?.Invoke(ex);
                     }
                     finally
@@ -245,6 +265,7 @@ namespace Omnipotent.Services.OmniDefence
                 entry.Json = json;
                 entry.AsOfUtc = asOfUtc;
                 entry.LastFailureUtc = default;
+                entry.RetryAfter = RetryDelay;
                 return true;
             }
         }
@@ -255,58 +276,22 @@ namespace Omnipotent.Services.OmniDefence
             {
                 try { await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken); }
                 catch (OperationCanceledException) { break; }
+                List<Entry> givenUp;
                 lock (gate)
                 {
                     DateTimeOffset now = DateTimeOffset.UtcNow;
                     foreach (Entry entry in entries.Values)
                     {
-                        if (!entry.Pinned && now - entry.LastAccessUtc > TimeSpan.FromMinutes(2)) continue;
+                        TimeSpan sinceAccess = now - entry.LastAccessUtc;
+                        if (!entry.Pinned && sinceAccess > InUseFor) continue;
                         TimeSpan age = now - entry.AsOfUtc;
-                        if (entry.Json == null || age >= (entry.Pinned ? TimeSpan.FromSeconds(5) : TimeSpan.FromSeconds(25)))
+                        if (entry.Json == null || age >= RefreshAfter(entry.Pinned, sinceAccess))
                             QueueIfNeeded(entry, now);
                     }
+                    givenUp = waitingForASlot.Where(e => !e.Pinned && !e.Queued && now - e.LastAccessUtc > InUseFor).ToList();
                 }
+                foreach (Entry entry in givenUp) GotASlot(entry);
             }
-        }
-
-        private string PathFor(Entry entry) => Path.Combine(directory,
-            (entry.IsIp ? "ip-" : "requests-") + entry.Key[(entry.Key.IndexOf(':') + 1)..] + ".json");
-
-        private async Task<SavedEntry?> TryRestoreAsync(Entry entry, CancellationToken cancellationToken)
-        {
-            try
-            {
-                string path = PathFor(entry);
-                if (!File.Exists(path)) return null;
-                string text = await File.ReadAllTextAsync(path, cancellationToken);
-                SavedEntry? saved = JsonConvert.DeserializeObject<SavedEntry>(text);
-                if (saved == null || saved.SecurityVersion != CurrentSecurityVersion || saved.Key != entry.Key || saved.IsIp != entry.IsIp
-                    || !IsFresh(saved.AsOfUtc, DateTimeOffset.UtcNow)) return null;
-                ValidateBody(entry.IsIp, saved.Json);
-                return saved;
-            }
-            catch (OperationCanceledException) { throw; }
-            catch { return null; }
-        }
-
-        private async Task SaveAsync(Entry entry, string json, DateTimeOffset asOfUtc,
-            CancellationToken cancellationToken)
-        {
-            try
-            {
-                Directory.CreateDirectory(directory);
-                string path = PathFor(entry);
-                string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                try
-                {
-                    var saved = new SavedEntry { SecurityVersion = CurrentSecurityVersion, Key = entry.Key, IsIp = entry.IsIp, Json = json, AsOfUtc = asOfUtc };
-                    await File.WriteAllTextAsync(temp, JsonConvert.SerializeObject(saved), cancellationToken);
-                    File.Move(temp, path, overwrite: true);
-                }
-                finally { try { if (File.Exists(temp)) File.Delete(temp); } catch { } }
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
-            catch (Exception ex) { reportError?.Invoke(ex); }
         }
 
         private static void ValidateBody(bool isIp, string json)

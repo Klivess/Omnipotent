@@ -337,11 +337,15 @@ namespace Omnipotent.Services.OmniBlox
         /// <summary>The map report on the game's current files (score, play area, findings, the plan); null when it has no world yet.</summary>
         public static object? Map(StudioContext ctx, string gameId)
         {
-            var ws = ctx.Workspace(gameId);
-            if (!ws.Exists) return null;
-            var result = ctx.Compile(gameId, placeFile: false);
-            var scene = ws.LoadScene();
-            var analysis = Build.MapReport.Analyze(scene, result.Parts, result.Terrain, ws.LoadManifest(), catalog: ctx.CatalogLookup());
+            if (!ctx.Workspace(gameId).Exists) return null;
+            return Map(ctx, ctx.CompileWorld(gameId));
+        }
+
+        /// <summary>The map report on a world already compiled.</summary>
+        public static object Map(StudioContext ctx, CompiledWorld result)
+        {
+            var scene = result.Scene;
+            var analysis = Build.MapReport.Analyze(scene, result.Parts, result.Terrain, result.Manifest, catalog: ctx.CatalogLookup());
             return new
             {
                 analysis.Score,

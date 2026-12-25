@@ -353,6 +353,25 @@ namespace Omnipotent.Services.OmniDefence
             return next.Count <= BeaconsPerMinute;
         }
 
+        private long deviceErrorLoggedTick = long.MinValue;
+
+        /// <summary>
+        /// On another thread. Not awaiting the write was not enough: SQLite's async calls do their work
+        /// before they return, so the request waited for the disk, up to 45 s. The answer never depended on it.
+        /// </summary>
+        private void SaveDeviceInBackground(string deviceId, string ip, long seenUtc, string? beaconJson) => _ = Task.Run(async () =>
+        {
+            try { await store.UpsertDeviceAsync(deviceId, ip, seenUtc, beaconJson); }
+            catch (Exception ex)
+            {
+                // The device's next beacon writes the row again; one line in 5 minutes is enough.
+                long now = Environment.TickCount64, last = Interlocked.Read(ref deviceErrorLoggedTick);
+                if (last != long.MinValue && now - last < 300_000) return;
+                if (Interlocked.CompareExchange(ref deviceErrorLoggedTick, now, last) == last)
+                    await ServiceLogError(ex, "OmniDefence could not save a browser beacon's device.");
+            }
+        });
+
         /// <summary>
         /// Folds a validated beacon into the IP's fingerprint. Returns false when the payload
         /// is unusable. Evidence, not proof: a forged "perfect human" beacon still loses to
@@ -372,7 +391,7 @@ namespace Omnipotent.Services.OmniDefence
                 if (ips.Count < 64) ips[ip] = 0;
                 ipsForDevice = ips.Count;
                 if (deviceIps.Count > 100_000) deviceIps.Clear();
-                _ = store.UpsertDeviceAsync(parsed.DeviceId, ip, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), parsed.CompactJson);
+                SaveDeviceInBackground(parsed.DeviceId, ip, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), parsed.CompactJson);
             }
 
             fingerprints.Post(ip, fp => BeaconAnalyzer.Merge(fp, parsed, ipsForDevice), urgent: true);

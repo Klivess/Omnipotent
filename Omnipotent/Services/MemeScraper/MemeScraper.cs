@@ -137,6 +137,7 @@ namespace Omnipotent.Services.MemeScraper
             var stop = cancellationToken.Token;
             loadingData = true;
             startupClock.Start();
+            StartLoadingScrapeLog(stop);
             // Routes first. Registering one is a dictionary insert, but they used to be created only
             // after every source/niche/reel file had been read one at a time through DataUtil's queue,
             // so /memescraper/* didn't exist for the whole load. Data-backed routes now hold a request
@@ -158,8 +159,7 @@ namespace Omnipotent.Services.MemeScraper
                 await Task.WhenAll(
                     TimeStep("sources", sources.LoadAllInstagramSources),
                     TimeStep("niches", sources.LoadNiches),
-                    TimeStep("reels", media.LoadAllScrapedInstagramReels),
-                    TimeStep("scrape history", LoadScrapeLogAsync));
+                    TimeStep("reels", media.LoadAllScrapedInstagramReels));
                 if (stop.IsCancellationRequested)
                 {
                     // Quit during the load; after a restart the newer ServiceMain publishes its own data and starts the loops.
@@ -196,7 +196,13 @@ namespace Omnipotent.Services.MemeScraper
                 : load.Via == "index"
                     ? $" Reels came from the reel index ({FormatBytes(load.IndexBytes)}, {load.IndexMs} ms); checking it against the reel files in the background."
                     : $" Reels were read from {load.FilesRead:n0} file(s) ({load.IndexProblem ?? "no index"}); writing the reel index for the next start.";
-            await ServiceLog($"MemeScraper data loaded in {startup.DataLoadMs} ms: {SourceManager.InstagramSources.Count} Instagram sources, {SourceManager.AllNiches.Count} niches, {mediaManager.Count} reels. Steps: {string.Join(", ", startup.Steps.Select(s => $"{s.Key} {s.Value} ms"))}.{how}");
+            string steps, history;
+            lock (startup) // the scrape history may be adding its own time
+            {
+                steps = string.Join(", ", startup.Steps.Where(s => s.Key != "scrape history").Select(s => $"{s.Key} {s.Value} ms"));
+                history = scrapeHistoryMs is long ms ? $"loaded in {ms} ms" : "still loading";
+            }
+            await ServiceLog($"MemeScraper data loaded in {startup.DataLoadMs} ms: {SourceManager.InstagramSources.Count} Instagram sources, {SourceManager.AllNiches.Count} niches, {mediaManager.Count} reels. Steps: {steps}. Scrape history: {history}.{how}");
             _ = ReportReconcileAsync(mediaManager);
         }
 
@@ -536,8 +542,8 @@ namespace Omnipotent.Services.MemeScraper
                 {
                     report.FinishedUtc = DateTime.UtcNow;
                     currentScrape = null;
-                    try { await scrapeLog.AppendAsync(report); }
-                    catch (Exception ex) { _ = ServiceLogError(ex, "Couldn't record a scrape in the scrape history."); }
+                    // Not waited for: while the history is still being read, its line waits for that. The report is in memory at once.
+                    _ = RecordScrapeAsync(report);
                     // A source deleted mid-scrape must stay deleted; saving it would resurrect its file.
                     if (SourceManager.IsRegistered(source)) await SourceManager.SaveInstagramSource(source);
                 }
@@ -551,6 +557,12 @@ namespace Omnipotent.Services.MemeScraper
                 }
             }
             return report;
+        }
+
+        private async Task RecordScrapeAsync(ScrapeReport report)
+        {
+            try { await scrapeLog.AppendAsync(report); }
+            catch (Exception ex) { _ = ServiceLogError(ex, "Couldn't record a scrape in the scrape history."); }
         }
 
         /// <summary>True when the library already has this reel. A shortcode is its post id in another base, which finds reels saved without one.</summary>
@@ -820,7 +832,8 @@ namespace Omnipotent.Services.MemeScraper
                 try
                 {
                     // Health must answer during startup (it reports the loading state); the rest need data.
-                    await RegisterRouteAsync(path, Guard(path, handler, requiresData: path != "/memescraper/scraperHealth"), method, permission);
+                    await RegisterRouteAsync(path, Guard(path, handler, requiresData: path != "/memescraper/scraperHealth",
+                        requiresHistory: path is "/memescraper/dashboard" or "/memescraper/scrapeHistory"), method, permission);
                     registered++;
                 }
                 catch (Exception ex)
@@ -832,10 +845,11 @@ namespace Omnipotent.Services.MemeScraper
         }
 
         /// <summary>Uniform error envelope so one route's bug never takes the request down unanswered.</summary>
-        private Func<Omnipotent.Services.KliveAPI.KliveAPI.UserRequest, Task> Guard(string path, Func<Omnipotent.Services.KliveAPI.KliveAPI.UserRequest, Task> handler, bool requiresData = true) => async request =>
+        private Func<Omnipotent.Services.KliveAPI.KliveAPI.UserRequest, Task> Guard(string path, Func<Omnipotent.Services.KliveAPI.KliveAPI.UserRequest, Task> handler, bool requiresData = true, bool requiresHistory = false) => async request =>
         {
             try
             {
+                var waited = System.Diagnostics.Stopwatch.StartNew();
                 if (requiresData && !dataReady.Task.IsCompleted)
                 {
                     // Loading takes seconds; hold the request rather than fail a page that opened mid-startup.
@@ -847,6 +861,12 @@ namespace Omnipotent.Services.MemeScraper
                         ? "MemeScraper failed to load its data: " + dataReady.Task.Exception?.GetBaseException().Message
                         : "MemeScraper is still loading its data; try again in a moment.";
                     await request.ReturnResponse(JsonConvert.SerializeObject(new { error = why }), code: HttpStatusCode.ServiceUnavailable);
+                    return;
+                }
+                // The scrape history loads by itself; it gets what is left of the same wait.
+                if (requiresHistory && await scrapeLog.WaitLoadedAsync(DataWaitTimeout - waited.Elapsed) is { } missing)
+                {
+                    await request.ReturnResponse(JsonConvert.SerializeObject(new { error = missing }), code: HttpStatusCode.ServiceUnavailable);
                     return;
                 }
                 await handler(request);
@@ -1131,6 +1151,7 @@ namespace Omnipotent.Services.MemeScraper
                 }).ToList(),
                 RecentScrapes = scrapeLog.Latest(50),
                 ScrapeHistoryCount = scrapeLog.Count,
+                ScrapeHistoryLoaded = scrapeLog.Loaded, // until then the two above are short
                 ProviderCheck = lastProviderCheck,
                 ProfileRefresh = lastProfileRefresh,
                 ScrapeIntervalHours = scrapeIntervalHoursCache,

@@ -17,6 +17,13 @@ namespace Omnipotent.Services.Demiurge
         private readonly Action<string> log;
         private readonly object gate = new();
         private List<Steward> stewards = new();
+        /// <summary>
+        /// What readers see, so that nobody asking for a Steward waits while another one's record is flushed to
+        /// the disk. Source of truth: <see cref="stewards"/>, loaded from the index file. Writers: only
+        /// <see cref="Publish"/>, called under the lock after a load or a successful save. Never older than the
+        /// last successful save, and the objects in it are the live ones, so field changes show at once.
+        /// </summary>
+        private volatile Steward[] published = [];
         private string? loadError;
 
         public StewardStore(Action<string> log, string? indexFilePath = null)
@@ -34,11 +41,12 @@ namespace Omnipotent.Services.Demiurge
 
         private void LoadLocked()
         {
-            if (!StewardDurableFile.Exists(indexPath)) { stewards = new List<Steward>(); loadError = null; return; }
+            if (!StewardDurableFile.Exists(indexPath)) { stewards = new List<Steward>(); loadError = null; Publish(); return; }
             try
             {
                 stewards = StewardDurableFile.LoadOrRecover<List<Steward>>(indexPath, "StewardStore", log, out string? recovered);
                 loadError = null;
+                Publish();
                 if (recovered != null) CacheDeps.Bump(CacheKey);
             }
             catch (Exception ex)
@@ -47,6 +55,7 @@ namespace Omnipotent.Services.Demiurge
                 // every Steward record with this empty list. Writes are refused until the index loads again.
                 loadError = ex.Message;
                 stewards = new List<Steward>();
+                Publish();
                 string? kept = StewardDurableFile.PreserveUnreadable(indexPath, log, "StewardStore");
                 log($"StewardStore: failed to load index ({ex.Message}). No Stewards are loaded and Steward changes are " +
                     $"refused until {Path.GetFileName(indexPath)} reads again" +
@@ -70,7 +79,12 @@ namespace Omnipotent.Services.Demiurge
         private void SaveLocked()
         {
             StewardDurableFile.WriteAllText(indexPath, JsonConvert.SerializeObject(stewards, Formatting.Indented), keepBackup: true);
+            // Before the callers bump the cache key: an answer built under the new version must not use the old list.
+            // After a save that throws, readers keep the last list that was saved.
+            Publish();
         }
+
+        private void Publish() => published = stewards.ToArray();
 
         public Steward CreateSteward(string name, string goal, double tokenBudgetUsd, double moneyBudgetUsd,
             double moneyAutonomousThresholdUsd, int subAgentCap, string? stewardID = null)
@@ -115,13 +129,13 @@ namespace Omnipotent.Services.Demiurge
         public Steward? GetSteward(string stewardID)
         {
             CacheDeps.NoteRead(CacheKey);
-            lock (gate) return stewards.FirstOrDefault(p => p.StewardID == stewardID);
+            return published.FirstOrDefault(p => p.StewardID == stewardID);
         }
 
         public List<Steward> ListStewards()
         {
             CacheDeps.NoteRead(CacheKey);
-            lock (gate) return stewards.ToList();
+            return published.ToList();
         }
 
         /// <summary>Persists a mutation to an existing Steward (status flips, budget increases, channel ID).</summary>

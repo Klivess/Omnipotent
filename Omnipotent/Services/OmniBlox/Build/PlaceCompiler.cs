@@ -281,6 +281,7 @@ namespace Omnipotent.Services.OmniBlox.Build
             foreach (var (path, spec) in scene.Folders)
                 if (spec.Tags.Count > 0 || spec.Config.Count > 0) FolderFor(path);
 
+            input.Placed?.Invoke(0, scene.Objects.Count); // a playtest cancelled by now stops before the models are fetched
             input.PrefetchAssets?.Invoke(scene.Objects.Where(o => o.AssetId != null).Select(o => o.AssetId!.Value).Distinct());
             var assets = new AssetSource(input);
             bool hasSpawn = false;

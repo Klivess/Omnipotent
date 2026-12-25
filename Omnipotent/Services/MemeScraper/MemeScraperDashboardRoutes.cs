@@ -84,10 +84,25 @@ namespace Omnipotent.Services.MemeScraper
         private static Task Error(UserRequest request, string message, HttpStatusCode code) =>
             Json(request, new { error = message }, code);
 
-        private async Task LoadScrapeLogAsync()
+        // Null until it is loaded; the "data loaded" line gives it when it was the faster one.
+        private long? scrapeHistoryMs;
+
+        /// <summary>
+        /// Reads the scrape history beside the rest. Only the dashboard and the scrape history page need it, but everything
+        /// used to wait for it: on 25 Dec 2026 the reels were there after 8 s and the history after 44 s.
+        /// </summary>
+        private void StartLoadingScrapeLog(CancellationToken stop)
         {
-            int unreadable = await scrapeLog.LoadAsync();
-            if (unreadable > 0) _ = ServiceLogError($"MemeScraper: skipped {unreadable} unreadable line(s) in the scrape history.");
+            _ = scrapeLog.StartLoading(TimeSpan.FromSeconds(30), (unreadable, ms) =>
+            {
+                lock (startup)
+                {
+                    startup.Steps["scrape history"] = ms;
+                    scrapeHistoryMs = ms;
+                }
+                if (unreadable > 0) _ = ServiceLogError($"MemeScraper: skipped {unreadable} unreadable line(s) in the scrape history.");
+                _ = ServiceLog($"MemeScraper scrape history loaded in {ms} ms: {scrapeLog.Count:n0} scrape(s).", false);
+            }, (ex, again) => _ = ServiceLogError(ex, "MemeScraper couldn't load its scrape history" + (again ? "; trying once more in 30 s." : ". Scraping goes on, and new scrapes are still added to it.")), stop);
         }
 
         /// <summary>Reads the three scheduler settings (creating them with defaults) and caches them for health.</summary>

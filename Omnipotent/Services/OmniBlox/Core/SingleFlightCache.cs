@@ -22,7 +22,9 @@ namespace Omnipotent.Services.OmniBlox.Core
         private sealed class Entry
         {
             public required DateTime CreatedUtc { get; init; }
-            public required Lazy<Task<object>> Value { get; init; }
+            public Lazy<Task<object>> Value { get; set; } = null!; // set before the entry is shared
+            /// <summary>When the computation finished (ticks); 0 until then.</summary>
+            public long CompletedTicks;
         }
 
         private readonly TimeSpan keepFor;
@@ -32,11 +34,17 @@ namespace Omnipotent.Services.OmniBlox.Core
         private readonly ConcurrentDictionary<string, Entry> entries = new(StringComparer.Ordinal);
         private readonly int maxQueued;
         private readonly TimeSpan queueFor;
+        private readonly bool ageFromCompletion;
         private int computing;
         private int queued;
 
-        public SingleFlightCache(TimeSpan keepFor, int maxEntries, int maxConcurrent, Func<DateTime>? clock = null, int maxQueued = 16, TimeSpan? queueFor = null)
+        /// <param name="ageFromCompletion">
+        /// Count <paramref name="keepFor"/> from when a result was ready, not from when it was asked for: with a short life,
+        /// a computation that took longer than that would be out of date the moment it finished.
+        /// </param>
+        public SingleFlightCache(TimeSpan keepFor, int maxEntries, int maxConcurrent, Func<DateTime>? clock = null, int maxQueued = 16, TimeSpan? queueFor = null, bool ageFromCompletion = false)
         {
+            this.ageFromCompletion = ageFromCompletion;
             this.maxQueued = maxQueued;
             this.queueFor = queueFor ?? TimeSpan.FromMinutes(2);
             this.keepFor = keepFor;
@@ -52,13 +60,29 @@ namespace Omnipotent.Services.OmniBlox.Core
         /// The cached value for the key, computing it once however many callers ask at the same time. A computation that
         /// throws is not kept: its callers get the exception and the next caller tries again.
         /// </summary>
-        public async Task<T> GetAsync<T>(string key, Func<T> build) where T : class
+        /// <param name="keep">Says whether a finished result may be given to later callers too; those already waiting get it either way.</param>
+        public Task<T> GetAsync<T>(string key, Func<T> build, Func<T, bool>? keep = null) where T : class =>
+            GetCoreAsync(key, () => Task.Run(build), keep);
+
+        /// <summary>
+        /// <see cref="GetAsync{T}"/> for a computation that awaits something itself (another cache, say). It holds its place
+        /// among the computations while it waits, so what it waits for must never wait for this cache.
+        /// </summary>
+        public Task<T> GetAwaitedAsync<T>(string key, Func<Task<T>> build, Func<T, bool>? keep = null) where T : class =>
+            GetCoreAsync(key, () => Task.Run(build), keep);
+
+        private async Task<T> GetCoreAsync<T>(string key, Func<Task<T>> build, Func<T, bool>? keep) where T : class
         {
             while (true)
             {
                 var now = clock();
-                var entry = entries.GetOrAdd(key, _ => new Entry { CreatedUtc = now, Value = new Lazy<Task<object>>(() => ComputeAsync(build)) });
-                if (now - entry.CreatedUtc >= keepFor && entry.Value.IsValueCreated && entry.Value.Value.IsCompleted)
+                var entry = entries.GetOrAdd(key, _ =>
+                {
+                    var made = new Entry { CreatedUtc = now };
+                    made.Value = new Lazy<Task<object>>(() => FillAsync(key, made, build, keep));
+                    return made;
+                });
+                if (entry.Value.IsValueCreated && entry.Value.Value.IsCompleted && now - AgeFrom(entry) >= keepFor)
                 {
                     entries.TryRemove(new KeyValuePair<string, Entry>(key, entry));
                     continue;
@@ -76,7 +100,21 @@ namespace Omnipotent.Services.OmniBlox.Core
             }
         }
 
-        private async Task<object> ComputeAsync<T>(Func<T> build) where T : class
+        private DateTime AgeFrom(Entry entry) =>
+            ageFromCompletion && Interlocked.Read(ref entry.CompletedTicks) is > 0 and var ticks ? new DateTime(ticks, DateTimeKind.Utc) : entry.CreatedUtc;
+
+        private async Task<object> FillAsync<T>(string key, Entry entry, Func<Task<T>> build, Func<T, bool>? keep) where T : class
+        {
+            var value = await ComputeAsync(build);
+            Interlocked.Exchange(ref entry.CompletedTicks, clock().Ticks);
+            // Taken out before anyone is answered, so that only those already waiting share it.
+            if (keep != null && !keep(value)) entries.TryRemove(new KeyValuePair<string, Entry>(key, entry));
+            // Large results must not stay in memory just because nobody asks again.
+            else if (ageFromCompletion) _ = Task.Delay(keepFor).ContinueWith(_ => entries.TryRemove(new KeyValuePair<string, Entry>(key, entry)), TaskScheduler.Default);
+            return value;
+        }
+
+        private async Task<T> ComputeAsync<T>(Func<Task<T>> build) where T : class
         {
             if (!work.Wait(0))
             {
@@ -90,8 +128,8 @@ namespace Omnipotent.Services.OmniBlox.Core
             Interlocked.Increment(ref computing);
             try
             {
-                // Off the caller's thread: the first caller would otherwise compute inside Lazy's lock.
-                return await Task.Run(() => (object)build());
+                // Off the caller's thread (see GetAsync): the first caller would otherwise compute inside Lazy's lock.
+                return await build();
             }
             finally
             {

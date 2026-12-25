@@ -5,6 +5,8 @@ using Omnipotent.Services.Demiurge.Stimulus;
 
 namespace Omnipotent.Tests.Demiurge
 {
+    // A replay takes up the waiting files of every queue, so tests that use queues must take turns.
+    [Collection("DemiurgeSerial")]
     public class StimulusQueueTests
     {
         // Only ends a hang: every envelope is flushed to disk, which takes seconds on a busy machine.

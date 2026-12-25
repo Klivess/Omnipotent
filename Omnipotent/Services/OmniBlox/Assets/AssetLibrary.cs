@@ -151,9 +151,13 @@ namespace Omnipotent.Services.OmniBlox.Assets
 
         // The studio overview reads these counts on every poll. They are kept until a write that can move
         // them (statsVersion, bumped after the commit). They were counted under the library lock until Dec 2026,
-        // so the harvester's writes waited for every count; now one reader counts at a time on a read
-        // connection (countGate), and while it does a page is shown the last copy (Stats) and background work waits
-        // for the figures (CurrentStats). A count never takes the library lock, and no write takes countGate.
+        // so the harvester's writes waited for every count; now one counts at a time on a read
+        // connection (countGate). A page never counts: it is shown the last copy while a background task makes the
+        // next (Stats). Background work waits for the figures (CurrentStats). A count never takes the library lock,
+        // and no write takes countGate.
+        // The kept copy: its source of truth is the assets table, its writers are the methods that call CountsChanged,
+        // and it has no fixed age, because a reader who finds it behind always starts a new count (at most one, and not
+        // before MinCountGap or the last count's own length has passed). CurrentStats is the way straight to the table.
         private readonly object countGate = new();
         private sealed record StatsSnapshot(long Version, LibraryStats Stats);
         private volatile StatsSnapshot? statsCache;
@@ -164,6 +168,28 @@ namespace Omnipotent.Services.OmniBlox.Assets
         // Assets page load for 4 to 19 minutes (11 Nov 2026), and every later poll piled up behind it.
         internal static readonly TimeSpan StatsWaitCached = TimeSpan.FromMilliseconds(100);
         internal static readonly TimeSpan StatsWaitCold = TimeSpan.FromSeconds(2);
+
+        /// <summary>How long a page waits for a count when there is an older copy to show (tests that write and then read wait longer).</summary>
+        internal TimeSpan CachedWait { get; set; } = StatsWaitCached;
+        /// <summary>How long a page waits for the first count of all.</summary>
+        internal TimeSpan ColdWait { get; set; } = StatsWaitCold;
+        /// <summary>
+        /// The least time between a count and the next one a page starts; as long as the last count took, if that is
+        /// more. The harvester writes every half minute, so on a disk where a count takes minutes the dashboard's polls
+        /// would otherwise keep one running all day.
+        /// </summary>
+        internal TimeSpan MinCountGap { get; set; } = TimeSpan.FromSeconds(5);
+
+        private readonly object countStart = new();
+        private Task<Exception?>? counting;   // guarded by countStart; the count a page waits for, or the start-up's
+        private readonly System.Diagnostics.Stopwatch sinceCount = new(); // guarded by countStart
+        private TimeSpan lastCountTook;
+
+        /// <summary>How long the last count took.</summary>
+        public TimeSpan LastCountTook { get { lock (countStart) return lastCountTook; } }
+
+        /// <summary>Hears of a count for a page that failed (the page keeps its older copy, so nothing else would say so).</summary>
+        public Action<Exception>? CountFailed { get; set; }
 
         /// <summary>
         /// The rows the download step takes. The harvester's backlog is counted with the same test: counting rows
@@ -802,6 +828,9 @@ WHERE asset_id = $id";
 
         private readonly System.Collections.Concurrent.ConcurrentDictionary<long, (DateTime Stamp, byte[] Bytes)> modelBytes = new();
         private const int MaxModelBytes = 600;
+        private int prefetches;
+        /// <summary>How many times models were fetched ahead (tests check that every kind of build does it).</summary>
+        internal int Prefetches => Volatile.Read(ref prefetches);
 
         /// <summary>
         /// Fetches the files of models about to be placed, several at a time. A disk that takes half a second a request
@@ -809,6 +838,7 @@ WHERE asset_id = $id";
         /// </summary>
         public void Prefetch(IEnumerable<long> assetIds)
         {
+            Interlocked.Increment(ref prefetches);
             var wanted = assetIds.Distinct().Take(MaxModelBytes).ToList();
             var missing = wanted.Where(id => !modelBytes.ContainsKey(id)).ToList();
             // Make room first: clearing on the way would throw away what was just fetched.
@@ -909,26 +939,66 @@ FROM assets_fts JOIN assets a ON a.asset_id = assets_fts.asset_id WHERE assets_f
         }
 
         /// <summary>
-        /// The counts for a page, which must not wait: while another reader counts it gets the last ones, however old.
+        /// The counts for a page, which must not wait: when they are behind it starts a count in the background, gives it
+        /// a moment, and otherwise shows the last ones, however old, or says they are coming. The reader used to count
+        /// for itself, which on the server's busy disk held overview polls for up to 9 minutes (24 Dec 2026).
         /// What decides or reports something from them reads <see cref="CurrentStats"/>.
         /// </summary>
         public LibraryStats Stats()
         {
-            var cached = statsCache;
-            if (cached != null && cached.Version == Interlocked.Read(ref statsVersion)) return cached.Stats;
-            bool taken = false;
+            if (db == null) throw NotOpen();
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            while (true)
+            {
+                var cached = statsCache;
+                if (cached != null && cached.Version == Interlocked.Read(ref statsVersion)) return cached.Stats;
+                if (EnsureCounting(haveCounts: cached != null) is not { } count) return cached!.Stats; // counted a moment ago
+                var left = (cached != null ? CachedWait : ColdWait) - waited.Elapsed;
+                // A wait with a limit never runs the task on this thread.
+                if (left <= TimeSpan.Zero || !count.Wait(left)) return statsCache?.Stats ?? new LibraryStats { Counting = true };
+                if (count.Result is { } failed)
+                {
+                    if (statsCache is { } kept) return kept.Stats;
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failed);
+                }
+                // Counted, but perhaps from before the last write: look again.
+            }
+        }
+
+        /// <summary>
+        /// The count in progress for the pages, or a new one; null when there are counts to show and the last was made too
+        /// short a time ago. Its result is what went wrong, if anything.
+        /// </summary>
+        private Task<Exception?>? EnsureCounting(bool haveCounts)
+        {
+            lock (countStart)
+            {
+                if (counting is { IsCompleted: false }) return counting;
+                // Zero means no gap at all (tests).
+                var gap = MinCountGap > TimeSpan.Zero && lastCountTook > MinCountGap ? lastCountTook : MinCountGap;
+                if (haveCounts && sinceCount.IsRunning && sinceCount.Elapsed < gap) return null;
+                return counting = Task.Run(CountIfBehind);
+            }
+        }
+
+        private Exception? CountIfBehind()
+        {
             try
             {
-                Monitor.TryEnter(countGate, cached != null ? StatsWaitCached : StatsWaitCold, ref taken);
-                // Another reader is counting: show the last counts, or say they are coming.
-                if (!taken) return statsCache?.Stats ?? new LibraryStats { Counting = true };
-                cached = statsCache; // the count waited for may be all that was needed
-                if (cached != null && cached.Version == Interlocked.Read(ref statsVersion)) return cached.Stats;
-                return Count().Stats;
+                lock (countGate)
+                {
+                    // Background work may have counted while this waited for its turn.
+                    if (statsCache is not { } cached || cached.Version != Interlocked.Read(ref statsVersion)) Count();
+                }
+                return null;
             }
-            finally
+            catch (Exception ex)
             {
-                if (taken) Monitor.Exit(countGate);
+                if (!IsClosing)
+                {
+                    try { CountFailed?.Invoke(ex); } catch (Exception) { } // a log that fails must not hide the count's own error
+                }
+                return ex;
             }
         }
 
@@ -955,9 +1025,22 @@ FROM assets_fts JOIN assets a ON a.asset_id = assets_fts.asset_id WHERE assets_f
         private StatsSnapshot Count()
         {
             long version = Interlocked.Read(ref statsVersion);
-            var fresh = new StatsSnapshot(version, Read(ComputeStats));
-            statsCache = fresh;
-            return fresh;
+            var took = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                var fresh = new StatsSnapshot(version, Read(ComputeStats));
+                statsCache = fresh;
+                return fresh;
+            }
+            finally
+            {
+                // A count that failed counts too: a disk in trouble is not asked again at once.
+                lock (countStart)
+                {
+                    lastCountTook = took.Elapsed;
+                    sinceCount.Restart();
+                }
+            }
         }
 
         private static LibraryStats ComputeStats(SqliteConnection conn)
@@ -1012,6 +1095,28 @@ FROM assets_fts JOIN assets a ON a.asset_id = assets_fts.asset_id WHERE assets_f
             lock (countGate)
             {
                 if (statsCache == null) Count();
+            }
+        }
+
+        /// <summary>
+        /// Start-up: reads the file ahead (<paramref name="readAhead"/>), then counts, in the background. From the moment
+        /// this returns until the count is done, pages wait for it instead of starting a count of their own beside the
+        /// read-ahead; background work (<see cref="CurrentStats"/>) still counts for itself. A read-ahead that fails is
+        /// reported to <see cref="CountFailed"/> and the count goes on without it. The result is what went wrong with the count, if anything.
+        /// </summary>
+        public Task<Exception?> WarmStatsAfter(Action readAhead)
+        {
+            lock (countStart)
+            {
+                return counting = Task.Run(() =>
+                {
+                    try { readAhead(); }
+                    catch (Exception ex)
+                    {
+                        try { CountFailed?.Invoke(ex); } catch (Exception) { }
+                    }
+                    return CountIfBehind();
+                });
             }
         }
 

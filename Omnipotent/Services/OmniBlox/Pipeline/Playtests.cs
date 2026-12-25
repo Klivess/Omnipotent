@@ -140,6 +140,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 GameId = game.GameId,
                 Workspace = ws,
                 LoadAsset = ctx.Library.LoadModel,
+                PrefetchAssets = ctx.Library.Prefetch,
                 AssetInfo = ctx.AssetInfo,
                 Products = game.Products,
                 TelemetryUrl = ctx.TelemetryUrl,

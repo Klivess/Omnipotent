@@ -218,19 +218,24 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             return state;
         }
 
-        private static void RewriteDurablyLocked(string path, IReadOnlyCollection<string> lines)
+        internal static void RewriteDurablyLocked(string path, IReadOnlyCollection<string> lines)
         {
+            // The whole text first, then one write: the file is written through to the disk, so each
+            // buffer-full used to be a disk request of its own.
+            using var text = new MemoryStream();
+            using (var writer = new StreamWriter(text,
+                new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+                bufferSize: 4096, leaveOpen: true))
+            {
+                foreach (string line in lines) writer.WriteLine(line);
+            }
             string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
                 using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                    bufferSize: 4096, FileOptions.WriteThrough))
-                using (var writer = new StreamWriter(stream,
-                    new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
-                    bufferSize: 4096, leaveOpen: true))
+                    bufferSize: 1, FileOptions.WriteThrough))
                 {
-                    foreach (string line in lines) writer.WriteLine(line);
-                    writer.Flush();
+                    stream.Write(text.GetBuffer(), 0, (int)text.Length);
                     stream.Flush(flushToDisk: true);
                 }
                 File.Move(tmp, path, overwrite: true);

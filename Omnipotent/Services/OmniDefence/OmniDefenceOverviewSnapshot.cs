@@ -6,7 +6,7 @@ namespace Omnipotent.Services.OmniDefence
 {
     /// <summary>
     /// Builds the expensive overview away from HTTP requests. Readers only load an
-    /// immutable, already-serialized body; the last copy also survives service restarts.
+    /// immutable, already-serialized body; a copy in a file survives service restarts.
     ///
     /// A snapshot that has aged past <see cref="MaxAge"/> is still served, marked stale with its age.
     /// It used to be withheld, on the reasoning that old numbers are worse than none; in production a
@@ -33,12 +33,22 @@ namespace Omnipotent.Services.OmniDefence
         /// </summary>
         internal static readonly TimeSpan SlowBuildReportEvery = TimeSpan.FromMinutes(30);
 
+        /// <summary>
+        /// How often the file is written while the service runs. It is read only by the next start, which
+        /// shows it with its age until its first build lands; memory is replaced after every build.
+        /// </summary>
+        internal static readonly TimeSpan SaveEvery = TimeSpan.FromMinutes(5);
+
         private readonly string path;
         private readonly Func<Task<string>> build;
         private readonly Func<DateTimeOffset> utcNow;
         private readonly Action<Exception>? reportError;
         private readonly TimeSpan slowBuildAfter;
         private Snapshot? current;
+        // One writer of the file at a time, and what it last wrote. A write that failed leaves both as they were.
+        private readonly object fileLock = new();
+        private Snapshot? inFile;
+        private DateTimeOffset? fileWrittenUtc;
         // UTC ticks of the build under way, 0 when none: a long, so the status route reads it whole.
         private long buildStartedTicks;
         private string step = "";
@@ -82,8 +92,39 @@ namespace Omnipotent.Services.OmniDefence
                 // Refuse a torn file. Any complete one is worth showing until the first build lands.
                 if (JObject.Parse(snapshot.Json).Count == 0) return;
                 Volatile.Write(ref current, snapshot);
+                lock (fileLock) inFile = snapshot;
             }
             catch (Exception ex) { reportError?.Invoke(ex); }
+        }
+
+        /// <summary>Writes the file if memory holds a newer overview: the last thing the service does with it as it stops.</summary>
+        public void SaveOnStop() => SaveFile(evenIfRecent: true);
+
+        private void SaveFile(bool evenIfRecent)
+        {
+            lock (fileLock)
+            {
+                // Read inside the lock: whoever writes last writes the newest.
+                Snapshot? snapshot = Volatile.Read(ref current);
+                if (snapshot == null || ReferenceEquals(snapshot, inFile)) return;
+                DateTimeOffset now = utcNow();
+                if (!evenIfRecent && fileWrittenUtc is { } written && now >= written && now - written < SaveEvery) return;
+
+                string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                    File.WriteAllText(temp, JsonConvert.SerializeObject(snapshot), Encoding.UTF8);
+                    File.Move(temp, path, overwrite: true);
+                    inFile = snapshot;
+                    fileWrittenUtc = now;
+                }
+                catch (Exception ex) { reportError?.Invoke(ex); }
+                finally
+                {
+                    try { if (File.Exists(temp)) File.Delete(temp); } catch { }
+                }
+            }
         }
 
         /// <summary>How long the last build took. The overview reports it, so a slow build is visible.</summary>
@@ -138,18 +179,7 @@ namespace Omnipotent.Services.OmniDefence
             // Publish even if persistence fails: the running API should still be fast.
             Volatile.Write(ref current, snapshot);
 
-            string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                await File.WriteAllTextAsync(temp, JsonConvert.SerializeObject(snapshot), Encoding.UTF8);
-                File.Move(temp, path, overwrite: true);
-            }
-            catch (Exception ex) { reportError?.Invoke(ex); }
-            finally
-            {
-                try { if (File.Exists(temp)) File.Delete(temp); } catch { }
-            }
+            SaveFile(evenIfRecent: false);
         }
 
         /// <summary>Whether a build that has overrun is worth another line in the log.</summary>

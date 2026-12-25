@@ -103,10 +103,14 @@ namespace Omnipotent.Services.OmniDefence
             startup.Begin();
             CloseRoutes();
             _ = ReportSlowStartupAsync();
+            // Set once the fingerprints are in, or never will be. The overview's first full count waits for it.
+            var fingerprintsRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             try
             {
                 Directory.CreateDirectory(OmniPaths.GetPath(OmniPaths.GlobalPaths.OmniDefenceDirectory));
                 store = new OmniDefenceStore(OmniPaths.GetPath(OmniPaths.GlobalPaths.OmniDefenceDatabaseFile));
+
+                store.OverviewCounts.FullCountsAfter = fingerprintsRead.Task;
 
                 // The gate first, from its own small file: it needs no database, so blocked IPs and
                 // honeypot routes are judged from the first request of the start. Until the records
@@ -145,6 +149,8 @@ namespace Omnipotent.Services.OmniDefence
 
                 await startup.Step("settings", LoadSettingsAsync);
                 OmniDefenceStore.ReadCost? ipCost = null;
+                // A setting that cannot be read, or not in time, leaves the switch on and never the start waiting.
+                try { store.ParallelRecordLoad = await GetBoolOmniSetting(ParallelRecordLoadSetting, defaultValue: true).WaitAsync(TimeSpan.FromSeconds(5)); } catch { }
                 await startup.Step("IP records", async () => ipCost = await tracker.LoadAsync());
                 if (ipCost != null) startup.Detail("IP records", ipCost.ToString());
                 // Straight after the records, so no later step that fails can leave scoring off. A
@@ -198,12 +204,17 @@ namespace Omnipotent.Services.OmniDefence
                     overviewSnapshot = snapshot;
                     snapshot.LoadFromDisk();
                     var refreshCts = new CancellationTokenSource();
-                    ServiceQuitRequest += () => refreshCts.Cancel();
+                    ServiceQuitRequest += () =>
+                    {
+                        refreshCts.Cancel();
+                        snapshot.SaveOnStop();
+                    };
                     _ = Task.Run(() => snapshot.RunAsync(refreshCts.Token));
 
                     var reads = new OmniDefenceReadSnapshotCache(Path.Combine(
                         OmniPaths.GetPath(OmniPaths.GlobalPaths.OmniDefenceDirectory), "read-snapshots"),
-                        ex => _ = ServiceLogError(ex, "OmniDefence read snapshot refresh failed."));
+                        ex => _ = ServiceLogError(ex, "OmniDefence read snapshot refresh failed."),
+                        msg => _ = ServiceLog(msg));
                     reads.RemoveLegacyAuditSnapshots();
                     readSnapshots = reads;
                     var readCts = new CancellationTokenSource();
@@ -224,14 +235,18 @@ namespace Omnipotent.Services.OmniDefence
                 await ServiceLog($"OmniDefence start-up took {startup.Summary()}.");
 
                 // After the routes, never before them: nothing on the start path waits for these.
-                _ = Task.Run(FinishStartupAsync);
+                _ = Task.Run(() => FinishStartupAsync(fingerprintsRead));
             }
             catch (Exception ex)
             {
+                fingerprintsRead.TrySetResult();
                 startup.Failed(ex);
                 await ServiceLogError(ex, "OmniDefence failed to start.");
             }
         }
+
+        /// <summary>Off: start-up reads the IP records with one statement, one page at a time. Read once, at a start.</summary>
+        internal const string ParallelRecordLoadSetting = "OmniDefence_ParallelRecordLoad";
 
         /// <summary>Off: every overview build walks its windows of the request log again. Read before each build.</summary>
         internal const string OverviewRunningCountsSetting = "OmniDefence_OverviewRunningCounts";
@@ -250,12 +265,14 @@ namespace Omnipotent.Services.OmniDefence
         /// took 193.8 s of a 318.5 s start on 11 Nov 2026, and every /omnidefence route waited for
         /// it. The engine queues signals and commands until it has loaded, and each route answers
         /// without it, so it now loads once the service is up. The profile links follow: they read
-        /// only the audit rows added since the last start. One after the other, because each holds
-        /// one of the two read slots while it reads.
+        /// only the audit rows added since the last start. One after the other, on the one read slot
+        /// for background work, and the fingerprints before the overview's first full count, which
+        /// can hold that slot for minutes.
         /// </summary>
-        private async Task FinishStartupAsync()
+        private async Task FinishStartupAsync(TaskCompletionSource fingerprintsRead)
         {
-            await startup.Step("fingerprinting", StartFingerprintingAsync);
+            try { await startup.Step("fingerprinting", StartFingerprintingAsync); }
+            finally { fingerprintsRead.TrySetResult(); }
             await CatchUpProfileLinksAsync();
         }
 

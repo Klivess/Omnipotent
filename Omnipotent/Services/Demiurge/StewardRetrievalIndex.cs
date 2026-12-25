@@ -77,7 +77,7 @@ namespace Omnipotent.Services.Demiurge
                     {
                         using (gate.Enter())
                         {
-                            using var conn = Open();
+                            using var conn = OpenForWrite();
                             using var tx = conn.BeginTransaction();
                             foreach (var evt in batch) Insert(conn, tx, evt);
                             foreach (string stewardID in batch.Select(e => e.StewardID).Distinct(StringComparer.Ordinal))
@@ -110,7 +110,7 @@ namespace Omnipotent.Services.Demiurge
 
                 using (gate.Enter())
                 {
-                    using var write = Open();
+                    using var write = OpenForWrite();
                     using var tx = write.BeginTransaction();
                     // A concurrent Ingest/refresh may already have inserted these rows. Inserts
                     // are idempotent and the cursor is recalculated from the committed rows.
@@ -243,11 +243,34 @@ LIMIT $limit;";
         private static string BuildFtsQuery(IEnumerable<string> terms) =>
             string.Join(" OR ", terms.Select(t => "\"" + t.Replace("\"", "\"\"") + "\""));
 
-        private SqliteConnection Open()
+        internal SqliteConnection Open()
         {
             var conn = new SqliteConnection(connectionString);
             conn.Open();
             return conn;
+        }
+
+        /// <summary>
+        /// A connection for adding events, whose commits do not wait for the disk one by one. A power cut
+        /// can then take the last commits back, but the rows and the cursor go together, and the event log,
+        /// which is flushed for every event, still has them: the next <see cref="EnsureFresh"/> adds them again.
+        /// Only for writers: setting this reads the schema, which a search could not be stopped during.
+        /// </summary>
+        internal SqliteConnection OpenForWrite()
+        {
+            var conn = Open();
+            try
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "PRAGMA synchronous=NORMAL;";
+                cmd.ExecuteNonQuery();
+                return conn;
+            }
+            catch
+            {
+                conn.Dispose();
+                throw;
+            }
         }
 
         private void EnsureSchema()
