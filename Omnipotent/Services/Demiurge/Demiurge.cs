@@ -228,7 +228,10 @@ namespace Omnipotent.Services.Demiurge
             ServiceLog("Demiurge: Steward file HTTP routes registered.");
             SetInitializationStage("Opening Steward history and runtime state");
             ToolCallWatch = new StewardToolCallWatch(msg => ServiceLog(msg));
-            EventLog = new StewardEventLogStore(msg => ServiceLog(msg));
+            EventLog = new StewardEventLogStore(msg => ServiceLog(msg))
+            {
+                NewestInMemoryEnabled = await SwitchIsOnAsync("Demiurge_NewestEventsInMemoryEnabled"),
+            };
             Activity = new StewardAgentActivityTracker();
             EventBroadcaster = new StewardEventBroadcaster(EventLog, msg => ServiceLog(msg), Activity);
             Digests = new StewardDigestStore(msg => ServiceLog(msg));
