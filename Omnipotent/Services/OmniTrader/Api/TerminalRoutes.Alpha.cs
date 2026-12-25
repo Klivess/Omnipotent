@@ -104,8 +104,19 @@ namespace Omnipotent.Services.OmniTrader.Api
                 string? paperId = req.userParameters.Get("paperId");
                 int limit = ParseInt(req.userParameters.Get("limit"), 200, 1, 1000);
                 int offset = ParseInt(req.userParameters.Get("offset"), 0, 0, 1_000_000);
-                var rows = await lab.ListIdeasAsync(role, text, paperId, limit, offset);
-                await Json(req, new { Total = await lab.CountIdeasAsync(role, text, paperId), Rows = rows.Select(IdeaRow) });
+                // Same defect as /alpha/papers: ListIdeasAsync + CountIdeasAsync sort and scan every idea
+                // document (JSON parse + sequential COUNT) on every call. Ideas change when the lab records
+                // them, so a page of them is kept until one is written, exactly like the papers memo.
+                string key = $"{role}|{text}|{paperId}|{limit}|{offset}";
+                long version = lab.IdeasVersion;
+                if (!(ideaPages.TryGetValue(key, out var memo) && memo.Version == version))
+                {
+                    var rows = await lab.ListIdeasAsync(role, text, paperId, limit, offset);
+                    memo = (version, new { Total = await lab.CountIdeasAsync(role, text, paperId), Rows = rows.Select(IdeaRow).ToList() });
+                    if (ideaPages.Count > 64) ideaPages.Clear();
+                    ideaPages[key] = memo;
+                }
+                await Json(req, memo.Page);
             });
 
             await Post("/alpha/idea/delete", OmniTraderPerms.AlphaManage, async req =>
@@ -189,6 +200,7 @@ namespace Omnipotent.Services.OmniTrader.Api
         private static (AlphaLab Lab, long Version, List<AlphaCandidate> Top)? overviewTop;
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Version, List<object> Rows)> candidateRows = new();
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Version, object Page)> paperPages = new();
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Version, object Page)> ideaPages = new();
 
         internal static async Task<object> AlphaOverviewAsync(AlphaLab lab)
         {

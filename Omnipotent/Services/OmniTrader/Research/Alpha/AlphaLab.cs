@@ -544,6 +544,9 @@ namespace Omnipotent.Services.OmniTrader.Research.Alpha
         /// <summary>Changes whenever any paper is written (ingest, analysis, verdicts, stars).</summary>
         public long PapersVersion => papers.Version;
 
+        /// <summary>Bumped by every write to the idea library; lets the /alpha/ideas route memoise its pages.</summary>
+        public long IdeasVersion => ideas.Version;
+
         public Task<ResearchPaper?> GetPaperAsync(string id, CancellationToken ct = default) => papers.GetAsync(id, ct);
 
         public Task<List<ResearchPaper>> ListPapersAsync(string? status = null, string? text = null, double? minRelevance = null,
