@@ -717,6 +717,8 @@ ORDER BY priority DESC, (CASE WHEN has_scripts = 0 THEN 2 ELSE 0 END) + creator_
                 Assert.Null(library.LoadModel(4));
                 File.Delete(library.CleanModelPath(1));
                 Assert.Null(library.LoadModel(1)); // the file decides, not what was fetched
+                library.Dispose();
+                library.Prefetch(new long[] { 5, 6, 7 }); // a compile during a stop reports its own errors
             }
             finally { library.Dispose(); TestSqlitePools.ClearUnder(dir.Path); }
         }

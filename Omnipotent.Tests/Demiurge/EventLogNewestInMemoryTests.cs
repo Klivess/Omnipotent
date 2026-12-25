@@ -22,11 +22,19 @@ namespace Omnipotent.Tests.Demiurge
         {
             var random = new Random(7);
             string id = NewId();
+            // Most of the log is there already (each append waits for the disk); the rest takes it past the events kept.
+            new StewardEventLogStore(_ => { }).Append(Event(id, 1));
+            File.AppendAllLines(PathOf(id), Enumerable.Range(2, 1849).Select(i =>
+            {
+                var written = Event(id, i);
+                written.Sequence = i;
+                return JsonConvert.SerializeObject(written);
+            }));
             var memory = new StewardEventLogStore(_ => { });
             var file = new StewardEventLogStore(_ => { }) { NewestInMemoryEnabled = false };
-            for (int i = 1; i <= 2600; i++)
+            for (int i = 1851; i <= 2350; i++)
             {
-                if (i == 700) File.AppendAllText(PathOf(id), "{\"Sequence\":9999,\"torn"); // a hard stop mid-record
+                if (i == 1950) File.AppendAllText(PathOf(id), "{\"Sequence\":9999,\"torn"); // a hard stop mid-record
                 memory.Append(Event(id, i, random.Next(12) == 0 ? random.Next(9000) : 0));
                 if (random.Next(15) != 0) continue;
                 int count = random.Next(1, 700);
@@ -34,7 +42,7 @@ namespace Omnipotent.Tests.Demiurge
                 Assert.Equal(Text(file.ReadTail(id, count)), Text(memory.ReadTail(id, count)));
                 Assert.Equal(Text(file.ReadRecentSince(id, since, count)), Text(memory.ReadRecentSince(id, since, count)));
             }
-            for (long since = 0; since <= 2600; since += 97)
+            for (long since = 0; since <= 2350; since += 97)
                 Assert.Equal(Text(new StewardEventLogStore(_ => { }) { NewestInMemoryEnabled = false }.ReadSince(id, since, 300)), Text(memory.ReadSince(id, since, 300)));
         }
 
@@ -111,14 +119,19 @@ namespace Omnipotent.Tests.Demiurge
             var second = Event("x", 2); second.Sequence = 2;
             newest.Remember([first], 100, true, newest.Version, DateTime.UtcNow);
             newest.BeginAppend();
-            Assert.True(newest.TryRead(0, 10, 150, out var during));
+            // Windows holds the question back until the write is through, so it must not be asked.
+            Assert.True(newest.TryRead(0, 10, () => throw new InvalidOperationException("asked the file during a write"), out var during));
             Assert.Single(during);
             newest.EndAppend(second, 100, 200);
-            Assert.True(newest.TryRead(0, 10, 200, out var after));
+            Assert.True(newest.TryRead(0, 10, () => 200, out var after));
             Assert.Equal(2, after.Count);
+            // An append that lands while the length is being asked is no reason to forget.
+            var third = Event("x", 3); third.Sequence = 3;
+            Assert.True(newest.TryRead(0, 10, () => { newest.BeginAppend(); newest.EndAppend(third, 200, 225); return 200; }, out var raced));
+            Assert.Equal(3, raced.Count);
             newest.BeginAppend();
-            newest.EndAppend(null, 200, 250);
-            Assert.False(newest.TryRead(0, 10, 250, out _));
+            newest.EndAppend(null, 225, 250);
+            Assert.False(newest.TryRead(0, 10, () => 250, out _));
         }
 
         [Fact]
@@ -130,7 +143,7 @@ namespace Omnipotent.Tests.Demiurge
             newest.BeginAppend();
             newest.EndAppend(first, 0, 100);
             newest.Remember([first], 100, true, before, DateTime.UtcNow);
-            Assert.False(newest.TryRead(0, 10, 100, out _));
+            Assert.False(newest.TryRead(0, 10, () => 100, out _));
         }
 
         [Fact]

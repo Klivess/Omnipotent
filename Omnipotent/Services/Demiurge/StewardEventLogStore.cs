@@ -632,7 +632,7 @@ namespace Omnipotent.Services.Demiurge
             string path = LogPath(stewardID);
             if (!NewestInMemoryEnabled) return ReadNewestFromFile(path, sinceExclusive, count, out _, out _);
             var newest = newestInMemory.GetOrAdd(stewardID, _ => new NewestEvents());
-            if (newest.TryRead(sinceExclusive, count, FileLength(path), out var remembered))
+            if (newest.TryRead(sinceExclusive, count, () => FileLength(path), out var remembered))
             {
                 if (newest.CheckIsDue(UtcNow())) _ = Task.Run(() => CheckNewest(path, newest));
                 return remembered;
@@ -672,11 +672,12 @@ namespace Omnipotent.Services.Demiurge
         /// Source of truth: the log file. Its only writer is <see cref="Append"/>, which adds a record
         /// here once it is on disk. A file of another length (another writer, a replaced file) is read
         /// again; an edit that keeps the length is found by the check every <see cref="CheckEvery"/>.
-        /// Nothing here waits for the disk, so readers go on while a write is being confirmed.
+        /// While a write is being confirmed the file is not even asked its length: Windows answers that only
+        /// once the write is through, so readers would wait for the disk after all.
         /// </summary>
         internal sealed class NewestEvents
         {
-            internal const int MaxEvents = 2000, MaxCharacters = 1_500_000;
+            internal const int MaxEvents = 2000, MaxCharacters = 3_000_000;
             internal static readonly TimeSpan CheckEvery = TimeSpan.FromMinutes(10);
             private readonly object gate = new();
             private readonly List<StewardEvent> events = new();
@@ -704,21 +705,35 @@ namespace Omnipotent.Services.Demiurge
                 }
             }
 
-            public bool TryRead(long sinceExclusive, int count, long fileLength, out List<StewardEvent> found)
+            public bool TryRead(long sinceExclusive, int count, Func<long> fileLength, out List<StewardEvent> found)
             {
+                found = new List<StewardEvent>();
+                long before;
                 lock (gate)
                 {
-                    found = new List<StewardEvent>();
                     if (!known) return false;
-                    if (fileLength < end || fileLength > end && !appending) { Forget(); return false; }
-                    int first = events.Count;
-                    while (first > 0 && events.Count - first < count && events[first - 1].Sequence > sinceExclusive) first--;
-                    // Ran out before the page was full or the cursor was met: the rest is only in the file.
-                    if (first == 0 && events.Count < count && !whole) return false;
-                    found.Capacity = events.Count - first;
-                    for (int i = first; i < events.Count; i++) found.Add(events[i].Copy());
-                    return true;
+                    if (appending) return Answer(sinceExclusive, count, found);
+                    before = version;
                 }
+                long length = fileLength();
+                lock (gate)
+                {
+                    if (!known) return false;
+                    // An append of ours since then explains any difference; the next read looks again.
+                    if (version == before && length != end) { Forget(); return false; }
+                    return Answer(sinceExclusive, count, found);
+                }
+            }
+
+            private bool Answer(long sinceExclusive, int count, List<StewardEvent> found)
+            {
+                int first = events.Count;
+                while (first > 0 && events.Count - first < count && events[first - 1].Sequence > sinceExclusive) first--;
+                // Ran out before the page was full or the cursor was met: the rest is only in the file.
+                if (first == 0 && events.Count < count && !whole) return false;
+                found.Capacity = events.Count - first;
+                for (int i = first; i < events.Count; i++) found.Add(events[i].Copy());
+                return true;
             }
 
             public void Remember(List<StewardEvent> read, long fileLength, bool readWhole, long versionBefore, DateTime now)

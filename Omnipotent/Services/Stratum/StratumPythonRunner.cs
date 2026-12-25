@@ -67,33 +67,36 @@ namespace Omnipotent.Services.Stratum
         public sealed record PythonState(bool VenvExists, bool CadQueryInstalled, bool PlatformIOInstalled, string? HostPython);
 
         private static readonly TimeSpan StateKeptFor = TimeSpan.FromMinutes(10);
-        private readonly SemaphoreSlim stateGate = new(1, 1);
+        private readonly object stateGate = new();
+        private Task<PythonState>? checking;
         private (string Stamp, long Taken, PythonState State)? lastState;
 
         /// <summary>
         /// The install as the page shows it. Each check starts Python (one imports all of CadQuery), one after another
-        /// 46 s on the server, on every view: they run side by side, and a complete install is remembered until a package
-        /// comes or goes (pip changes the packages folder) or ten minutes pass. Anything missing or timed out is checked
-        /// again on the next view. Installing never relies on this: it asks <see cref="Status"/>.
+        /// 46 s on the server, on every view: they run side by side, viewers share a check already running, and a complete
+        /// install is remembered until a package comes or goes (pip changes the packages folder) or ten minutes pass.
+        /// Anything missing or timed out is checked again on the next view. Installing never relies on this: it asks <see cref="Status"/>.
         /// </summary>
-        public async Task<PythonState> StateForPageAsync()
+        public Task<PythonState> StateForPageAsync()
         {
-            if (Known() is { } known) return known;
-            await stateGate.WaitAsync();
-            try
+            lock (stateGate)
             {
-                if (Known() is { } meanwhile) return meanwhile;
-                string stamp = InstallStamp();
-                var tools = Task.Run(Status);
-                var platformIO = Task.Run(IsPlatformIOInstalled);
-                var (venvExists, cadQuery, host) = await tools;
-                var state = new PythonState(venvExists, cadQuery, await platformIO, host);
-                if (cadQuery && state.PlatformIOInstalled && host != null && stamp == InstallStamp()) lastState = (stamp, Environment.TickCount64, state);
-                return state;
+                if (lastState is { } last && Environment.TickCount64 - last.Taken < StateKeptFor.TotalMilliseconds && last.Stamp == InstallStamp())
+                    return Task.FromResult(last.State);
+                if (checking is not { IsCompleted: false }) checking = Task.Run(CheckStateAsync);
+                return checking;
             }
-            finally { stateGate.Release(); }
+        }
 
-            PythonState? Known() => lastState is { } last && Environment.TickCount64 - last.Taken < StateKeptFor.TotalMilliseconds && last.Stamp == InstallStamp() ? last.State : null;
+        private async Task<PythonState> CheckStateAsync()
+        {
+            string stamp = InstallStamp();
+            var platformIO = Task.Run(IsPlatformIOInstalled);
+            var (venvExists, cadQuery, host) = Status();
+            var state = new PythonState(venvExists, cadQuery, await platformIO, host);
+            lock (stateGate)
+                if (cadQuery && state.PlatformIOInstalled && host != null && stamp == InstallStamp()) lastState = (stamp, Environment.TickCount64, state);
+            return state;
         }
 
         private string InstallStamp()

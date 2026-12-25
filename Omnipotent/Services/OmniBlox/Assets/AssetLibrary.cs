@@ -801,6 +801,7 @@ WHERE asset_id = $id";
         }
 
         private readonly System.Collections.Concurrent.ConcurrentDictionary<long, (DateTime Stamp, byte[] Bytes)> modelBytes = new();
+        private const int MaxModelBytes = 600;
 
         /// <summary>
         /// Fetches the files of models about to be placed, several at a time. A disk that takes half a second a request
@@ -808,7 +809,10 @@ WHERE asset_id = $id";
         /// </summary>
         public void Prefetch(IEnumerable<long> assetIds)
         {
-            var missing = assetIds.Where(id => !modelBytes.ContainsKey(id)).Distinct().ToList();
+            var wanted = assetIds.Distinct().Take(MaxModelBytes).ToList();
+            var missing = wanted.Where(id => !modelBytes.ContainsKey(id)).ToList();
+            // Make room first: clearing on the way would throw away what was just fetched.
+            if (modelBytes.Count + missing.Count > MaxModelBytes) { modelBytes.Clear(); missing = wanted; }
             if (missing.Count < 2) return;
             Parallel.ForEach(missing, new ParallelOptions { MaxDegreeOfParallelism = 8 }, id =>
             {
@@ -817,7 +821,7 @@ WHERE asset_id = $id";
                     Get(id);
                     Bytes(id);
                 }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException) { }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException or InvalidOperationException) { }
             });
         }
 
@@ -836,7 +840,7 @@ WHERE asset_id = $id";
             if (!modelBytes.TryGetValue(assetId, out var cached) || cached.Stamp != stamp)
             {
                 cached = (stamp, File.ReadAllBytes(path));
-                if (modelBytes.Count > 600) modelBytes.Clear();
+                if (modelBytes.Count > MaxModelBytes) modelBytes.Clear();
                 modelBytes[assetId] = cached;
             }
             return cached.Bytes;
