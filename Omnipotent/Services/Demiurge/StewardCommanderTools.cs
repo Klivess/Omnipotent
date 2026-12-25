@@ -3384,7 +3384,10 @@ namespace Omnipotent.Services.Demiurge
                 globals.ConversationId = $"steward:{steward.StewardID}:{actingAgentID}";
                 var script = session.Last == null
                     ? CSharpScript.Create<object>(code, ScriptOpts.Value, typeof(WorkScriptGlobals), unusedRoslynLoader)
-                    : session.Last.ContinueWith<object>(code, ScriptOpts.Value);
+                    // Without options: a later script already sees the earlier ones' references and imports.
+                    // Passing them again gave every script all of its predecessors' once more, so what a
+                    // wake kept grew with the square of its scripts (200 small ones held 433 MB).
+                    : session.Last.ContinueWith<object>(code);
                 var (factory, errors) = await Task.Run(() => CompileSubmission(script, session.Context, ct), ct);
                 if (errors.Count > 0)
                     return new CommanderToolResult("Script compile error:\n" + string.Join("\n", errors.Take(8)))

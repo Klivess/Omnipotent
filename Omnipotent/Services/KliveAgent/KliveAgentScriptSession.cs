@@ -546,7 +546,9 @@ namespace Omnipotent.Services.KliveAgent
                 string current = code;
                 for (int round = 0; ; round++)
                 {
-                    var script = (previous ?? host.Root).ContinueWith<object>(current, host.Options);
+                    // Without options: the root's references and imports already apply. Passing them again
+                    // made each script hold all of its predecessors' once more.
+                    var script = (previous ?? host.Root).ContinueWith<object>(current);
                     var errors = script.Compile(ct).Where(d => d.Severity == DiagnosticSeverity.Error).ToList();
                     if (errors.Count == 0) return new Compiled(script, current, notes, errors, null);
 
