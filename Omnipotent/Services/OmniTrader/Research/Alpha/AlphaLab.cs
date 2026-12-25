@@ -648,6 +648,9 @@ namespace Omnipotent.Services.OmniTrader.Research.Alpha
 
         private static string NameKey(string name) => new string(name.ToLowerInvariant().Where(char.IsLetterOrDigit).ToArray());
 
+        /// <summary>Changes whenever any idea is written or deleted: readers can keep what they read until it moves.</summary>
+        public long IdeasVersion => ideas.Version;
+
         public Task<AlphaIdea?> GetIdeaAsync(string id, CancellationToken ct = default) => ideas.GetAsync(id, ct);
 
         public Task<List<AlphaIdea>> ListIdeasAsync(string? role = null, string? text = null, string? paperId = null, int limit = 100, int offset = 0, CancellationToken ct = default)

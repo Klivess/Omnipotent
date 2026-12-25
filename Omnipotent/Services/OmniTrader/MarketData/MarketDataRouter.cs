@@ -421,10 +421,11 @@ namespace Omnipotent.Services.OmniTrader.MarketData
                 {
                     await foreach (var candle in producer(ct).WithCancellation(ct))
                     {
-                        try { await onCandle(candle); } catch { }
+                        // The sessions first: they keep their own history and must not wait for the cache's commit.
                         List<System.Threading.Channels.Channel<OHLCCandle>> snapshot;
                         lock (syncRoot) snapshot = subscribers.ToList();
                         foreach (var sub in snapshot) sub.Writer.TryWrite(candle);
+                        try { await onCandle(candle); } catch { }
                     }
                 }
                 catch (OperationCanceledException) { }

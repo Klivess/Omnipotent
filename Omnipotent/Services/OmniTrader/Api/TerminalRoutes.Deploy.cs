@@ -26,6 +26,10 @@ namespace Omnipotent.Services.OmniTrader.Api
 
         private sealed record CatalogCache(List<DeployCatalogRow> Rows, DateTime BuiltUtc, double BuildMs);
 
+        /// <summary>The Alpha Lab, or null when it could not be loaded. While it is still loading this throws, so that its
+        /// candidates are not reported as missing and a catalog without them is not kept.</summary>
+        private AlphaLab? LabUnlessOff => parent.AlphaLab ?? (parent.ResearchStarting ? LabOrThrow : null);
+
         private async Task RegisterDeployAsync()
         {
             await Get("/deploy/catalog", OmniTraderPerms.DeploymentsRead, async req =>
@@ -77,7 +81,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                 StrategyDescriptor? descriptor;
                 if (!string.IsNullOrWhiteSpace(request.CandidateId))
                 {
-                    candidate = parent.AlphaLab == null ? null : await parent.AlphaLab.GetCandidateAsync(request.CandidateId!);
+                    candidate = LabUnlessOff is { } lab ? await lab.GetCandidateAsync(request.CandidateId!) : null;
                     if (candidate == null) { await NotFound(req, "No such candidate"); return; }
                     if (parent.Studio != null) studio = await parent.Studio.GetAsync(candidate.StrategyId);
                     string unpinned = StudioStrategy.ClassNameFor(candidate.StrategyId);
@@ -140,7 +144,7 @@ namespace Omnipotent.Services.OmniTrader.Api
             {
                 if (catalogCache != null && DateTime.UtcNow - catalogCache.BuiltUtc < floor) return catalogCache;
                 var sw = System.Diagnostics.Stopwatch.StartNew();
-                var candidates = parent.AlphaLab == null ? new List<AlphaCandidate>() : await parent.AlphaLab.ListCandidatesAsync(limit: 1000);
+                var candidates = LabUnlessOff is { } lab ? await lab.ListCandidatesAsync(limit: 1000) : new List<AlphaCandidate>();
                 var studios = parent.Studio == null ? new List<StudioStrategy>() : await parent.Studio.ListAsync(limit: 1000);
                 var rows = DeployCatalog.Build(candidates, studios, parent.StrategyRegistry);
                 var built = new CatalogCache(rows, DateTime.UtcNow, Math.Round(sw.Elapsed.TotalMilliseconds, 1));

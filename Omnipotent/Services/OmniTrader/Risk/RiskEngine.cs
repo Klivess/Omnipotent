@@ -305,6 +305,11 @@ namespace Omnipotent.Services.OmniTrader.Risk
                 ? InCurrency(notional, instrument?.QuoteCurrency ?? account.Currency, account.Currency, portfolio.RatesToReporting)
                 : notional;
 
+            // Free funds and inventory that may already be promised to resting orders are no basis for an opening.
+            if (!reducing && account?.ReservedUnknown == true)
+                rules.Add(RiskRuleResult.Hard(RiskLayer.VenueRisk, "funds.reserved_unknown",
+                    $"What {proposal.Venue}'s open orders reserve could not be read, so free funds cannot be measured."));
+
             // Spot: a sell can never exceed free inventory, and a short is simply not available.
             if (capabilities.Exposure == ExposureKind.Inventory && proposal.Side == OrderSide.Sell)
             {

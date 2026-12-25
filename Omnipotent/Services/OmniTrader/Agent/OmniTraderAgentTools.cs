@@ -26,7 +26,7 @@ namespace Omnipotent.Services.OmniTrader.Agent
 
         public OmniTraderAgentTools(OmniTrader trader) { this.trader = trader; }
 
-        private AlphaLab Lab => trader.AlphaLab ?? throw new InvalidOperationException("The Alpha Lab is not running.");
+        private AlphaLab Lab => trader.AlphaLabOrThrow;
         private StudioService Studio => trader.Studio ?? throw new InvalidOperationException("The Studio is not running.");
 
         // ── research ─────────────────────────────────────────────────────────────
@@ -376,7 +376,7 @@ namespace Omnipotent.Services.OmniTrader.Agent
                 var s = await Studio.GetAsync(strategy) ?? throw new ArgumentException($"No strategy {strategy}.");
                 className = $"{s.ClassName}@v{s.Version}";
             }
-            var record = await trader.Studies.EnqueueAsync(new StudyRequest
+            var record = await trader.StudiesOrThrow.EnqueueAsync(new StudyRequest
             {
                 Kind = kind == "walkforward" ? StudyKind.WalkForward : StudyKind.Sweep,
                 Base = new BacktestConfig
@@ -393,7 +393,7 @@ namespace Omnipotent.Services.OmniTrader.Agent
         [OmniTool("study_get", "A study's status and results (best run, top runs, heatmap, deflated Sharpe, walk-forward folds).", Group = "lab")]
         public async Task<object?> StudyGetAsync(string id)
         {
-            var s = await trader.Studies.GetAsync(id);
+            var s = await trader.StudiesOrThrow.GetAsync(id);
             if (s == null) return null;
             return new
             {
