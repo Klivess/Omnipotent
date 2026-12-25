@@ -1,3 +1,4 @@
+using Microsoft.Data.Sqlite;
 using Omnipotent.Services.OmniTrader.Contracts;
 using Omnipotent.Services.OmniTrader.Persistence;
 
@@ -127,6 +128,10 @@ namespace Omnipotent.Services.OmniTrader.Sessions
 
         public Task SaveAsync(LiveBook book, CancellationToken ct = default) => store.UpsertAsync(book, ct);
 
+        /// <summary>The book and another write in one transaction.</summary>
+        internal Task SaveWithAsync(LiveBook book, Func<SqliteConnection, SqliteTransaction, Task> alongside, CancellationToken ct)
+            => store.UpsertWithAsync(book, alongside, ct);
+
         /// <summary>Null only when none was ever saved: one that is there but cannot be read throws, so it is
         /// never taken for a flat deployment.</summary>
         public async Task<LiveBook?> GetAsync(string deploymentId, CancellationToken ct = default)
@@ -174,6 +179,26 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 lastSaved = body;
             }
             catch (Exception ex) { err("the live book could not be saved; a restart now would miss the latest change", ex); }
+            finally { gate.Release(); }
+        }
+
+        /// <summary>
+        /// Stores an order's row and the book that has it on its way in one commit instead of two. Unlike
+        /// <see cref="SaveAsync"/> it throws when it could not: the caller decides what that means for the order.
+        /// </summary>
+        public async Task SaveWithAsync(Func<SqliteConnection, SqliteTransaction, Task> row, CancellationToken ct)
+        {
+            await gate.WaitAsync(ct);
+            try
+            {
+                // As in SaveAsync: captured under the gate, and before the database's write lock is asked for.
+                var at = DateTime.UtcNow;
+                var book = capture();
+                string body = Newtonsoft.Json.JsonConvert.SerializeObject(book, DocumentStore<LiveBook>.Json);
+                book.UpdatedUtc = at;
+                await store.SaveWithAsync(book, row, ct);
+                lastSaved = body;
+            }
             finally { gate.Release(); }
         }
     }

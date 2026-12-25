@@ -6,7 +6,7 @@ namespace Omnipotent.Services.OmniTrader.Api
 {
     public sealed partial class TerminalRoutes
     {
-        private AlphaLab LabOrThrow => parent.AlphaLab ?? throw new InvalidOperationException("The Alpha Lab is not running.");
+        private AlphaLab LabOrThrow => parent.AlphaLabOrThrow;
 
         private async Task RegisterAlphaAsync()
         {
@@ -104,8 +104,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                 string? paperId = req.userParameters.Get("paperId");
                 int limit = ParseInt(req.userParameters.Get("limit"), 200, 1, 1000);
                 int offset = ParseInt(req.userParameters.Get("offset"), 0, 0, 1_000_000);
-                var rows = await lab.ListIdeasAsync(role, text, paperId, limit, offset);
-                await Json(req, new { Total = await lab.CountIdeasAsync(role, text, paperId), Rows = rows.Select(IdeaRow) });
+                await Json(req, await IdeasPageAsync(lab, role, text, paperId, limit, offset, await IdeasInMemoryAsync()));
             });
 
             await Post("/alpha/idea/delete", OmniTraderPerms.AlphaManage, async req =>
@@ -189,6 +188,40 @@ namespace Omnipotent.Services.OmniTrader.Api
         private static (AlphaLab Lab, long Version, List<AlphaCandidate> Top)? overviewTop;
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Version, List<object> Rows)> candidateRows = new();
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Version, object Page)> paperPages = new();
+
+        // Pages of ideas, kept because reading 200 whole documents took p50 16 s a view (24 h on the server).
+        // Source of truth: the "alpha-ideas" documents. Writers: AlphaLab's three upserts (recording an idea, using it in
+        // a candidate, its best score) and its delete, all through the store, which moves IdeasVersion. Max age: until
+        // the next of those writes or a restart. Switch: OmniTrader.AlphaIdeasInMemory=false reads the store every time.
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<(string? Role, string? Text, string? PaperId, int Limit, int Offset), (long Version, object Page)> ideaPages = new();
+
+        private async Task<bool> IdeasInMemoryAsync()
+        {
+            try { return await parent.GetBoolOmniSetting("OmniTrader.AlphaIdeasInMemory", true); }
+            catch { return false; } // the switch cannot be read: go to the source
+        }
+
+        internal async Task<object> IdeasPageAsync(AlphaLab lab, string? role, string? text, string? paperId, int limit, int offset, bool inMemory)
+        {
+            var key = (role, text, paperId, limit, offset);
+            // Read before the rows, so a write in between only costs one more read.
+            long version = lab.IdeasVersion;
+            if (inMemory && ideaPages.TryGetValue(key, out var memo) && memo.Version == version) return memo.Page;
+            var rows = await lab.ListIdeasAsync(role, text, paperId, limit, offset);
+            object page = new { Total = await lab.CountIdeasAsync(role, text, paperId), Rows = rows.Select(IdeaRow).ToList() };
+            if (inMemory)
+            {
+                if (ideaPages.Count > 64) ideaPages.Clear();
+                ideaPages[key] = (version, page);
+            }
+            return page;
+        }
+
+        /// <summary>Reads the page the site opens with, so that its first viewer after a start does not wait for it.</summary>
+        internal async Task WarmIdeasAsync(AlphaLab lab)
+        {
+            if (await IdeasInMemoryAsync()) await IdeasPageAsync(lab, null, null, null, 500, 0, true);
+        }
 
         internal static async Task<object> AlphaOverviewAsync(AlphaLab lab)
         {

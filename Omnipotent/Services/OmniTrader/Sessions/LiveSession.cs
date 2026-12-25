@@ -86,6 +86,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             {
                 keeper = new LiveBookKeeper(books, CaptureBook, (m, e) => err($"[{deploymentId}] {m}", e));
                 desk.Persist = keeper.SaveAsync;
+                desk.PersistWithRow = keeper.SaveWithAsync;
             }
 
             // Equity = cash + base at the last mark (the host used to report cash alone; see PaperSession).

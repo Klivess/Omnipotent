@@ -3,6 +3,8 @@ using Omnipotent.Data_Handling;
 using Omnipotent.Services.CS2ArbitrageBot.CSFloat;
 using Omnipotent.Services.CS2ArbitrageBot.Engine;
 using Omnipotent.Services.CS2ArbitrageBot.Steam;
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
 using System.Text;
 using static Omnipotent.Services.CS2ArbitrageBot.CS2ArbitrageBotLabs.CS2LiquidityFinder;
 
@@ -52,8 +54,11 @@ namespace Omnipotent.Services.CS2ArbitrageBot.CS2ArbitrageBotLabs
         /// <summary>Loads the small state files. Never touches the legacy per-listing folders.</summary>
         public async Task LoadAsync()
         {
-            var loadedPurchases = await JsonFiles<PurchasedListing>(OmniPaths.GetPath(OmniPaths.GlobalPaths.CS2ArbitrageBotPurchasedItemsDirectory));
-            lock (historyLock) AllPurchasedListingsInHistory = loadedPurchases.Where(p => p != null && !string.IsNullOrEmpty(p.CSFloatListingID)).ToList();
+            var unreadable = new ConcurrentBag<(string Path, Exception Error)>();
+            var loadedPurchases = await JsonFiles<PurchasedListing>(OmniPaths.GetPath(OmniPaths.GlobalPaths.CS2ArbitrageBotPurchasedItemsDirectory),
+                (path, ex) => unreadable.Add((path, ex)), p => !string.IsNullOrEmpty(p.CSFloatListingID));
+            lock (historyLock) AllPurchasedListingsInHistory = loadedPurchases;
+            UnreadablePurchases = unreadable.OrderBy(u => u.Path, StringComparer.Ordinal).ToList();
 
             try
             {
@@ -69,20 +74,52 @@ namespace Omnipotent.Services.CS2ArbitrageBot.CS2ArbitrageBotLabs
             catch (Exception ex) { await parent.ServiceLogError(ex, "Couldn't read the CS2 scan cycle summaries.", false); }
         }
 
-        private static async Task<List<T>> JsonFiles<T>(string directory)
+        /// <summary>Purchase files the last load could not read. Their positions are not followed, and "already bought"
+        /// does not know them, so the bot tells Klives. The files stay as they are.</summary>
+        internal IReadOnlyList<(string Path, Exception Error)> UnreadablePurchases { get; private set; } = Array.Empty<(string, Exception)>();
+
+        /// <summary>One alert for all of them. The key follows the set of files, so another damaged file is a new alert.</summary>
+        internal static (string Key, string Message) UnreadablePurchasesAlert(IReadOnlyList<(string Path, Exception Error)> files)
         {
-            var result = new List<T>();
-            if (!Directory.Exists(directory)) return result;
-            foreach (string file in Directory.EnumerateFiles(directory, "*.json"))
+            string names = string.Join("\n", files.Select(f => Path.GetFileName(f.Path)).OrderBy(n => n, StringComparer.Ordinal));
+            string key = "unreadable-purchases:" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(names)))[..16];
+            return (key, $"{files.Count} purchase record(s) can't be read, so the bot does not follow these items and may not know it already bought them. "
+                + "The files were left as they are; check them and the CSFloat trades by hand.\n"
+                + string.Join("\n", files.Select(f => $"{f.Path}: {f.Error.Message}")));
+        }
+
+        /// <summary>
+        /// Every item in a folder of JSON files. A file that can't be read, holds nothing or is not
+        /// <paramref name="complete"/> is left out and handed to <paramref name="unreadable"/>, which is called from
+        /// several threads at once; it never stops the rest from loading.
+        /// </summary>
+        internal static async Task<List<T>> JsonFiles<T>(string directory, Action<string, Exception> unreadable, Func<T, bool>? complete = null) where T : class
+        {
+            if (!Directory.Exists(directory)) return new List<T>();
+            // Read eight at a time, kept in the folder's order: one after another took 300 s on the server's busy disk.
+            string[] files = Directory.GetFiles(directory, "*.json");
+            var items = new T?[files.Length];
+            await Parallel.ForEachAsync(Enumerable.Range(0, files.Length), new ParallelOptions { MaxDegreeOfParallelism = 8 }, async (i, ct) =>
             {
                 try
                 {
-                    var item = JsonConvert.DeserializeObject<T>(await File.ReadAllTextAsync(file));
-                    if (item != null) result.Add(item);
+                    var item = JsonConvert.DeserializeObject<T>(await ReadTextAsync(files[i], ct));
+                    if (item == null || complete?.Invoke(item) == false) throw new FormatException("The record is empty or incomplete.");
+                    items[i] = item;
                 }
-                catch { /* a corrupt file must not block startup */ }
+                catch (Exception ex) { unreadable(files[i], ex); }
+            });
+            return items.OfType<T>().ToList();
+        }
+
+        /// <summary>A file's text. One that is in use at that moment is tried up to three more times.</summary>
+        private static async Task<string> ReadTextAsync(string path, CancellationToken ct)
+        {
+            for (int retries = 0; ; retries++)
+            {
+                try { return await File.ReadAllTextAsync(path, ct); }
+                catch (IOException) when (retries < 3) { await Task.Delay(250, ct); }
             }
-            return result;
         }
 
         /// <summary>Counts legacy per-listing files (reported on the status route; nothing is read or deleted).</summary>
@@ -276,7 +313,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.CS2ArbitrageBotLabs
                 cached = Volatile.Read(ref balanceRecords);
                 if (cached == null)
                 {
-                    var loaded = await JsonFiles<CSFloatAndSteamBalance>(OmniPaths.GetPath(OmniPaths.GlobalPaths.CS2ArbitrageBotDailyAccountInfoDirectory));
+                    var loaded = await JsonFiles<CSFloatAndSteamBalance>(OmniPaths.GetPath(OmniPaths.GlobalPaths.CS2ArbitrageBotDailyAccountInfoDirectory),
+                        (path, ex) => _ = parent.ServiceLogError(ex, $"Couldn't read the balance record {Path.GetFileName(path)}; the balance history leaves that day out.", false));
                     cached = loaded.OrderBy(b => b.DateTimeOfBalanceRecord).ToList();
                     Volatile.Write(ref balanceRecords, cached);
                 }
@@ -326,9 +364,16 @@ namespace Omnipotent.Services.CS2ArbitrageBot.CS2ArbitrageBotLabs
 
             string path = OmniPaths.GetPath(OmniPaths.GlobalPaths.CS2ArbitrageBotDailyAccountInfoDirectory);
             string filename = string.Join("-", $"AccountInfo{DateTime.Now:yyyy-MM-dd}.json".Split(Path.GetInvalidFileNameChars()));
-            await parent.GetDataHandler().WriteToFile(Path.Combine(path, filename), JsonConvert.SerializeObject(info, Formatting.Indented));
-            var kept = Volatile.Read(ref balanceRecords);
-            if (kept != null) lock (historyLock) MergeBalanceRecord(kept, info);
+            // Under the load's lock: a load that had already passed today's file would otherwise keep a history without this
+            // record. (The read of the last record above has let go of it by now.)
+            await balanceLoad.WaitAsync();
+            try
+            {
+                await parent.GetDataHandler().WriteToFile(Path.Combine(path, filename), JsonConvert.SerializeObject(info, Formatting.Indented));
+                var kept = Volatile.Read(ref balanceRecords);
+                if (kept != null) lock (historyLock) MergeBalanceRecord(kept, info);
+            }
+            finally { balanceLoad.Release(); }
             await parent.ServiceLog($"Recorded account info: £{info.CSFloatUsableBalanceInPounds:F2} CSFloat, £{info.SteamUsableBalanceInPounds:F2} Steam{(info.SteamBalanceCarriedForward ? " (carried forward)" : "")}.");
         }
 

@@ -163,11 +163,14 @@ namespace Omnipotent.Services.OmniTrader.Venues
             var reserved = new Dictionary<string, decimal>(StringComparer.OrdinalIgnoreCase);
 
             // What resting orders have already committed is not free to spend again: the base asset
-            // of a sell, and the quote currency of a buy at its limit price.
+            // of a sell, and the quote currency of a buy at its limit price. A failure here must not hide the
+            // balance read, but it is said: "nothing reserved" would pass committed funds off as free.
+            bool reservedUnknown = false;
             try
             {
                 var open = await ReadAsync("/0/private/OpenOrders", null, ct);
-                if (open["result"]?["open"] is JObject orders)
+                if (open["error"] is JArray { Count: > 0 } || open["result"]?["open"] is not JObject orders) reservedUnknown = true;
+                else
                 {
                     foreach (var p in orders.Properties())
                     {
@@ -189,7 +192,7 @@ namespace Omnipotent.Services.OmniTrader.Venues
                         {
                             decimal price = ParseDec(descr?["price"]);
                             string? quote = GuessQuoteAsset(pair);
-                            if (price <= 0m || quote == null) continue;
+                            if (price <= 0m || quote == null) { reservedUnknown = true; continue; }
                             asset = NormalizeAsset(quote);
                             amount = remaining * price;
                         }
@@ -197,7 +200,8 @@ namespace Omnipotent.Services.OmniTrader.Venues
                     }
                 }
             }
-            catch { /* reserved is best-effort; a failure here must not hide the balance read */ }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch { reservedUnknown = true; }
 
             // Cash is held in several currencies. Each is converted to USD, the currency this account
             // reports in, instead of being added up as though a pound, a euro and a tether were each
@@ -227,7 +231,8 @@ namespace Omnipotent.Services.OmniTrader.Venues
                 Equity = null,
                 MarginUsed = null,
                 Inventory = inventory,
-                Reserved = reserved
+                Reserved = reserved,
+                ReservedUnknown = reservedUnknown
             };
         }
 

@@ -1,3 +1,4 @@
+using Microsoft.Data.Sqlite;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Services.OmniTrader.Contracts;
 using Omnipotent.Services.OmniTrader.Execution;
@@ -238,6 +239,10 @@ namespace Omnipotent.Services.OmniTrader.Sessions
         /// <summary>Set by the session: saves its live book. Called after every change to what is followed.</summary>
         internal Func<Task>? Persist { get; set; }
 
+        /// <summary>Set by the session with <see cref="Persist"/>: stores a new order's row and the live book in one
+        /// commit, or throws with neither stored. Null: they are written one after the other.</summary>
+        internal Func<Func<SqliteConnection, SqliteTransaction, Task>, CancellationToken, Task>? PersistWithRow { get; set; }
+
         /// <summary>Held while the session applies a fill to its ledger or takes a picture of both. Always taken before the desk's own lock.</summary>
         internal object BookLock { get; } = new();
 
@@ -462,13 +467,37 @@ namespace Omnipotent.Services.OmniTrader.Sessions
             return SendAsync(going, ct);
         }
 
+        /// <summary>
+        /// The row and the book in one commit. It only saves time: when it fails, what is not stored is left to the two
+        /// separate writes, which decide whether the order may go out.
+        /// </summary>
+        private async Task<(bool Row, bool Book)> TryRecordTogetherAsync(OrderIntent row, CancellationToken ct)
+        {
+            if (PersistWithRow == null) return (false, false);
+            try
+            {
+                await PersistWithRow((conn, tx) => OrderRepository.InsertAsync(conn, tx, row, ct), ct);
+                return (true, true);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                log($"[{deploymentId}] order {row.IntentId} and the live book could not be stored together ({ex.Message}); storing them one after the other");
+                // A commit that reports a failure may have gone through, and the same row cannot be written twice.
+                try { return (await orderRepo.IsStoredAsync(row), false); }
+                catch (Exception) { return (false, false); }
+            }
+            finally { OrderRepository.NoteWritten(); }
+        }
+
         private async Task<OrderIntent> SendAsync(Unresolved going, CancellationToken ct)
         {
             var row = going.Order;
             var req = row.Request;
             try
             {
-                try { await orderRepo.InsertAsync(row, ct); }
+                var (rowStored, bookStored) = await TryRecordTogetherAsync(row, ct);
+                try { if (!rowStored) await orderRepo.InsertAsync(row, ct); }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex)
                 {
@@ -476,7 +505,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                     return RowFor(row.Id, req, row.PlacedUtc, OrderStatus.Rejected, "Not sent: the order could not be recorded (" + ex.Message + ")");
                 }
                 // Saved before it is sent, with its stop and target: a restart in between looks it up at the venue.
-                await SaveAsync();
+                if (!bookStored) await SaveAsync();
 
                 // Once the row exists the venue call is not cancelled by the caller: an abandoned request has an
                 // unknown outcome, and a strategy's 10 s budget running out is no reason to create one.
