@@ -420,14 +420,13 @@ namespace Omnipotent.Services.Stratum
                 try
                 {
                     if (!RequireUser(req, out var _)) return;
-                    var (venvExists, cqInstalled, hostPython) = parent.PythonRunner.Status();
-                    bool pioInstalled = parent.PythonRunner.IsPlatformIOInstalled();
+                    var python = await parent.PythonRunner.StateForPageAsync();
                     await req.ReturnResponse(JsonConvert.SerializeObject(new
                     {
-                        venvExists,
-                        cadqueryInstalled = cqInstalled,
-                        platformioInstalled = pioInstalled,
-                        hostPython,
+                        venvExists = python.VenvExists,
+                        cadqueryInstalled = python.CadQueryInstalled,
+                        platformioInstalled = python.PlatformIOInstalled,
+                        hostPython = python.HostPython,
                     }));
                 }
                 catch (Exception ex) { await Err(req, ex); }

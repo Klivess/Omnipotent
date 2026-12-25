@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Microsoft.Data.Sqlite;
 using Omnipotent.Services.OmniBlox.Assets;
 using Omnipotent.Services.OmniBlox.Core;
+using Omnipotent.Services.OmniBlox.Pipeline;
 using Omnipotent.Services.OmniBlox.Roblox;
 using Xunit.Abstractions;
 
@@ -653,6 +654,103 @@ ORDER BY priority DESC, (CASE WHEN has_scripts = 0 THEN 2 ELSE 0 END) + creator_
             }
             finally { library.Dispose(); TestSqlitePools.ClearUnder(dir.Path); }
         }
+
+        [Fact]
+        public void SingleLookups_GiveWhatTheWholeCatalogGives()
+        {
+            var rows = fixture.Library.Labeled();
+            var catalog = Omnipotent.Services.OmniBlox.Build.WorldGen.AssetCatalog.FromRecords(rows);
+            using var h = new StudioHarness();
+            var ctx = new StudioContext
+            {
+                Store = h.Ctx.Store, Library = fixture.Library, Public = h.Ctx.Public, Cloud = h.Ctx.Cloud, Llm = h.Ctx.Llm, Runner = h.Ctx.Runner,
+                Playbook = h.Ctx.Playbook, Telemetry = h.Ctx.Telemetry, Analytics = h.Ctx.Analytics, Marketing = h.Ctx.Marketing,
+                Harvester = h.Ctx.Harvester, Web = h.Ctx.Web, Clock = h.Ctx.Clock, Log = _ => { },
+            };
+            var lookup = ctx.CatalogLookup(); // no catalog built yet
+            var recent = fixture.Library.Recent(null, 300);
+            var asked = rows.Where((_, i) => i % 97 == 0).Select(r => r.AssetId).Concat(recent.Select(r => r.AssetId)).Append(-1).Distinct().ToList();
+            string Text(object? entry) => Newtonsoft.Json.JsonConvert.SerializeObject(entry);
+            Assert.Contains(asked, id => catalog.Get(id) != null);
+            Assert.Contains(asked, id => catalog.Get(id) == null);
+            foreach (long id in asked) Assert.Equal(Text(catalog.Get(id)), Text(lookup(id)));
+            ctx.Catalog();
+            var fromCatalog = ctx.CatalogLookup();
+            foreach (long id in asked) Assert.Equal(Text(catalog.Get(id)), Text(fromCatalog(id)));
+        }
+
+        [Fact]
+        public void ReadAhead_ReadsTheWholeFile_WhileTheLibraryIsWrittenTo()
+        {
+            using var dir = new TempDir();
+            var library = new AssetLibrary(dir.Path);
+            try
+            {
+                Assert.Equal(0, library.ReadAhead()); // no file yet
+                library.Open();
+                library.UpsertDiscovered(new[] { new CreatorStoreAsset { AssetId = 7, Name = "oak", AssetTypeId = 10, Triangles = 900 } }, "tree", 0, DateTime.UtcNow);
+                var reading = Task.Run(() => { long bytes = 0; for (int i = 0; i < 50; i++) bytes = library.ReadAhead(); return bytes; });
+                for (int i = 8; i < 60; i++)
+                    library.UpsertDiscovered(new[] { new CreatorStoreAsset { AssetId = i, Name = "oak " + i, AssetTypeId = 10, Triangles = 900 } }, "tree", 0, DateTime.UtcNow);
+                Assert.True(reading.GetAwaiter().GetResult() > 0);
+                Assert.Equal(new FileInfo(Path.Combine(dir.Path, "library.db")).Length, library.ReadAhead());
+                Assert.Equal(53, library.CurrentStats().Total);
+            }
+            finally { library.Dispose(); TestSqlitePools.ClearUnder(dir.Path); }
+        }
+
+        [Fact]
+        public void Prefetch_LeavesMissingModelsToTheLoad()
+        {
+            using var dir = new TempDir();
+            var library = new AssetLibrary(dir.Path);
+            try
+            {
+                library.Open();
+                foreach (long id in new long[] { 1, 2, 3 })
+                {
+                    Directory.CreateDirectory(library.FilesDirectory(id));
+                    File.WriteAllBytes(library.CleanModelPath(id), Omnipotent.Services.OmniBlox.Rbx.RbxXmlWriter.WriteBytes(AssetAnalysisTests.SampleTree()));
+                }
+                library.Prefetch(new long[] { 1, 2, 3, 4, 3 });
+                Assert.NotNull(library.LoadModel(2));
+                Assert.Null(library.LoadModel(4));
+                File.Delete(library.CleanModelPath(1));
+                Assert.Null(library.LoadModel(1)); // the file decides, not what was fetched
+                library.Dispose();
+                library.Prefetch(new long[] { 5, 6, 7 }); // a compile during a stop reports its own errors
+            }
+            finally { library.Dispose(); TestSqlitePools.ClearUnder(dir.Path); }
+        }
+
+        /// <summary>Requests the first catalog after a start makes of the disk when nothing is cached: each is a wait on a slow one.</summary>
+        [Fact]
+        public void Measure_FileRequestsOfTheFirstCatalog()
+        {
+            string db = Directory.GetFiles(fixture.Directory, "library.db", SearchOption.AllDirectories).Single();
+            using var cold = new AssetLibrary(Path.GetDirectoryName(db)!);
+            cold.Open();
+            long before = Requests();
+            cold.Labeled();
+            long rows = Requests();
+            cold.WarmStats();
+            long counts = Requests();
+            long bytes = cold.ReadAhead();
+            output.WriteLine($"file {bytes / 1048576.0:0} MB; read requests: catalog {rows - before:N0}, counts {counts - rows:N0}, whole file at once {Requests() - counts:N0}");
+            Assert.True(bytes > 0);
+        }
+
+        private static long Requests()
+        {
+            Assert.True(GetProcessIoCounters(Process.GetCurrentProcess().Handle, out var io));
+            return (long)io.ReadOperations;
+        }
+
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        private struct IoCounters { public ulong ReadOperations, WriteOperations, OtherOperations, ReadBytes, WriteBytes, OtherBytes; }
+
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+        private static extern bool GetProcessIoCounters(IntPtr process, out IoCounters counters);
 
         [Fact]
         public void Measure_TheWorldCatalogRebuild()

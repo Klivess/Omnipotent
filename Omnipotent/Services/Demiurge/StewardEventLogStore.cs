@@ -91,38 +91,53 @@ namespace Omnipotent.Services.Demiurge
                 // restart cannot acknowledge an event that existed only in an OS write buffer.
                 byte[] record = System.Text.Encoding.UTF8.GetBytes(
                     JsonConvert.SerializeObject(evt) + Environment.NewLine);
-                long offset;
-                using (var fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read,
-                           bufferSize: 4096, FileOptions.WriteThrough))
+                long offset = 0, before = 0;
+                var newest = newestInMemory.GetOrAdd(evt.StewardID, _ => new NewestEvents());
+                newest.BeginAppend();
+                bool stored = false;
+                try
                 {
-                    long end = fs.Seek(0, SeekOrigin.End);
-                    if (end > 0)
+                    using (var fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read,
+                               bufferSize: 4096, FileOptions.WriteThrough))
                     {
-                        fs.Seek(-1, SeekOrigin.End);
-                        int last = fs.ReadByte();
-                        fs.Seek(0, SeekOrigin.End);
-                        if (last != '\n')
+                        long end = before = fs.Seek(0, SeekOrigin.End);
+                        if (end > 0)
                         {
-                            // A hard stop can leave one incomplete trailing JSON record. Isolate
-                            // it before this append; otherwise both records become one unreadable
-                            // line and the first post-restart event disappears with the tail.
-                            fs.WriteByte((byte)'\n');
+                            fs.Seek(-1, SeekOrigin.End);
+                            int last = fs.ReadByte();
+                            fs.Seek(0, SeekOrigin.End);
+                            if (last != '\n')
+                            {
+                                // A hard stop can leave one incomplete trailing JSON record. Isolate
+                                // it before this append; otherwise both records become one unreadable
+                                // line and the first post-restart event disappears with the tail.
+                                fs.WriteByte((byte)'\n');
+                            }
                         }
+                        offset = fs.Position;
+                        fs.Write(record, 0, record.Length);
+                        fs.Flush(flushToDisk: true);
                     }
-                    offset = fs.Position;
-                    fs.Write(record, 0, record.Length);
-                    fs.Flush(flushToDisk: true);
+                    stored = true;
+                }
+                finally
+                {
+                    // Parsed back from the bytes written, so memory gives exactly what the file would.
+                    newest.EndAppend(stored ? ParseLine(record) : null, before, offset + record.Length);
                 }
                 seqCache[evt.StewardID] = next;
                 // Extend the sparse index only while it is complete. A partial index built from
                 // appends alone would leave earlier offsets missing, and the early-return in
                 // EnsureIndex would then accept it as authoritative.
                 if (fullyIndexed.ContainsKey(evt.StewardID) && (next - 1) % SparseStride == 0)
-                    sparseOffsets.GetOrAdd(evt.StewardID, _ => new()).Add((next, offset));
+                {
+                    var offsets = sparseOffsets.GetOrAdd(evt.StewardID, _ => new());
+                    lock (offsets) offsets.Add((next, offset));
+                }
                 lastByType.GetOrAdd(evt.StewardID, _ => new(StringComparer.Ordinal))[evt.Type] = evt;
                 if (evt.Type == StewardEventTypes.ExternalAction
                     && externalActions.TryGetValue(evt.StewardID, out var ledger))
-                    ledger.Add(evt);
+                    lock (ledger) ledger.Add(evt);
                 // Bump under the append lock (write is durably visible above): invalidates
                 // any cached read of this Steward's log, and the coarse Steward-set key.
                 CacheDeps.Bump(CacheKey(evt.StewardID));
@@ -161,18 +176,16 @@ namespace Omnipotent.Services.Demiurge
             if (!File.Exists(path)) return results;
             EnsureIndex(stewardID);
             long offset = 0;
-            // Only the offset lookup needs the append lock (Append extends the list). The read
-            // itself is of append-only bytes, like EnumerateRange: a record still being written is
-            // skipped as a partial line and returned by the next read.
-            using (LockFor(stewardID).Enter())
-            {
-                if (sparseOffsets.TryGetValue(stewardID, out var offsets))
+            // The offset lookup takes the list's own lock, never the append lock, which is held while
+            // the disk confirms a write. The read itself is of append-only bytes, like EnumerateRange:
+            // a record still being written is skipped as a partial line and returned by the next read.
+            if (sparseOffsets.TryGetValue(stewardID, out var offsets))
+                lock (offsets)
                     foreach (var item in offsets)
                     {
                         if (item.sequence > sinceExclusive + 1) break;
                         offset = item.offset;
                     }
-            }
             using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             {
                 fs.Seek(offset, SeekOrigin.Begin);
@@ -219,10 +232,9 @@ namespace Omnipotent.Services.Demiurge
                     }
                 }
             }
-            using (LockFor(stewardID).Enter())
-                return externalActions.TryGetValue(stewardID, out var ledger)
-                    ? ledger.OrderBy(e => e.Sequence).ToList()
-                    : new List<StewardEvent>();
+            // Its own lock, not the append lock: that one is held while the disk confirms a write.
+            if (!externalActions.TryGetValue(stewardID, out var ledger)) return new List<StewardEvent>();
+            lock (ledger) return ledger.OrderBy(e => e.Sequence).ToList();
         }
 
         private static void CollectExternalAction(ReadOnlySpan<byte> line, List<StewardEvent> found)
@@ -613,15 +625,185 @@ namespace Omnipotent.Services.Demiurge
         /// can cross chunk boundaries; a partial crash tail is ignored. Results are collected
         /// newest-first and reversed before return, preserving the public ascending-order contract.
         /// No Steward lock is taken, so a history viewer cannot stop an agent from appending.
+        /// Answered from memory when the newest events held there reach far enough back.
         /// </summary>
         private List<StewardEvent> ReadNewestFromTail(string stewardID, long sinceExclusive, int count)
         {
-            var newestFirst = new List<StewardEvent>(Math.Min(count, 2048));
             string path = LogPath(stewardID);
+            if (!NewestInMemoryEnabled) return ReadNewestFromFile(path, sinceExclusive, count, out _, out _);
+            var newest = newestInMemory.GetOrAdd(stewardID, _ => new NewestEvents());
+            if (newest.TryRead(sinceExclusive, count, () => FileLength(path), out var remembered))
+            {
+                if (newest.CheckIsDue(UtcNow())) _ = Task.Run(() => CheckNewest(path, newest));
+                return remembered;
+            }
+            long version = newest.Version;
+            var read = ReadNewestFromFile(path, sinceExclusive, count, out long length, out bool whole);
+            newest.Remember(read, length, whole, version, UtcNow());
+            return read;
+        }
+
+        /// <summary>Off, every read of the newest events goes to the file again.</summary>
+        internal bool NewestInMemoryEnabled { get; set; } = true;
+        private readonly ConcurrentDictionary<string, NewestEvents> newestInMemory = new(StringComparer.Ordinal);
+
+        /// <summary>Compares what is remembered with the file, and forgets it when they differ.</summary>
+        internal bool CheckNewest(string path, NewestEvents newest)
+        {
+            try
+            {
+                var (held, version) = newest.Snapshot();
+                if (held.Count == 0) return true;
+                var stored = ReadNewestFromFile(path, long.MinValue, held.Count, out _, out _);
+                if (held.Select(JsonConvert.SerializeObject).SequenceEqual(stored.Select(JsonConvert.SerializeObject))) return true;
+                if (!newest.ForgetIfStill(version)) return true; // appended to meanwhile: the next check decides
+                log($"Demiurge event log: the newest events in memory differed from {Path.GetFileName(path)} and were read again from the file.");
+                return false;
+            }
+            catch (Exception ex)
+            {
+                log($"Demiurge event log: could not compare memory with {Path.GetFileName(path)}: {ex.Message}");
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// The newest events of one log: an unbroken run ending at the last durable record.
+        /// Source of truth: the log file. Its only writer is <see cref="Append"/>, which adds a record
+        /// here once it is on disk. A file of another length (another writer, a replaced file) is read
+        /// again; an edit that keeps the length is found by the check every <see cref="CheckEvery"/>.
+        /// While a write is being confirmed the file is not even asked its length: Windows answers that only
+        /// once the write is through, so readers would wait for the disk after all.
+        /// </summary>
+        internal sealed class NewestEvents
+        {
+            internal const int MaxEvents = 2000, MaxCharacters = 3_000_000;
+            internal static readonly TimeSpan CheckEvery = TimeSpan.FromMinutes(10);
+            private readonly object gate = new();
+            private readonly List<StewardEvent> events = new();
+            private bool known, whole, appending;
+            private long end, characters, version;
+            private DateTime checkedUtc;
+
+            public long Version { get { lock (gate) return version; } }
+
+            public void BeginAppend() { lock (gate) { appending = true; version++; } }
+
+            /// <summary>Null when the record could not be stored: what the file holds is then unknown.</summary>
+            public void EndAppend(StewardEvent? stored, long fileBefore, long fileAfter)
+            {
+                lock (gate)
+                {
+                    appending = false;
+                    version++;
+                    if (!known) return;
+                    if (stored == null || fileBefore != end) { Forget(); return; }
+                    events.Add(stored);
+                    characters += Size(stored);
+                    end = fileAfter;
+                    Trim();
+                }
+            }
+
+            public bool TryRead(long sinceExclusive, int count, Func<long> fileLength, out List<StewardEvent> found)
+            {
+                found = new List<StewardEvent>();
+                long before;
+                lock (gate)
+                {
+                    if (!known) return false;
+                    if (appending) return Answer(sinceExclusive, count, found);
+                    before = version;
+                }
+                long length = fileLength();
+                lock (gate)
+                {
+                    if (!known) return false;
+                    // An append of ours since then explains any difference; the next read looks again.
+                    if (version == before && length != end) { Forget(); return false; }
+                    return Answer(sinceExclusive, count, found);
+                }
+            }
+
+            private bool Answer(long sinceExclusive, int count, List<StewardEvent> found)
+            {
+                int first = events.Count;
+                while (first > 0 && events.Count - first < count && events[first - 1].Sequence > sinceExclusive) first--;
+                // Ran out before the page was full or the cursor was met: the rest is only in the file.
+                if (first == 0 && events.Count < count && !whole) return false;
+                found.Capacity = events.Count - first;
+                for (int i = first; i < events.Count; i++) found.Add(events[i].Copy());
+                return true;
+            }
+
+            public void Remember(List<StewardEvent> read, long fileLength, bool readWhole, long versionBefore, DateTime now)
+            {
+                lock (gate)
+                {
+                    if (appending || version != versionBefore || read.Count == 0) return;
+                    if (known && events.Count >= read.Count && end == fileLength) return;
+                    Forget();
+                    foreach (var e in read) { events.Add(e.Copy()); characters += Size(e); }
+                    (known, whole, end, checkedUtc) = (true, readWhole, fileLength, now);
+                    Trim();
+                }
+            }
+
+            public bool CheckIsDue(DateTime now)
+            {
+                lock (gate)
+                {
+                    if (now - checkedUtc < CheckEvery && now >= checkedUtc) return false;
+                    checkedUtc = now;
+                    return true;
+                }
+            }
+
+            public (List<StewardEvent> Events, long Version) Snapshot()
+            {
+                lock (gate) return (events.Select(e => e.Copy()).ToList(), version);
+            }
+
+            public bool ForgetIfStill(long expected)
+            {
+                lock (gate)
+                {
+                    if (version != expected) return false;
+                    Forget();
+                    return true;
+                }
+            }
+
+            private void Forget()
+            {
+                events.Clear();
+                (known, whole, end, characters) = (false, false, 0, 0);
+            }
+
+            /// <summary>Lets go of the oldest quarter at once, so that most appends move nothing.</summary>
+            private void Trim()
+            {
+                if (events.Count <= MaxEvents && characters <= MaxCharacters) return;
+                int drop = 0;
+                while (drop < events.Count - 1 && (events.Count - drop > MaxEvents * 3 / 4 || characters > MaxCharacters * 3 / 4))
+                    characters -= Size(events[drop++]);
+                events.RemoveRange(0, drop);
+                whole = false;
+            }
+
+            private static long Size(StewardEvent e) => 200 + (e.Text?.Length ?? 0) + (e.PayloadJson?.Length ?? 0);
+        }
+
+        /// <param name="length">The file's length when it was read.</param>
+        /// <param name="whole">Whether the start of the file was reached, so nothing older exists.</param>
+        private static List<StewardEvent> ReadNewestFromFile(string path, long sinceExclusive, int count, out long length, out bool whole)
+        {
+            (length, whole) = (0, false);
+            var newestFirst = new List<StewardEvent>(Math.Min(count, 2048));
             if (!File.Exists(path)) return newestFirst;
 
             using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            long position = fs.Length;
+            long position = length = fs.Length;
             if (position == 0) return newestFirst;
 
             var reversedLine = new List<byte>(4096);
@@ -649,7 +831,8 @@ namespace Omnipotent.Services.Demiurge
             }
 
             if (!reachedBoundary && newestFirst.Count < count && reversedLine.Count > 0)
-                ConsumeReverseLine();
+                reachedBoundary = ConsumeReverseLine();
+            whole = position == 0 && !reachedBoundary && newestFirst.Count < count;
 
             newestFirst.Reverse();
             return newestFirst;

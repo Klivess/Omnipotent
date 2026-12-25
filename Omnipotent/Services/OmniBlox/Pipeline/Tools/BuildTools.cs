@@ -226,10 +226,9 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
                 args =>
                 {
                     var compiled = ctx.Compile(gameId, placeFile: false);
-                    var catalog = ctx.Catalog();
                     var scene = ws.LoadScene();
                     var manifest = ws.LoadManifest();
-                    var analysis = MapReport.Analyze(scene, compiled.Parts, compiled.Terrain, manifest, catalog: catalog.Get);
+                    var analysis = MapReport.Analyze(scene, compiled.Parts, compiled.Terrain, manifest, catalog: ctx.CatalogLookup());
                     string text = analysis.Describe();
                     if (EconomyOf(manifest, scene) is { } economy) text += "\nECONOMY (a bot playing your numbers on this map):\n" + economy.Describe();
                     if (!Args.Bool(args, "picture", true) || (compiled.Parts.Count == 0 && compiled.Terrain == null)) return ToolResult.Ok(text);
@@ -327,15 +326,15 @@ namespace Omnipotent.Services.OmniBlox.Pipeline.Tools
             var result = ctx.Compile(gameId);
             var scene = ws.LoadScene();
             var manifest = ws.LoadManifest();
-            var geometry = result.Parts.Count > 0 ? GeometryVerifier.Verify(result.Parts, scene, manifest, result.Terrain, ctx.Catalog().Get) : new List<GeometryIssue>();
+            var catalogEntry = ctx.CatalogLookup();
+            var geometry = result.Parts.Count > 0 ? GeometryVerifier.Verify(result.Parts, scene, manifest, result.Terrain, catalogEntry) : new List<GeometryIssue>();
             LuauAnalysis? types = null;
             if (result.Ok && ctx.Luau != null)
             {
                 try { types = await LuauAnalyzer.AnalyzeAsync(ctx.Luau, result.Scripts, ct); }
                 catch (Exception ex) when (ex is not OperationCanceledException) { types = new LuauAnalysis { Ran = false, Problem = ex.Message }; }
             }
-            var catalog = ctx.Catalog();
-            var map = MapReport.Analyze(scene, result.Parts, result.Terrain, manifest, geometry, catalog.Get);
+            var map = MapReport.Analyze(scene, result.Parts, result.Terrain, manifest, geometry, catalogEntry);
             var economy = EconomyOf(manifest, scene);
             var typeErrors = types?.Errors.ToList() ?? new List<LuauDiagnostic>();
             bool ok = result.Ok && !geometry.Any(g => g.IsError) && typeErrors.Count == 0;

@@ -225,6 +225,19 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             return RebuildCatalog();
         }
 
+        /// <summary>
+        /// Looks up single models of the catalog. Until the first one is built, each model asked about is read from the
+        /// library and sorted by itself, with the same answer: a map report needs the few models of its own world, and
+        /// waited up to 25 minutes for all 33,000 after a start on the server.
+        /// </summary>
+        public Func<long, Build.WorldGen.CatalogEntry?> CatalogLookup()
+        {
+            if (catalog != null) return Catalog().Get;
+            var known = new System.Collections.Concurrent.ConcurrentDictionary<long, Build.WorldGen.CatalogEntry?>();
+            return id => known.GetOrAdd(id, one => Library.Get(one) is { Status: AssetStatus.Labeled, Placeable: true } record
+                ? Build.WorldGen.AssetCatalog.Classify(record) : null);
+        }
+
         /// <summary>The background rebuild of the catalog (tests await it).</summary>
         internal Task CatalogRefresh { get; private set; } = Task.CompletedTask;
 
@@ -266,6 +279,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 GameId = gameId,
                 Workspace = Workspace(gameId),
                 LoadAsset = Library.LoadModel,
+                PrefetchAssets = Library.Prefetch,
                 AssetInfo = AssetInfo,
                 Products = game.Products,
                 TelemetryUrl = TelemetryUrl,

@@ -22,6 +22,8 @@ namespace Omnipotent.Services.OmniBlox.Build
         public required GameWorkspace Workspace { get; init; }
         public Func<long, RbxInstance?> LoadAsset { get; init; } = _ => null;
         public Func<long, AssetPlacement?> AssetInfo { get; init; } = _ => null;
+        /// <summary>Told which library models the world places, before the first is asked for.</summary>
+        public Action<IEnumerable<long>>? PrefetchAssets { get; init; }
         public List<ProductRecord> Products { get; init; } = new();
         public string? TelemetryUrl { get; init; }
         public string? TelemetrySecret { get; init; }
@@ -279,6 +281,7 @@ namespace Omnipotent.Services.OmniBlox.Build
             foreach (var (path, spec) in scene.Folders)
                 if (spec.Tags.Count > 0 || spec.Config.Count > 0) FolderFor(path);
 
+            input.PrefetchAssets?.Invoke(scene.Objects.Where(o => o.AssetId != null).Select(o => o.AssetId!.Value).Distinct());
             var assets = new AssetSource(input);
             bool hasSpawn = false;
             int objectsPlaced = 0;

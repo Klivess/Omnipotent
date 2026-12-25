@@ -63,6 +63,48 @@ namespace Omnipotent.Services.Stratum
             return (venvExists, cqInstalled, host);
         }
 
+        /// <summary>What the page shows of the Python install.</summary>
+        public sealed record PythonState(bool VenvExists, bool CadQueryInstalled, bool PlatformIOInstalled, string? HostPython);
+
+        private static readonly TimeSpan StateKeptFor = TimeSpan.FromMinutes(10);
+        private readonly object stateGate = new();
+        private Task<PythonState>? checking;
+        private (string Stamp, long Taken, PythonState State)? lastState;
+
+        /// <summary>
+        /// The install as the page shows it. Each check starts Python (one imports all of CadQuery), one after another
+        /// 46 s on the server, on every view: they run side by side, viewers share a check already running, and a complete
+        /// install is remembered until a package comes or goes (pip changes the packages folder) or ten minutes pass.
+        /// Anything missing or timed out is checked again on the next view. Installing never relies on this: it asks <see cref="Status"/>.
+        /// </summary>
+        public Task<PythonState> StateForPageAsync()
+        {
+            lock (stateGate)
+            {
+                if (lastState is { } last && Environment.TickCount64 - last.Taken < StateKeptFor.TotalMilliseconds && last.Stamp == InstallStamp())
+                    return Task.FromResult(last.State);
+                if (checking is not { IsCompleted: false }) checking = Task.Run(CheckStateAsync);
+                return checking;
+            }
+        }
+
+        private async Task<PythonState> CheckStateAsync()
+        {
+            string stamp = InstallStamp();
+            var platformIO = Task.Run(IsPlatformIOInstalled);
+            var (venvExists, cadQuery, host) = Status();
+            var state = new PythonState(venvExists, cadQuery, await platformIO, host);
+            lock (stateGate)
+                if (cadQuery && state.PlatformIOInstalled && host != null && stamp == InstallStamp()) lastState = (stamp, Environment.TickCount64, state);
+            return state;
+        }
+
+        private string InstallStamp()
+        {
+            string packages = Path.Combine(venvRoot, "Lib", "site-packages");
+            return $"{File.Exists(venvPython)}|{File.GetLastWriteTimeUtc(venvPython).Ticks}|{Directory.GetLastWriteTimeUtc(packages).Ticks}";
+        }
+
         /// <summary>
         /// Creates the venv (if missing) and pip-installs CadQuery + supporting deps.
         /// Idempotent. Streams progress via the <paramref name="progress"/> callback so

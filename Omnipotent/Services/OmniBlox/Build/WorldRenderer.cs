@@ -74,6 +74,8 @@ namespace Omnipotent.Services.OmniBlox.Build
         public TerrainMap? Terrain { get; init; }
         /// <summary>Roblox's render of a library model (null when there is none: the model's parts are drawn instead).</summary>
         public Func<long, SpriteImage?> Sprite { get; init; } = _ => null;
+        /// <summary>The world's shapes and shadows, built by the first picture of it: a trailer draws hundreds that differ only in the camera.</summary>
+        internal object? Shapes { get; set; }
     }
 
     public sealed class RenderRequest
@@ -90,6 +92,8 @@ namespace Omnipotent.Services.OmniBlox.Build
         public bool Marketing { get; init; }
         /// <summary>Supersampling (2 = 4 samples a pixel).</summary>
         public int Supersample { get; init; } = 2;
+        /// <summary>A frame that is read once and thrown away: the same pixels, packed lightly.</summary>
+        public bool Throwaway { get; init; }
         /// <summary>A camera to use instead of the named view.</summary>
         public (Vector3 Eye, Vector3 Target, float Fov)? Camera { get; init; }
     }
@@ -367,15 +371,12 @@ namespace Omnipotent.Services.OmniBlox.Build
 
         // ─────────────────────────────── entry point ───────────────────────────────
 
-        public static byte[] Render(RenderWorld world, RenderRequest request)
-        {
-            int ss = Math.Clamp(request.Supersample, 1, 3);
-            int w = Math.Clamp(request.Width, 64, 3840), h = Math.Clamp(request.Height, 64, 2160);
-            int W = w * ss, H = h * ss;
-            var light = LightingFor(world.Scene, request.Marketing);
-            var (min, max) = PlayBounds(world);
-            var view = ResolveView(world, request, min, max, W, H, out string caption, out bool topDown);
+        /// <summary>What a world looks like from anywhere: nothing here depends on the camera or the size of the picture.</summary>
+        private sealed record Shapes(List<Mesh> Opaque, List<Mesh> Translucent,
+            List<(Vector3 Bottom, float Height, float Width, float Depth, SpriteImage Image, Vector3 Center, float Radius, string ObjectId)> Sprites, ShadowMap? Shadow);
 
+        private static Shapes ShapesOf(RenderWorld world, Vector3 min, Vector3 max, Vector3 sun)
+        {
             // Opaque geometry: terrain, parts, and models without a picture.
             var opaque = new List<Mesh>();
             var translucent = new List<Mesh>();
@@ -409,7 +410,21 @@ namespace Omnipotent.Services.OmniBlox.Build
                     foreach (var face in SignFaces(p, sign)) opaque.Add(face);
 
             // Sun shadows.
-            var shadow = BuildShadowMap(opaque, min, max, light.Sun, sprites);
+            return new Shapes(opaque, translucent, sprites, BuildShadowMap(opaque, min, max, sun, sprites));
+        }
+
+        public static byte[] Render(RenderWorld world, RenderRequest request)
+        {
+            int ss = Math.Clamp(request.Supersample, 1, 3);
+            int w = Math.Clamp(request.Width, 64, 3840), h = Math.Clamp(request.Height, 64, 2160);
+            int W = w * ss, H = h * ss;
+            var light = LightingFor(world.Scene, request.Marketing);
+            var (min, max) = PlayBounds(world);
+            var view = ResolveView(world, request, min, max, W, H, out string caption, out bool topDown);
+
+            var shapes = world.Shapes as Shapes;
+            if (shapes == null) world.Shapes = shapes = ShapesOf(world, min, max, light.Sun);
+            var (opaque, translucent, sprites, shadow) = shapes;
 
             var frame = new Frame(W, H);
             PaintSky(frame, view, light, topDown);
@@ -437,7 +452,9 @@ namespace Omnipotent.Services.OmniBlox.Build
                 if (request.Caption && caption.Length > 0) Caption(canvas, caption);
             }
             using var image = surface.Snapshot();
-            using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+            using var data = request.Throwaway
+                ? surface.PeekPixels().Encode(new SKPngEncoderOptions(SKPngEncoderFilterFlags.Sub, 1))
+                : image.Encode(SKEncodedImageFormat.Png, 100);
             return data.ToArray();
         }
 

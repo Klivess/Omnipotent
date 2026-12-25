@@ -386,6 +386,14 @@ namespace Omnipotent.Services.Demiurge
         public string? GateID { get; set; }
         /// <summary>ID of the stimulus envelope that produced this event, when applicable.</summary>
         public string? StimulusID { get; set; }
+
+        /// <summary>One the caller may change without touching this one.</summary>
+        internal StewardEvent Copy()
+        {
+            var copy = (StewardEvent)MemberwiseClone();
+            copy.ArtifactIDs = ArtifactIDs == null ? null! : new List<string>(ArtifactIDs);
+            return copy;
+        }
     }
 
     /// <summary>
