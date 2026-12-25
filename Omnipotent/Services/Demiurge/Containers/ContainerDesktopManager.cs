@@ -47,6 +47,11 @@ namespace Omnipotent.Services.Demiurge.Containers
         private readonly CancellationTokenSource supervisionLifetime = new();
         // Docker was away, so what runs and on which ports has to be read again.
         private volatile bool reattachNeeded;
+        private volatile bool reconciledOnce;
+        /// <summary>Whether the registry has been matched with Docker in full since this manager was made, by
+        /// whichever path came first. Stays true through a later Docker outage: from then on the list is shown
+        /// as last known, not waited for. Nothing may be deleted on the strength of it.</summary>
+        internal bool ReconciledOnce => reconciledOnce;
         private DateTime? lastSupervisionUtc;
         private DateTime memoryReleasedUtc = DateTime.MinValue;
         internal bool KeepsImage { get; set; } // not over a test's stand-in for Docker
@@ -156,6 +161,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                         NotifyDesktopChanged(record, record.Lost ? "unavailable" : record.Suspended ? "suspended" : "restored");
                 }
                 reattachNeeded = false;
+                reconciledOnce = true;
             }
             catch { reattachNeeded = true; throw; }
             finally { reconcileGate.Release(); }
@@ -172,13 +178,27 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// </summary>
         public async Task<object> GetHostHealthAsync(CancellationToken ct = default)
         {
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var parts = new List<string>();
+            void Part(string name)
+            {
+                // The two waits for Docker below end after HealthWait; anything longer than that is worth a name.
+                if (clock.Elapsed > HealthWait * 1.5) parts.Add($"{name} {clock.Elapsed.TotalSeconds:0.0} s");
+                clock.Restart();
+            }
             // Supervision looks every minute; an older answer means it is not running yet, or a long round of it is.
             if (bootstrapper.View.State == "up" && DateTime.UtcNow - orchestrator.AnsweredUtc > TimeSpan.FromSeconds(90))
-                await LookAtDockerAsync(ct);
+                await Task.WhenAny(ShareForHealth(ref healthLook, "a look at Docker", LookAtDockerAsync), Task.Delay(HealthWait, ct));
+            Part("the look at Docker");
             var recovery = bootstrapper.View;
             string? problem = recovery.State != "up" ? recovery.Doing : null;
-            long memory = problem == null ? await GetDaemonMemoryTotalAsync(ct) : Interlocked.Read(ref daemonMemoryTotalBytes);
-            var live = registry.All().Where(r => !r.Lost).ToList();
+            Part("the state of the repair");
+            long memory = problem == null ? await DaemonMemoryForHealthAsync(ct) : Interlocked.Read(ref daemonMemoryTotalBytes);
+            Part("Docker's memory");
+            var all = registry.All();
+            var live = all.Where(r => !r.Lost).ToList();
+            Part("the list of computers");
+            if (parts.Count > 0) log($"Computer host health was slow: {string.Join(", ", parts)}.");
             return new
             {
                 endpoint = orchestrator.DockerUri,
@@ -199,11 +219,53 @@ namespace Omnipotent.Services.Demiurge.Containers
                     stopped = live.Count(r => r.Suspended),
                     idleSuspendMinutes = IdleSuspendAfter.TotalMinutes,
                 },
-                computers = registry.All().Select(r => new
+                computers = all.Select(r => new
                 {
                     r.ContainerID, r.StewardID, r.AgentID, r.Lost, r.Suspended, r.LastUsedAt,
                 }).ToArray(),
             };
+        }
+
+        /// <summary>How long the health page waits for Docker before it answers with what is known.</summary>
+        internal static readonly TimeSpan HealthWait = TimeSpan.FromSeconds(1);
+        private readonly object healthGate = new();
+        private Task? healthLook, healthMemory;
+
+        /// <summary>
+        /// Joins the look the health page already has under way, or starts one. It runs on the manager's lifetime,
+        /// not the request's, so its answer is there for the next poll when this one does not wait for it.
+        /// </summary>
+        private Task ShareForHealth(ref Task? shared, string what, Func<CancellationToken, Task> look)
+        {
+            lock (healthGate)
+            {
+                if (shared is { IsCompleted: false }) return shared;
+                var work = Omnipotent.Service_Manager.WorkMeter.Carry(async () =>
+                {
+                    var took = System.Diagnostics.Stopwatch.StartNew();
+                    try { await look(supervisionLifetime.Token); }
+                    catch (OperationCanceledException) when (SupervisionStopped) { }
+                    catch (Exception ex) { log($"Computer host health: {what} failed: {ex.Message}"); }
+                    if (took.Elapsed > HealthWait) log($"Computer host health: {what} took {took.Elapsed.TotalSeconds:0.0} s.");
+                });
+                // Nothing ambient (request trace, response-cache scope) may follow it past the response.
+                using (ExecutionContext.SuppressFlow()) return shared = Task.Run(work);
+            }
+        }
+
+        /// <summary>
+        /// Docker's memory for display. Source of truth: Docker's own MemTotal. Only writer:
+        /// <see cref="GetDaemonMemoryTotalAsync"/>, which keeps the last good value when a read fails. At most ten
+        /// minutes old plus one refresh. Only the first read ever is waited for; 0 until it is there.
+        /// </summary>
+        private async Task<long> DaemonMemoryForHealthAsync(CancellationToken ct)
+        {
+            long known = Interlocked.Read(ref daemonMemoryTotalBytes);
+            if (known > 0 && DateTime.UtcNow - daemonMemorySampledUtc < TimeSpan.FromMinutes(10)) return known;
+            var read = ShareForHealth(ref healthMemory, "asking Docker for its memory", GetDaemonMemoryTotalAsync);
+            if (known > 0) return known;
+            await Task.WhenAny(read, Task.Delay(HealthWait, ct));
+            return Interlocked.Read(ref daemonMemoryTotalBytes);
         }
 
         internal DockerRecoveryView Recovery => bootstrapper.View;

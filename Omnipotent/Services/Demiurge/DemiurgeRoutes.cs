@@ -37,7 +37,11 @@ namespace Omnipotent.Services.Demiurge
         private readonly object containerRefreshGate = new();
         private Task? containerRefresh;
         private DateTime lastContainerRefreshStartUtc = DateTime.MinValue;
+        // Stands in for the manager's own ReconciledOnce while there is no manager.
         private volatile bool containerRegistryRefreshed;
+        private bool RegistryIsKnown => parent?.Desktops is { } desktops ? desktops.ReconciledOnce : containerRegistryRefreshed;
+        /// <summary>Longest a read of the computers waits for the first reconcile, whatever that is stuck in.</summary>
+        private static readonly TimeSpan FirstInventoryWait = TimeSpan.FromSeconds(20);
         private static readonly TimeSpan ContainerRefreshInterval = TimeSpan.FromSeconds(30);
 
         private static readonly JsonSerializerSettings CamelCase = new()
@@ -111,6 +115,46 @@ namespace Omnipotent.Services.Demiurge
         }
 
         /// <summary>
+        /// Runs work the answer does not wait for: nothing ambient follows it but who it is counted against, and
+        /// each step runs even when the one before it failed, which is logged. Never throws.
+        /// </summary>
+        internal static Task RunBehindAnswer(StewardActionTrace trace, IReadOnlyList<Action> steps, Action<Exception> failed)
+        {
+            var carried = Omnipotent.Service_Manager.WorkMeter.Carry(() =>
+            {
+                using (trace)
+                    foreach (var step in steps)
+                    {
+                        try { step(); }
+                        catch (Exception ex) { failed(ex); }
+                    }
+            });
+            using (ExecutionContext.SuppressFlow()) return Task.Run(carried);
+        }
+
+        /// <summary>
+        /// Sends a message and returns its receipt, then records the delivery behind it (see afterReceipt of
+        /// <see cref="Demiurge.MessageStewardWithReceipt"/>). Started here, at the end of the bounded action, so it
+        /// happens whether the route answered with the receipt or with "still being applied".
+        /// </summary>
+        private StewardCommandReceipt SendMessage(StewardActionTrace trace, string stewardID, string step,
+            Func<List<Action>, StewardCommandReceipt> send)
+        {
+            var late = new List<Action>();
+            try { return Demiurge.Timed(trace, stewardID, step, () => send(late)); }
+            finally
+            {
+                if (late.Count > 0)
+                {
+                    // Its own trace: the action's ends with the answer.
+                    var after = NewTrace("message");
+                    _ = RunBehindAnswer(after, late.Select(save => (Action)(() => Demiurge.Timed(after, stewardID, "record-delivery", save))).ToList(),
+                        ex => _ = parent.ServiceLogError(ex, $"Demiurge: a message to {stewardID} was delivered, but recording that failed"));
+                }
+            }
+        }
+
+        /// <summary>
         /// Runs one Steward's pause, resume, archive or unarchive after any earlier one has finished.
         /// A pause can outlive its request (cancelling agents on a slow Docker); unserialised, its late
         /// "Paused" landed after a resume's "Running" and left an Active Steward that never woke.
@@ -138,7 +182,7 @@ namespace Omnipotent.Services.Demiurge
             lock (containerRefreshGate)
             {
                 if (containerRefresh is { IsCompleted: false }) return containerRefresh;
-                if (containerRegistryRefreshed && DateTime.UtcNow - lastContainerRefreshStartUtc < ContainerRefreshInterval)
+                if (RegistryIsKnown && DateTime.UtcNow - lastContainerRefreshStartUtc < ContainerRefreshInterval)
                     return Task.CompletedTask;
                 lastContainerRefreshStartUtc = DateTime.UtcNow;
                 // Nothing ambient (request trace, response-cache scope) may follow the background reconcile.
@@ -1612,13 +1656,13 @@ namespace Omnipotent.Services.Demiurge
                 try
                 {
                     if (!RequireSteward(req, out var steward)) return;
-                    // Until a live reconcile has succeeded, every read waits for one rather than trust the
+                    // Until a live reconcile has succeeded, by whichever path, every read waits for one rather than trust the
                     // persisted pre-startup snapshot; it also adopts a surviving labelled Docker desktop
                     // whose registry entry was lost. After that the registry is served at once and a
                     // reconcile runs in the background at most every 30 s, shared by every panel asking,
                     // rather than each request queueing up to 20 s behind Docker and the hourly reap.
                     var refresh = RefreshContainersCoalesced(() => parent.RefreshDesktopRegistryAsync());
-                    if (!containerRegistryRefreshed) await refresh;
+                    if (parent.Desktops is { ReconciledOnce: false }) await Task.WhenAny(refresh, Task.Delay(FirstInventoryWait));
                     var containers = (parent.Desktops?.Registry.ForSteward(steward!.StewardID) ?? new())
                         .Select(c => new { c.ContainerID, c.AgentID, c.Width, c.Height, c.Lost, c.Suspended }).ToList();
                     await req.ReturnResponse(Json(containers));
@@ -1832,8 +1876,8 @@ namespace Omnipotent.Services.Demiurge
                     var expected = ParseStringArray(body["expectedArtifactPaths"]);
                     var trace = NewTrace("message");
                     var (done, receipt) = await RunLifecycleActionAsync(req, trace, () =>
-                        Demiurge.Timed(trace, pid, "deliver-message", () =>
-                            parent.MessageStewardWithReceipt(pid, text, kind, remember, key, priority, expected)));
+                        SendMessage(trace, pid, "deliver-message", late =>
+                            parent.MessageStewardWithReceipt(pid, text, kind, remember, key, priority, expected, afterReceipt: late)));
                     if (done) await req.ReturnResponse(Json(new { ok = receipt!.Accepted, receipt }));
                     else await ReturnPendingAsync(req, "message", trace, pid);
                 }

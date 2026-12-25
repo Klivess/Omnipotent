@@ -502,6 +502,8 @@ namespace Omnipotent.Services.Demiurge
 
     public sealed record StewardRuntimeMutationResult(bool Applied, StewardRuntimeState State, string? Reason = null);
     public sealed record StewardWakeLeaseAcquireResult(bool Acquired, StewardRuntimeState State, StewardWakeLease? Lease, string? Reason = null);
+    /// <summary>Which parts of <see cref="StewardRuntimeStateStore.FinishWake"/> changed the state.</summary>
+    public sealed record StewardWakeFinishResult(bool SuccessRecorded, bool TriggerAcknowledged, bool LeaseReleased);
     public sealed record StewardWakeTriggerClaimResult(bool Claimed, StewardRuntimeState State, StewardWakeTrigger? Trigger, string? Reason = null);
 
     /// <summary>
@@ -777,13 +779,44 @@ namespace Omnipotent.Services.Demiurge
 
         public StewardRuntimeMutationResult ReleaseWakeLease(string stewardID, string wakeID, long generation,
             long? expectedRevision = null, DateTime? nowUtc = null) =>
-            Mutate(stewardID, expectedRevision, state =>
+            Mutate(stewardID, expectedRevision, state => ApplyWakeRelease(state, wakeID, generation), nowUtc);
+
+        private static MutationDecision ApplyWakeRelease(StewardRuntimeState state, string wakeID, long generation)
+        {
+            if (!Owns(state.ActiveWakeLease, wakeID, generation))
+                return new(false, false, "The supplied wake ID/generation does not own the active lease.");
+            state.ActiveWakeLease = null;
+            return new(true, true);
+        }
+
+        /// <summary>
+        /// The end of a Commander's wake in one save, with the state that <see cref="RecordExecutionSuccess"/>,
+        /// <see cref="AcknowledgeTrigger"/> and <see cref="ReleaseWakeLease"/> leave one after the other. A part
+        /// that is refused (a trigger already gone, a lease owned by another wake) does not stop the others.
+        /// When the save throws, none of it happened. The success is not tied to the wake: a caller that tries
+        /// again later must leave it out, or it could clear a newer failure. The other two are tied to it.
+        /// </summary>
+        public StewardWakeFinishResult FinishWake(string stewardID, string wakeID, long generation,
+            bool recordSuccess, long? verifiedProgressSequence, string? triggerID, bool completed, DateTime? nowUtc = null)
+        {
+            DateTime now = Utc(nowUtc);
+            var result = new StewardWakeFinishResult(false, false, false);
+            Mutate(stewardID, null, state =>
             {
-                if (!Owns(state.ActiveWakeLease, wakeID, generation))
-                    return new(false, false, "The supplied wake ID/generation does not own the active lease.");
-                state.ActiveWakeLease = null;
+                bool recorded = recordSuccess
+                    && ApplyExecutionSuccess(state, verifiedProgressSequence, closeCircuit: true, "commander", now).Applied;
+                bool acknowledged = !string.IsNullOrWhiteSpace(triggerID)
+                    && ApplyTriggerAcknowledgement(state, triggerID, wakeID, generation, completed, now).Applied;
+                bool released = ApplyWakeRelease(state, wakeID, generation).Applied;
+                result = new(recorded, acknowledged, released);
+                int parts = (recorded ? 1 : 0) + (acknowledged ? 1 : 0) + (released ? 1 : 0);
+                if (parts == 0) return new(false, false, "Nothing of this wake was left to finish.");
+                // Each part counts as a change of its own, as when saved alone. The commit adds the last one.
+                state.Revision = checked(state.Revision + parts - 1);
                 return new(true, true);
-            }, nowUtc);
+            }, now);
+            return result;
+        }
 
         public StewardWakeLeaseAcquireResult TryAcquireAgentWakeLease(string stewardID, string agentID, string wakeID,
             long? expectedRevision = null, DateTime? nowUtc = null)
@@ -913,29 +946,33 @@ namespace Omnipotent.Services.Demiurge
         {
             DateTime now = Utc(nowUtc);
             return Mutate(stewardID, expectedRevision, state =>
+                ApplyExecutionSuccess(state, verifiedProgressSequence, closeCircuit, providerAgentID, now), now);
+        }
+
+        private static MutationDecision ApplyExecutionSuccess(StewardRuntimeState state, long? verifiedProgressSequence,
+            bool closeCircuit, string? providerAgentID, DateTime now)
+        {
+            state.Health.ConsecutiveFailures = 0;
+            // Failure history remains in the append-only event log. It must not survive in the
+            // current wake handoff after a verified success and repeatedly look like an active fault.
+            state.Health.LastFailure = null;
+            state.Health.LastSuccessAt = now;
+            if (verifiedProgressSequence.HasValue)
             {
-                state.Health.ConsecutiveFailures = 0;
-                // Failure history remains in the append-only event log. It must not survive in the
-                // current wake handoff after a verified success and repeatedly look like an active fault.
-                state.Health.LastFailure = null;
-                state.Health.LastSuccessAt = now;
-                if (verifiedProgressSequence.HasValue)
-                {
-                    state.Health.LastVerifiedProgressAt = now;
-                    state.Health.LastVerifiedProgressSequence = verifiedProgressSequence;
-                }
-                if (providerAgentID != null)
-                {
-                    state.Health.Dependencies.Remove(StewardWakeRecovery.DependencyKey(providerAgentID));
-                    // A teammate's success must not erase a newer shared Retry-After window.
-                    closeCircuit &= state.Health.Circuit.Status != StewardCircuitStatus.Open
-                        || state.Health.Circuit.RetryAt <= now;
-                    if (closeCircuit) state.Health.Dependencies.Remove(StewardProviderFailure.DependencyKey);
-                }
-                if (closeCircuit) state.Health.Circuit = new StewardCircuitBreakerState();
-                RecomputeHealthStatus(state);
-                return new(true, true);
-            }, now);
+                state.Health.LastVerifiedProgressAt = now;
+                state.Health.LastVerifiedProgressSequence = verifiedProgressSequence;
+            }
+            if (providerAgentID != null)
+            {
+                state.Health.Dependencies.Remove(StewardWakeRecovery.DependencyKey(providerAgentID));
+                // A teammate's success must not erase a newer shared Retry-After window.
+                closeCircuit &= state.Health.Circuit.Status != StewardCircuitStatus.Open
+                    || state.Health.Circuit.RetryAt <= now;
+                if (closeCircuit) state.Health.Dependencies.Remove(StewardProviderFailure.DependencyKey);
+            }
+            if (closeCircuit) state.Health.Circuit = new StewardCircuitBreakerState();
+            RecomputeHealthStatus(state);
+            return new(true, true);
         }
 
         public StewardRuntimeMutationResult OpenCircuit(string stewardID, string reasonCode, string summary,
@@ -2067,25 +2104,29 @@ namespace Omnipotent.Services.Demiurge
         {
             DateTime now = Utc(nowUtc);
             return Mutate(stewardID, expectedRevision, state =>
+                ApplyTriggerAcknowledgement(state, triggerID, wakeID, leaseGeneration, succeeded, now), now);
+        }
+
+        private static MutationDecision ApplyTriggerAcknowledgement(StewardRuntimeState state, string triggerID, string wakeID,
+            long leaseGeneration, bool succeeded, DateTime now)
+        {
+            var trigger = state.PendingTriggers.FirstOrDefault(x => x.TriggerID == triggerID);
+            if (trigger == null) return new(false, false, "No such pending trigger.");
+            if (trigger.ClaimedByWakeID != wakeID || trigger.ClaimedByLeaseGeneration != leaseGeneration)
+                return new(false, false, "The trigger is not claimed by the supplied wake ID/generation.");
+            if (succeeded)
             {
-                var trigger = state.PendingTriggers.FirstOrDefault(x => x.TriggerID == triggerID);
-                if (trigger == null) return new(false, false, "No such pending trigger.");
-                if (trigger.ClaimedByWakeID != wakeID || trigger.ClaimedByLeaseGeneration != leaseGeneration)
-                    return new(false, false, "The trigger is not claimed by the supplied wake ID/generation.");
-                if (succeeded)
-                {
-                    state.PendingTriggers.Remove(trigger);
-                }
-                else
-                {
-                    trigger.ClaimedByWakeID = null;
-                    trigger.ClaimedByLeaseGeneration = null;
-                    trigger.ClaimedAt = null;
-                    trigger.AttemptCount++;
-                    trigger.LastAttemptAt = now;
-                }
-                return new(true, true);
-            }, now);
+                state.PendingTriggers.Remove(trigger);
+            }
+            else
+            {
+                trigger.ClaimedByWakeID = null;
+                trigger.ClaimedByLeaseGeneration = null;
+                trigger.ClaimedAt = null;
+                trigger.AttemptCount++;
+                trigger.LastAttemptAt = now;
+            }
+            return new(true, true);
         }
 
         public StewardRuntimeMutationResult RemoveTrigger(string stewardID, string triggerID,

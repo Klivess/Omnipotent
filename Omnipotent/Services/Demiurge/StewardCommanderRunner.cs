@@ -1542,39 +1542,49 @@ namespace Omnipotent.Services.Demiurge
                     }
                 });
 
+                bool completed = outcome == StewardEventTypes.WakeCompleted;
+                bool recordSuccess = false;
+                long? verifiedProgressSequence = null;
                 try
                 {
-                    long? verifiedProgressSequence = parent.EventLog.ReadSince(stewardID, wakeStartSeq, max: 2000)
-                        .Where(e => e.Type is StewardEventTypes.ArtifactAdded or StewardEventTypes.AgentSpawned
-                            or StewardEventTypes.GrandPlanProgress or StewardEventTypes.StewardFileChanged
-                            or StewardEventTypes.AccountChanged or StewardEventTypes.MoneySpent
-                            or StewardEventTypes.CheckpointChanged)
-                        .Select(e => (long?)e.Sequence).Max();
-                    if (!verifiedProgressSequence.HasValue && productiveActions > 0)
-                        verifiedProgressSequence = parent.EventLog.ReadSince(stewardID, wakeStartSeq, max: 2000)
-                            .Where(e => e.Type == StewardEventTypes.ToolResult && e.AgentID == "commander")
-                            .Select(e => (long?)e.Sequence).Max();
-                    if (outcome == StewardEventTypes.WakeCompleted)
+                    if (completed)
                     {
-                        parent.RuntimeState.RecordExecutionSuccess(stewardID, verifiedProgressSequence, providerAgentID: "commander");
+                        verifiedProgressSequence = parent.EventLog.ReadSince(stewardID, wakeStartSeq, max: 2000)
+                            .Where(e => e.Type is StewardEventTypes.ArtifactAdded or StewardEventTypes.AgentSpawned
+                                or StewardEventTypes.GrandPlanProgress or StewardEventTypes.StewardFileChanged
+                                or StewardEventTypes.AccountChanged or StewardEventTypes.MoneySpent
+                                or StewardEventTypes.CheckpointChanged)
+                            .Select(e => (long?)e.Sequence).Max();
+                        if (!verifiedProgressSequence.HasValue && productiveActions > 0)
+                            verifiedProgressSequence = parent.EventLog.ReadSince(stewardID, wakeStartSeq, max: 2000)
+                                .Where(e => e.Type == StewardEventTypes.ToolResult && e.AgentID == "commander")
+                                .Select(e => (long?)e.Sequence).Max();
+                        recordSuccess = true;
                     }
                 }
                 catch (Exception ex) { LogCleanupFailure(stewardID, wakeID, "record the wake's progress", ex); }
+                // The success, the trigger and the lease go in one save, because the next wake waits for it.
                 // The durable inbox entry is only removed after a successful wake. Failed and
                 // deferred wakes release their claim, allowing recovery/retry to replay the exact
                 // payload instead of silently losing it.
-                if (!string.IsNullOrWhiteSpace(claimedTriggerID))
-                {
-                    try
-                    {
-                        parent.RuntimeState.AcknowledgeTrigger(stewardID, claimedTriggerID, wakeID,
-                            leaseGeneration, outcome == StewardEventTypes.WakeCompleted);
-                    }
-                    catch { /* never mask the wake outcome */ }
-                }
                 bool releasedOwnLease = false;
                 await CleanUpWithRetryAsync(stewardID, wakeID, "release the wake lease", () =>
-                    releasedOwnLease = parent.RuntimeState.ReleaseWakeLease(stewardID, wakeID, leaseGeneration).Applied);
+                {
+                    // Only the first try records the success. It is not tied to this wake, so a late one could
+                    // clear a failure that came after it; the trigger and the lease are, and stay with every try.
+                    bool withSuccess = recordSuccess;
+                    recordSuccess = false;
+                    try
+                    {
+                        releasedOwnLease = parent.RuntimeState.FinishWake(stewardID, wakeID, leaseGeneration,
+                            withSuccess, verifiedProgressSequence, claimedTriggerID, completed).LeaseReleased;
+                    }
+                    catch (Exception ex) when (withSuccess)
+                    {
+                        LogCleanupFailure(stewardID, wakeID, "record the wake's progress", ex);
+                        throw;
+                    }
+                });
                 // Stopped by a restart before its recovery saw the lease: recovery resumes only wakes that
                 // still hold one, so leave the work in the durable inbox it reads next. (A claimed trigger
                 // went back there above.)

@@ -1343,10 +1343,16 @@ namespace Omnipotent.Services.Demiurge
         /// auto-promoter would file it as a permanent Rule injected into every future wake forever.
         /// Promotion is for what KLIVES typed, not for what the harness says on his behalf.
         /// </param>
+        /// <param name="afterReceipt">
+        /// Given, the writes the receipt does not depend on are added here instead of being waited for: the record
+        /// of the delivery, and for a rule its push to the workers. The caller must run them, in order. The message
+        /// itself is on the disk and in the Commander's hands either way; if they are lost to a stop, the next start
+        /// delivers the directive again.
+        /// </param>
         public StewardCommandReceipt MessageStewardWithReceipt(string stewardID, string text,
             StewardDirectiveKind kind = StewardDirectiveKind.Steering, bool remember = false,
             string? key = null, int priority = 100, IEnumerable<string>? expectedArtifactPaths = null,
-            string? batchID = null, bool allowRulePromotion = true)
+            string? batchID = null, bool allowRulePromotion = true, List<Action>? afterReceipt = null)
         {
             var steward = Store.GetSteward(stewardID);
             if (steward == null)
@@ -1357,15 +1363,21 @@ namespace Omnipotent.Services.Demiurge
             if (remember) kind = StewardDirectiveKind.Rule;
             var scope = kind == StewardDirectiveKind.Rule ? StewardDirectiveScope.AllAgents : StewardDirectiveScope.Commander;
             var receipt = CreateAndDeliverDirective(steward, text, kind, scope, Array.Empty<string>(), "commander",
-                key, priority, expectedArtifactPaths, batchID, allowRulePromotion);
+                key, priority, expectedArtifactPaths, batchID, allowRulePromotion, afterReceipt);
             // Also covers a message auto-promoted to a Rule inside CreateAndDeliverDirective, which widens
             // the scope to AllAgents after this local `scope` was computed.
             if (receipt.Accepted && (scope == StewardDirectiveScope.AllAgents || receipt.PromotedToRule))
             {
+                if (afterReceipt == null) PushToWorkers();
+                else afterReceipt.Add(PushToWorkers);
+            }
+            return receipt;
+
+            void PushToWorkers()
+            {
                 var directive = Directives.Get(steward.StewardID, receipt.DirectiveID);
                 if (directive != null) DeliverDirectiveToActiveWorkers(steward, directive);
             }
-            return receipt;
         }
 
         /// <summary>Durable Klives → one specific live sub-agent instruction. Rules should normally
@@ -1554,7 +1566,7 @@ namespace Omnipotent.Services.Demiurge
         private StewardCommandReceipt CreateAndDeliverDirective(Steward steward, string text, StewardDirectiveKind kind,
             StewardDirectiveScope scope, IEnumerable<string> targetAgentIDs, string deliveryTargetAgentID,
             string? key, int priority, IEnumerable<string>? expectedArtifactPaths, string? batchID = null,
-            bool allowRulePromotion = true)
+            bool allowRulePromotion = true, List<Action>? afterReceipt = null)
         {
             // Machine-generated notices (cap changes, retirements) also flow through here; only what Klives
             // actually typed gets an instant reply. Broadcasts carry a batch ID and reach every Steward at
@@ -1602,7 +1614,7 @@ namespace Omnipotent.Services.Demiurge
                 directive = Directives.Create(steward.StewardID, text, kind, scope, targetAgentIDs,
                     expected, priority, key, batchID);
             }
-            var messageEvent = EventLog.Append(new StewardEvent
+            var messageEvent = new StewardEvent
             {
                 StewardID = steward.StewardID,
                 AgentID = deliveryTargetAgentID,
@@ -1617,8 +1629,9 @@ namespace Omnipotent.Services.Demiurge
                     directiveScope = directive.Scope.ToString(),
                     expectedArtifactPaths = directive.ExpectedArtifactPaths,
                 }),
-            });
-            EventLog.Append(new StewardEvent
+            };
+            // One wait for the disk instead of two, before Klives gets his answer.
+            EventLog.AppendMany([messageEvent, new StewardEvent
             {
                 StewardID = steward.StewardID,
                 AgentID = deliveryTargetAgentID,
@@ -1627,7 +1640,7 @@ namespace Omnipotent.Services.Demiurge
                 StimulusID = directive.DirectiveID,
                 Text = $"Durable {directive.Kind} directive {directive.DirectiveID} accepted for {deliveryTargetAgentID}.",
                 PayloadJson = JsonConvert.SerializeObject(new { directiveID = directive.DirectiveID, directive.Key, directive.Kind, directive.Scope }),
-            });
+            }]);
 
             var receipt = new StewardCommandReceipt
             {
@@ -1696,17 +1709,33 @@ namespace Omnipotent.Services.Demiurge
             if (!string.IsNullOrWhiteSpace(wakeID))
             {
                 receipt.Status = "delivered";
-                MarkDirectiveDelivered(steward, directive, deliveryTargetAgentID, wakeID, messageEvent);
+                RecordDelivery(() => MarkDirectiveDelivered(steward, directive, deliveryTargetAgentID, wakeID, messageEvent));
             }
             else
             {
-                Directives.SetSourceEvent(steward.StewardID, directive.DirectiveID, messageEvent.EventID, messageEvent.Sequence);
+                RecordDelivery(() => Directives.SetSourceEvent(steward.StewardID, directive.DirectiveID, messageEvent.EventID, messageEvent.Sequence));
                 receipt.Status = "deferred";
                 receipt.Reason = steward.Status is StewardStatus.Active or StewardStatus.Planning
                     ? "No wake could be acquired now; the directive remains durable and will be retried."
                     : $"Steward is {steward.Status}; the directive is queued until it resumes.";
             }
             return receipt;
+
+            void RecordDelivery(Action save)
+            {
+                if (afterReceipt == null) save();
+                else afterReceipt.Add(() => TryAFewTimes(save));
+            }
+        }
+
+        /// <summary>For a save nobody waits for any more, so that a disk busy for a moment does not lose it.</summary>
+        private static void TryAFewTimes(Action save)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                try { save(); return; }
+                catch when (attempt < 4) { Thread.Sleep(500 * attempt); }
+            }
         }
 
         /// <param name="source">The event that logged the message, recorded with its first delivery: every save
