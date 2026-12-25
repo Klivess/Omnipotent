@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Omnipotent.Profiles.Permissions;
 using Omnipotent.Services.OmniscienceV3.Ingest;
 using Omnipotent.Services.OmniscienceV3.Modules.Links;
@@ -219,6 +220,11 @@ namespace Omnipotent.Services.OmniscienceV3.Api
     {
         private readonly V3Host host;
         private readonly RouteRegistrar registrar;
+        // Warm memo for the lookup pages (the pickers poll them). Keyed by the whole question.
+        // A cold corpus walk measured up to 4s+ - past the AnswerGuard window - so a page poll was
+        // answered 202 pending even on repeats. Lookups are near-static (a new chat only appears when
+        // ingest sees it); a short TTL is invisible to the pickers and turns a repeat into a hit.
+        private readonly ConcurrentDictionary<string, (LookupPageDto Page, DateTime BuiltUtc)> lookupMemo = new(StringComparer.Ordinal);
 
         public LookupRoutes(V3Host host, RouteRegistrar registrar)
         {
@@ -239,8 +245,20 @@ namespace Omnipotent.Services.OmniscienceV3.Api
                 var q = ApiQuery.Of(req);
                 var places = q.List("places", 8).Select(p => p.ToLowerInvariant()).ToList();
                 if (places.Any(p => !ScopePlaces.All.Contains(p))) throw ApiException.BadRequest($"'places' must be any of: {string.Join(", ", ScopePlaces.All)}.");
-                return ApiResponses.OkAsync(req, new Lookups(host.Require().Stores).Conversations(q.Str("q", 100), q.List("guilds", ScopeFilter.MaxValues), q.List("platforms", 20), places,
-                    q.List("ids", 200), q.Int("limit", 30, 1, 200), req.Can(OmnisciencePerms.PersonsRead)));
+                // Same question, warm answer: the pickers poll this page and a cold corpus walk can
+                // outlast the 4s AnswerGuard window, answering the poll 202 pending. Lookups are
+                // near-static; a 30s TTL per question keeps pages warm without visible staleness.
+                string memoKey = "conv|" + q.Str("q", 100) + "|" + string.Join(",", q.List("guilds", ScopeFilter.MaxValues)) + "|" + string.Join(",", q.List("platforms", 20)) + "|" + string.Join(",", places) + "|" + string.Join(",", q.List("ids", 200)) + "|" + q.Int("limit", 30, 1, 200) + "|" + req.Can(OmnisciencePerms.PersonsRead);
+                var memoNow = DateTime.UtcNow;
+                if (lookupMemo.TryGetValue(memoKey, out var warm) && (memoNow - warm.BuiltUtc) < TimeSpan.FromSeconds(30))
+                    return ApiResponses.OkAsync(req, warm.Page);
+                var page = new Lookups(host.Require().Stores).Conversations(q.Str("q", 100), q.List("guilds", ScopeFilter.MaxValues), q.List("platforms", 20), places,
+                    q.List("ids", 200), q.Int("limit", 30, 1, 200), req.Can(OmnisciencePerms.PersonsRead));
+                lookupMemo[memoKey] = (page, memoNow);
+                if (lookupMemo.Count > 64)
+                    foreach (var stale in lookupMemo.OrderBy(e => e.Value.BuiltUtc).Take(lookupMemo.Count - 64).ToList())
+                        lookupMemo.TryRemove(stale.Key, out _);
+                return ApiResponses.OkAsync(req, page);
             }, ct).ConfigureAwait(false);
 
             await Get("lookup/platforms", req => ApiResponses.OkAsync(req, new Lookups(host.Require().Stores).Platforms()), ct).ConfigureAwait(false);
