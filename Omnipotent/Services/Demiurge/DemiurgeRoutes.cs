@@ -738,6 +738,8 @@ namespace Omnipotent.Services.Demiurge
             // Durable broadcast. Default is a concrete task to each Commander; scope=all-agents
             // creates individually tracked tasks for every active worker too. The response is a
             // recipient-level receipt, never the old optimistic "delivered=N" claim.
+            // background=true answers at once with who will get it; /demiurge/broadcast/progress then says how
+            // far it is. Without it the request waits, and past LifecycleWait answers 202 pending:true.
             await parent.RegisterHttpRouteAsync("/demiurge/broadcast", async req =>
             {
                 try
@@ -755,10 +757,15 @@ namespace Omnipotent.Services.Demiurge
                     var kind = ParseDirectiveKind((string?)body["kind"], StewardDirectiveKind.Task);
                     var expected = ParseStringArray(body["expectedArtifactPaths"]);
                     string broadcastID = Guid.NewGuid().ToString("N");
-                    var receipts = parent.BroadcastMessageWithReceipts(text, scope, kind, remember, priority, expected, broadcastID);
+                    bool background = (bool?)body["background"] ?? false;
+                    var run = parent.StartBroadcast(text, scope, kind, remember, priority, expected, broadcastID);
+                    if (!background) await Task.WhenAny(run.Completion, Task.Delay(LifecycleWait));
+                    var progress = run.Describe();
+                    var receipts = run.Receipts();
                     await req.ReturnResponse(Json(new
                     {
-                        ok = receipts.Any(x => x.Accepted),
+                        ok = progress.Pending || receipts.Any(x => x.Accepted),
+                        pending = progress.Pending,
                         broadcastID,
                         scope,
                         accepted = receipts.Count(x => x.Accepted),
@@ -766,10 +773,25 @@ namespace Omnipotent.Services.Demiurge
                         deferred = receipts.Count(x => x.Status == "deferred"),
                         rejected = receipts.Count(x => x.Status == "rejected"),
                         receipts,
-                    }));
+                        progress,
+                    }), code: progress.Pending ? HttpStatusCode.Accepted : HttpStatusCode.OK);
                 }
                 catch (Exception ex) { await Err(req, ex); }
             }, HttpMethod.Post, DemiurgePerms.AgentsMessage);
+
+            // How far a broadcast has got, Steward by Steward. From memory alone: the durable status below
+            // takes the locks the broadcast is waiting for. Unknown after a restart.
+            await parent.RegisterHttpRouteAsync("/demiurge/broadcast/progress", async req =>
+            {
+                try
+                {
+                    CacheDeps.MarkUncacheable("broadcast progress");
+                    var run = parent.GetBroadcastRun((req.userParameters?.Get("broadcastID") ?? "").Trim());
+                    if (run == null) await req.ReturnResponse("unknown broadcastID", code: HttpStatusCode.NotFound);
+                    else await req.ReturnResponse(Json(run.Describe()));
+                }
+                catch (Exception ex) { await Err(req, ex); }
+            }, HttpMethod.Get, DemiurgePerms.OverviewView);
 
             // Durable broadcast reconciliation. A caller can refresh this after a page reload to
             // answer “did every Steward actually finish its report?” without retaining receipts client-side.

@@ -183,15 +183,23 @@ namespace Omnipotent.Services.Demiurge
         }
 
         public StewardDirective? SetSourceEvent(string stewardID, string directiveID, string eventID, long eventSequence)
+            => Mutate(stewardID, directiveID, item => ApplySourceEvent(item, eventID, eventSequence));
+
+        private static bool ApplySourceEvent(StewardDirective item, string eventID, long eventSequence)
+        {
+            item.SourceEventID = string.IsNullOrWhiteSpace(eventID) ? item.SourceEventID : eventID;
+            item.SourceEventSequence = eventSequence > 0 ? eventSequence : item.SourceEventSequence;
+            return true;
+        }
+
+        /// <param name="source">The event that logged the message, when it is not recorded yet: one save for both.</param>
+        public StewardDirective? MarkDelivered(string stewardID, string directiveID, string agentID, string? wakeID,
+            StewardEvent? source = null)
             => Mutate(stewardID, directiveID, item =>
             {
-                item.SourceEventID = string.IsNullOrWhiteSpace(eventID) ? item.SourceEventID : eventID;
-                item.SourceEventSequence = eventSequence > 0 ? eventSequence : item.SourceEventSequence;
-                return true;
+                bool sourced = source != null && ApplySourceEvent(item, source.EventID, source.Sequence);
+                return ApplyDelivery(item, agentID, wakeID, DateTime.UtcNow) || sourced;
             });
-
-        public StewardDirective? MarkDelivered(string stewardID, string directiveID, string agentID, string? wakeID)
-            => Mutate(stewardID, directiveID, item => ApplyDelivery(item, agentID, wakeID, DateTime.UtcNow));
 
         private static bool ApplyDelivery(StewardDirective item, string agentID, string? wakeID, DateTime deliveredAt)
         {

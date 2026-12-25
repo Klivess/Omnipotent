@@ -1400,63 +1400,99 @@ namespace Omnipotent.Services.Demiurge
             MessageStewardWithReceipt(stewardID, text, StewardDirectiveKind.Task).Accepted;
 
         /// <summary>
-        /// Broadcasts with recipient-level receipts. scope=commander preserves the old behaviour;
-        /// scope=all-agents creates a separately tracked task for every active worker as well.
+        /// Broadcasts with recipient-level receipts, and returns once every Steward has been sent to.
+        /// scope=commander preserves the old behaviour; scope=all-agents creates a separately tracked task
+        /// for every active worker as well.
         /// </summary>
         public IReadOnlyList<StewardCommandReceipt> BroadcastMessageWithReceipts(string text, string scope = "commander",
+            StewardDirectiveKind kind = StewardDirectiveKind.Task, bool remember = false, int priority = 100,
+            IEnumerable<string>? expectedArtifactPaths = null, string? batchID = null)
+        {
+            var run = StartBroadcast(text, scope, kind, remember, priority, expectedArtifactPaths, batchID);
+            run.Completion.GetAwaiter().GetResult();
+            return run.Receipts();
+        }
+
+        // The latest broadcasts, for the page that shows them being sent. What each Steward did with the
+        // message afterwards is in its directives (GetBroadcastDirectives), which a restart does not lose.
+        private const int BroadcastsKept = 20;
+        private readonly List<StewardBroadcastRun> broadcasts = new();
+
+        /// <summary>Starts a broadcast and returns at once; the run says how far it has got.</summary>
+        public StewardBroadcastRun StartBroadcast(string text, string scope = "commander",
             StewardDirectiveKind kind = StewardDirectiveKind.Task, bool remember = false, int priority = 100,
             IEnumerable<string>? expectedArtifactPaths = null, string? batchID = null)
         {
             batchID ??= Guid.NewGuid().ToString("N");
             bool allAgents = string.Equals(scope, "all-agents", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(scope, "all_agents", StringComparison.OrdinalIgnoreCase);
-            var receipts = new List<StewardCommandReceipt>();
-            foreach (var steward in Store.ListStewards())
+            var expected = expectedArtifactPaths?.ToList();
+            var run = new StewardBroadcastRun(batchID, Store.ListStewards());
+            lock (broadcasts)
             {
-                if (steward.Status is StewardStatus.Completed or StewardStatus.Archived)
-                {
-                    receipts.Add(new StewardCommandReceipt
-                    {
-                        StewardID = steward.StewardID, Status = "rejected", Reason = $"Steward is {steward.Status}.",
-                        TargetAgentID = "commander"
-                    });
-                    continue;
-                }
-
-                // A standing rule is one Steward-wide memory record, not a redundant copy for
-                // every current worker. New workers inherit it automatically too.
-                if (!allAgents || remember || kind == StewardDirectiveKind.Rule)
-                {
-                    receipts.Add(MessageStewardWithReceipt(steward.StewardID, text, kind, remember,
-                        priority: priority, expectedArtifactPaths: expectedArtifactPaths, batchID: batchID));
-                    continue;
-                }
-
-                List<string> agents;
-                try
-                {
-                    SubAgents.EnsureCommander(steward.StewardID);
-                    agents = SubAgents.ListActive(steward.StewardID)
-                        .Select(x => x.AgentID).Append("commander").Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-                }
-                catch (Exception ex)
-                {
-                    // One unreadable roster must not cost the other Stewards the broadcast. The Commander
-                    // needs no roster entry, so it still gets the message.
-                    _ = ServiceLogError(ex, $"Demiurge: broadcast could not list the workers of {steward.StewardID}");
-                    receipts.Add(new StewardCommandReceipt
-                    {
-                        StewardID = steward.StewardID, BatchID = batchID, TargetAgentID = "workers", Status = "rejected",
-                        Reason = $"The agent roster could not be read, so its workers were not messaged: {ex.Message}"
-                    });
-                    agents = new List<string> { "commander" };
-                }
-                foreach (string agentID in agents)
-                    receipts.Add(string.Equals(agentID, "commander", StringComparison.OrdinalIgnoreCase)
-                        ? MessageStewardWithReceipt(steward.StewardID, text, kind, priority: priority,
-                            expectedArtifactPaths: expectedArtifactPaths, batchID: batchID)
-                        : MessageAgentWithReceipt(steward.StewardID, agentID, text, kind, priority, expectedArtifactPaths, batchID));
+                broadcasts.Add(run);
+                if (broadcasts.Count > BroadcastsKept && broadcasts.FindIndex(x => x.Completion.IsCompleted) is >= 0 and var oldest)
+                    broadcasts.RemoveAt(oldest);
             }
+            run.Start(stewardID => SendBroadcastTo(stewardID, text, allAgents, kind, remember, priority, expected, batchID),
+                (ex, stewardID) => _ = ServiceLogError(ex, $"Demiurge: a broadcast could not be sent to {stewardID}"));
+            _ = run.Completion.ContinueWith(_ => LogBroadcast(run), TaskScheduler.Default);
+            return run;
+        }
+
+        /// <summary>A recent broadcast by its ID, or null. In memory only.</summary>
+        public StewardBroadcastRun? GetBroadcastRun(string? batchID)
+        {
+            lock (broadcasts)
+                return broadcasts.FirstOrDefault(x => string.Equals(x.BroadcastID, batchID, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private void LogBroadcast(StewardBroadcastRun run)
+        {
+            var progress = run.Describe();
+            if (progress.Total == 0 || progress.FinishedAt is not { } finished) return;
+            var slowest = progress.Recipients.MaxBy(x => x.Ms ?? 0)!;
+            ServiceLog($"Demiurge: a broadcast reached {progress.Total - progress.Rejected} of {progress.Total} Stewards in "
+                + $"{(finished - progress.StartedAt).TotalSeconds:0.0} s (slowest: {slowest.Name}, {(slowest.Ms ?? 0) / 1000:0.0} s).");
+        }
+
+        private IReadOnlyList<StewardCommandReceipt> SendBroadcastTo(string stewardID, string text, bool allAgents,
+            StewardDirectiveKind kind, bool remember, int priority, List<string>? expectedArtifactPaths, string batchID)
+        {
+            // A standing rule is one Steward-wide memory record, not a redundant copy for
+            // every current worker. New workers inherit it automatically too.
+            if (!allAgents || remember || kind == StewardDirectiveKind.Rule)
+                return new[]
+                {
+                    MessageStewardWithReceipt(stewardID, text, kind, remember, priority: priority,
+                        expectedArtifactPaths: expectedArtifactPaths, batchID: batchID),
+                };
+
+            var receipts = new List<StewardCommandReceipt>();
+            List<string> agents;
+            try
+            {
+                SubAgents.EnsureCommander(stewardID);
+                agents = SubAgents.ListActive(stewardID)
+                    .Select(x => x.AgentID).Append("commander").Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            }
+            catch (Exception ex)
+            {
+                // One unreadable roster must not cost the Steward the broadcast. The Commander
+                // needs no roster entry, so it still gets the message.
+                _ = ServiceLogError(ex, $"Demiurge: broadcast could not list the workers of {stewardID}");
+                receipts.Add(new StewardCommandReceipt
+                {
+                    StewardID = stewardID, BatchID = batchID, TargetAgentID = "workers", Status = "rejected",
+                    Reason = $"The agent roster could not be read, so its workers were not messaged: {ex.Message}"
+                });
+                agents = new List<string> { "commander" };
+            }
+            foreach (string agentID in agents)
+                receipts.Add(string.Equals(agentID, "commander", StringComparison.OrdinalIgnoreCase)
+                    ? MessageStewardWithReceipt(stewardID, text, kind, priority: priority,
+                        expectedArtifactPaths: expectedArtifactPaths, batchID: batchID)
+                    : MessageAgentWithReceipt(stewardID, agentID, text, kind, priority, expectedArtifactPaths, batchID));
             return receipts;
         }
 
@@ -1579,7 +1615,6 @@ namespace Omnipotent.Services.Demiurge
                     expectedArtifactPaths = directive.ExpectedArtifactPaths,
                 }),
             });
-            Directives.SetSourceEvent(steward.StewardID, directive.DirectiveID, messageEvent.EventID, messageEvent.Sequence);
             EventLog.Append(new StewardEvent
             {
                 StewardID = steward.StewardID,
@@ -1658,10 +1693,11 @@ namespace Omnipotent.Services.Demiurge
             if (!string.IsNullOrWhiteSpace(wakeID))
             {
                 receipt.Status = "delivered";
-                MarkDirectiveDelivered(steward, directive, deliveryTargetAgentID, wakeID);
+                MarkDirectiveDelivered(steward, directive, deliveryTargetAgentID, wakeID, messageEvent);
             }
             else
             {
+                Directives.SetSourceEvent(steward.StewardID, directive.DirectiveID, messageEvent.EventID, messageEvent.Sequence);
                 receipt.Status = "deferred";
                 receipt.Reason = steward.Status is StewardStatus.Active or StewardStatus.Planning
                     ? "No wake could be acquired now; the directive remains durable and will be retried."
@@ -1670,10 +1706,13 @@ namespace Omnipotent.Services.Demiurge
             return receipt;
         }
 
-        private void MarkDirectiveDelivered(Steward steward, StewardDirective directive, string agentID, string? wakeID)
+        /// <param name="source">The event that logged the message, recorded with its first delivery: every save
+        /// is flushed to the disk twice, and a message waits for each one.</param>
+        private void MarkDirectiveDelivered(Steward steward, StewardDirective directive, string agentID, string? wakeID,
+            StewardEvent? source = null)
         {
             if (string.IsNullOrWhiteSpace(wakeID)) return;
-            var updated = Directives.MarkDelivered(steward.StewardID, directive.DirectiveID, agentID, wakeID);
+            var updated = Directives.MarkDelivered(steward.StewardID, directive.DirectiveID, agentID, wakeID, source);
             if (updated == null) return;
             EventLog.Append(new StewardEvent
             {

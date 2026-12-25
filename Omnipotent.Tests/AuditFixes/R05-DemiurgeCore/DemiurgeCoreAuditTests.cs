@@ -297,6 +297,43 @@ namespace Omnipotent.Tests.AuditFixes.R05_DemiurgeCore
         }
 
         [Fact]
+        public void Broadcast_ReachesTheOtherStewards_WhenOneCannotSaveIt()
+        {
+            var svc = NewService(halted: true);
+            var (broken, _) = NewSteward(svc);
+            var (healthy, _) = NewSteward(svc);
+            Directory.CreateDirectory(svc.Directives.GetPath(broken.StewardID)); // a folder where its instructions file goes
+
+            var run = svc.StartBroadcast("status please");
+            Assert.True(run.Completion.Wait(TimeSpan.FromSeconds(30)));
+
+            Assert.Same(run, svc.GetBroadcastRun(run.BroadcastID));
+            var lines = run.Describe().Recipients;
+            Assert.Equal(StewardBroadcastState.Rejected, lines.Single(r => r.StewardID == broken.StewardID).State);
+            Assert.Equal(StewardBroadcastState.Deferred, lines.Single(r => r.StewardID == healthy.StewardID).State); // the fleet is halted
+            var saved = Assert.Single(svc.Directives.List(healthy.StewardID));
+            Assert.Equal(("status please", run.BroadcastID), (saved.Text, saved.BatchID));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void AMessage_KnowsTheEventThatLoggedIt_DeliveredOrNot(bool awake)
+        {
+            var svc = NewService(halted: true);
+            var (steward, _) = NewSteward(svc);
+            if (awake) svc.Digests.Update(steward.StewardID, d => d.ActiveWakeID = "running");
+
+            var receipt = svc.MessageStewardWithReceipt(steward.StewardID, "status please", StewardDirectiveKind.Task, batchID: "b");
+
+            Assert.Equal(awake ? "delivered" : "deferred", receipt.Status);
+            var saved = svc.Directives.Get(steward.StewardID, receipt.DirectiveID)!;
+            var logged = Assert.Single(svc.EventLog.ReadTail(steward.StewardID, 20), e => e.Type == StewardEventTypes.KlivesMessage);
+            Assert.Equal((logged.EventID, (long?)logged.Sequence), (saved.SourceEventID, saved.SourceEventSequence));
+            Assert.Equal(awake ? "running" : null, saved.DeliveredWakeID);
+        }
+
+        [Fact]
         public void AnUnreadableRoster_IsUnknown_NotEmpty()
         {
             var svc = NewService(halted: true);
