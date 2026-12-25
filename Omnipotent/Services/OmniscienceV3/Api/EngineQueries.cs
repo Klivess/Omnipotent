@@ -235,6 +235,42 @@ namespace Omnipotent.Services.OmniscienceV3.Api
         /// latency percentiles (F358: Omniscience's own cache efficiency, metered per class).</summary>
         public LlmSummaryDto LlmSummary(LlmSummaryFilter f)
         {
+            // The open-window grouping reads the whole never-pruned table twice and outlasts the four-second answer
+            // guard, so every ask was answered 202 pending while each one re-read behind it. The answer is kept for a
+            // minute and one build at a time serves everyone, like the status snapshot above.
+            lock (summaryGate)
+            {
+                long now = clock.NowMs;
+                if (lastSummary is { } kept && now - kept.AtMs < (long)SummaryKept.TotalMilliseconds) return kept.Dto;
+                if (summaryRefreshing)
+                {
+                    if (lastSummary is { } older) return older.Dto;
+                    BuildSummaryLocked(f);
+                    return lastSummary!.Dto;
+                }
+                summaryRefreshing = true;
+                try { BuildSummaryLocked(f); return lastSummary!.Dto; }
+                finally { summaryRefreshing = false; }
+            }
+        }
+
+        private static readonly TimeSpan SummaryKept = TimeSpan.FromSeconds(60);
+
+        private readonly object summaryGate = new();
+        private volatile SummarySnapshot? lastSummary;
+        private volatile bool summaryRefreshing;
+
+        private sealed record SummarySnapshot(LlmSummaryDto Dto, long AtMs);
+
+        private void BuildSummaryLocked(LlmSummaryFilter f)
+        {
+            long at = clock.NowMs;
+            var dto = BuildSummary(f);
+            lastSummary = new SummarySnapshot(dto, at);
+        }
+
+        private LlmSummaryDto BuildSummary(LlmSummaryFilter f)
+        {
             var rt = host.Require();
             string key = f.GroupBy switch
             {
