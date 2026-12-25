@@ -22,6 +22,12 @@ namespace Omnipotent.Services.Stratum
         private readonly string venvPython;
         private readonly string requirementsPath;
         private readonly SemaphoreSlim bootstrapLock = new(1, 1);
+        // /stratum/python/status is a pure informational probe that shells out to the venv
+        // python twice (import cadquery; platformio --version). Measured 248s/47s cold on
+        // 2026-12-25: nothing caches the answer between calls, and the answer only changes
+        // when the venv changes, so the rendered payload is memoised for 60s.
+        private sealed class StatusMemo { public DateTime ExpiresUtc; public string Value = ""; }
+        private readonly StatusMemo statusMemo = new();
         private bool bootstrapped;
 
         public string VenvRoot => venvRoot;
@@ -39,6 +45,19 @@ namespace Omnipotent.Services.Stratum
         }
 
         /// <summary>Reports the current bootstrap status without doing any work.</summary>
+        /// <summary>Returns the memoised /stratum/python/status payload when fresh, else null.</summary>
+        public string? StatusMemoJson()
+        {
+            var m = statusMemo;
+            return m.Value.Length > 0 && m.ExpiresUtc > DateTime.UtcNow ? m.Value : null;
+        }
+
+        public void RememberStatusMemoJson(string payload)
+        {
+            statusMemo.Value = payload;
+            statusMemo.ExpiresUtc = DateTime.UtcNow.AddSeconds(60);
+        }
+
         public (bool venvExists, bool cadqueryInstalled, string? hostPython) Status()
         {
             bool venvExists = File.Exists(venvPython);

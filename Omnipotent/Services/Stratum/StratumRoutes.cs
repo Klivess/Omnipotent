@@ -420,15 +420,21 @@ namespace Omnipotent.Services.Stratum
                 try
                 {
                     if (!RequireUser(req, out var _)) return;
+                    // Bounded 60s memo: two synchronous python.exe probes per call measured
+                    // 47-248s cold (2026-12-25 harness). Status only changes when the venv changes.
+                    var memo = parent.PythonRunner.StatusMemoJson();
+                    if (memo != null) { await req.ReturnResponse(memo); return; }
                     var (venvExists, cqInstalled, hostPython) = parent.PythonRunner.Status();
                     bool pioInstalled = parent.PythonRunner.IsPlatformIOInstalled();
-                    await req.ReturnResponse(JsonConvert.SerializeObject(new
+                    var payload = JsonConvert.SerializeObject(new
                     {
                         venvExists,
                         cadqueryInstalled = cqInstalled,
                         platformioInstalled = pioInstalled,
                         hostPython,
-                    }));
+                    });
+                    parent.PythonRunner.RememberStatusMemoJson(payload);
+                    await req.ReturnResponse(payload);
                 }
                 catch (Exception ex) { await Err(req, ex); }
             }, HttpMethod.Get, StratumPerms.ProjectsRead);
