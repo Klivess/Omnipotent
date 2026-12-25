@@ -410,6 +410,22 @@ namespace Omnipotent.Services.OmniTumblr.Models
         public PostKind Kind { get; set; } = PostKind.Video;
         public DateTime CreatedUtc { get; set; } = DateTime.UtcNow;
         public DateTime UpdatedUtc { get; set; } = DateTime.UtcNow;
+        /// <summary>
+        /// Set together by a sync that only read Tumblr's numbers: the version its pictures had before, and the
+        /// <see cref="UpdatedUtc"/> that sync wrote. Any other change to the post moves <see cref="UpdatedUtc"/> on, and
+        /// with that these two no longer count (see <see cref="PictureVersionUtc"/>). An older build leaves them out of the file.
+        /// </summary>
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public DateTime? PictureUtc { get; set; }
+        [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+        public DateTime? PictureKeptAtUtc { get; set; }
+
+        /// <summary>
+        /// The version in its pictures' addresses, which browsers keep for a week: the last change that could have
+        /// touched them. New numbers cannot, and an hourly sync used to have every picture fetched again.
+        /// </summary>
+        [JsonIgnore]
+        public DateTime PictureVersionUtc => PictureUtc is DateTime kept && PictureKeptAtUtc == UpdatedUtc ? kept : UpdatedUtc;
 
         /// <summary>The schedule slot an autopilot post fills (before jitter). Null for manual posts.</summary>
         public DateTime? SlotUtc { get; set; }

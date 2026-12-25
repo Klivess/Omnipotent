@@ -76,6 +76,8 @@ namespace Omnipotent.Services.OmniBlox.Build
         public Func<long, SpriteImage?> Sprite { get; init; } = _ => null;
         /// <summary>The world's shapes and shadows, built by the first picture of it: a trailer draws hundreds that differ only in the camera.</summary>
         internal object? Shapes { get; set; }
+        /// <summary>How long the first picture spent fetching the models' pictures.</summary>
+        internal TimeSpan SpriteTime { get; set; }
     }
 
     public sealed class RenderRequest
@@ -684,13 +686,22 @@ namespace Omnipotent.Services.OmniBlox.Build
         private static Dictionary<string, (Vector3 Bottom, float Height, float Width, Vector3 Center, float Radius, SpriteImage Image)> SpriteObjects(RenderWorld world)
         {
             var map = new Dictionary<string, (Vector3, float, float, Vector3, float, SpriteImage)>(StringComparer.Ordinal);
+            var drawn = new List<(string ObjectId, List<WorldPart> Parts)>();
             foreach (var g in world.Parts.Where(p => p.AssetId != null).GroupBy(p => p.ObjectId))
             {
                 var parts = g.ToList();
                 float meshVolume = parts.Where(p => p.IsMesh).Sum(p => p.Size.X * p.Size.Y * p.Size.Z);
                 float total = parts.Sum(p => p.Size.X * p.Size.Y * p.Size.Z);
                 if (total <= 0 || meshVolume / total < 0.25f) continue;
-                var image = world.Sprite(parts[0].AssetId!.Value);
+                drawn.Add((g.Key, parts));
+            }
+
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            var images = FetchSprites(world.Sprite, drawn.Select(d => d.Parts[0].AssetId!.Value).Distinct().ToList());
+            world.SpriteTime = timer.Elapsed;
+            foreach (var (objectId, parts) in drawn)
+            {
+                var image = images[parts[0].AssetId!.Value];
                 if (image == null) continue;
                 var mn = new Vector3(float.MaxValue); var mx = new Vector3(float.MinValue);
                 foreach (var p in parts.Where(p => p.Transparency < 0.98f))
@@ -702,9 +713,29 @@ namespace Omnipotent.Services.OmniBlox.Build
                 float width = MathF.Min(height * aspect, MathF.Max(mx.X - mn.X, mx.Z - mn.Z) * 1.45f);
                 if (width < 0.5f) width = height * aspect;
                 var center = (mn + mx) / 2;
-                map[g.Key] = (new Vector3(center.X, mn.Y, center.Z), height, width, center, MathF.Max(mx.X - mn.X, mx.Z - mn.Z) / 2, image);
+                map[objectId] = (new Vector3(center.X, mn.Y, center.Z), height, width, center, MathF.Max(mx.X - mn.X, mx.Z - mn.Z) / 2, image);
             }
             return map;
+        }
+
+        /// <summary>
+        /// The models' pictures, several at a time: on the server's disk, at up to half a second a request, reading them one
+        /// by one while drawing took most of a minute after a start. They are held here until the world is drawn, whatever
+        /// the cache behind <paramref name="sprite"/> lets go of meanwhile.
+        /// </summary>
+        private static Dictionary<long, SpriteImage?> FetchSprites(Func<long, SpriteImage?> sprite, List<long> ids)
+        {
+            var fetched = new System.Collections.Concurrent.ConcurrentDictionary<long, SpriteImage?>();
+            if (ids.Count > 1)
+                Parallel.ForEach(ids, new ParallelOptions { MaxDegreeOfParallelism = 8 }, id =>
+                {
+                    // One that fails is asked for again below, where its error comes out as itself.
+                    try { fetched[id] = sprite(id); }
+                    catch (Exception) { }
+                });
+            var images = new Dictionary<long, SpriteImage?>(ids.Count);
+            foreach (long id in ids) images[id] = fetched.TryGetValue(id, out var image) ? image : sprite(id);
+            return images;
         }
 
         // ─────────────────────────────── terrain ───────────────────────────────

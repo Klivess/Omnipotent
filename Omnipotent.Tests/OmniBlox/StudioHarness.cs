@@ -691,7 +691,11 @@ namespace Omnipotent.Tests.OmniBlox
             };
             var store = new OmniBloxStore(Path.Combine(dir.Path, "studio"));
             store.Load();
-            var library = new AssetLibrary(Path.Combine(dir.Path, "studio", "assets"));
+            // Tests write and then read the counts: no gap between counts, and time to wait for one on a busy machine.
+            var library = new AssetLibrary(Path.Combine(dir.Path, "studio", "assets"))
+            {
+                ColdWait = TimeSpan.FromSeconds(30), CachedWait = TimeSpan.FromSeconds(30), MinCountGap = TimeSpan.Zero,
+            };
             library.Open();
             var telemetry = new TelemetryStore(Path.Combine(dir.Path, "studio", "telemetry.db"));
             telemetry.Open();

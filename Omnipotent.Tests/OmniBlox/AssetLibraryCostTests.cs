@@ -46,7 +46,7 @@ namespace Omnipotent.Tests.OmniBlox
                 library.Open();
                 library.Dispose();
                 Fill(Path.Combine(dir.Path, "library.db"));
-                Library = new AssetLibrary(dir.Path);
+                Library = new AssetLibrary(dir.Path) { ColdWait = TimeSpan.FromSeconds(60) };
                 Library.Open();
             }
 
@@ -221,6 +221,7 @@ VALUES ($id, $name, $desc, $status, $attempts, $placeable, $tri, $scripts, $hasS
                 Assert.True(stats.Counting);
                 Assert.True(timer.Elapsed < AssetLibrary.StatsWaitCold + TimeSpan.FromSeconds(3), $"waited {timer.Elapsed}");
                 // Once that count is over the real ones come back.
+                library.ColdWait = TimeSpan.FromSeconds(30);
                 Assert.False(library.Stats().Counting);
             }
             finally { library.Dispose(); TestSqlitePools.ClearUnder(dir.Path); }
@@ -237,6 +238,9 @@ VALUES ($id, $name, $desc, $status, $attempts, $placeable, $tri, $scripts, $hasS
             {
                 Assert.Throws<InvalidOperationException>(() => library.Stats());
                 library.Open();
+                // Tests write and then read: no gap between counts, and long enough to wait for one on a busy machine.
+                library.ColdWait = library.CachedWait = TimeSpan.FromSeconds(30);
+                library.MinCountGap = TimeSpan.Zero;
                 Assert.Equal(0, library.Stats().Total);
                 for (int i = 1; i <= 10; i++)
                 {
@@ -286,6 +290,8 @@ VALUES ($id, $name, $desc, $status, $attempts, $placeable, $tri, $scripts, $hasS
             try
             {
                 library.Open();
+                library.ColdWait = TimeSpan.FromSeconds(30);
+                library.MinCountGap = TimeSpan.Zero;
                 library.UpsertDiscovered(new[] { Found(1) }, "crate", 0, DateTime.UtcNow);
                 Assert.Equal(1, library.Stats().Total);
                 library.HoldCountsFor(() =>
@@ -298,6 +304,7 @@ VALUES ($id, $name, $desc, $status, $attempts, $placeable, $tri, $scripts, $hasS
                     Assert.True(others.Wait(TimeSpan.FromSeconds(30)), "a write or a reader waited for the count");
                     Assert.Equal(1, others.Result.Total);
                 });
+                library.CachedWait = TimeSpan.FromSeconds(30);
                 Assert.Equal(2, library.Stats().Total);
             }
             finally { library.Dispose(); TestSqlitePools.ClearUnder(dir.Path); }
@@ -407,6 +414,9 @@ INSERT INTO assets (asset_id, name, has_thumbnail, discovered_utc) SELECT 900000
             try
             {
                 library.Open();
+                // Tests write and then read: no gap between counts, and long enough to wait for one on a busy machine.
+                library.ColdWait = library.CachedWait = TimeSpan.FromSeconds(30);
+                library.MinCountGap = TimeSpan.Zero;
                 const int models = 200;
                 var writer = Task.Run(() =>
                 {
@@ -626,7 +636,7 @@ ORDER BY priority DESC, (CASE WHEN has_scripts = 0 THEN 2 ELSE 0 END) + creator_
                 library.MarkFailed(3, "x");
                 library.MarkFailed(3, "x");
                 library.MarkFailed(3, "x");
-                var stats = library.Stats();
+                var stats = library.CurrentStats();
                 var taken = library.NextForDownload(50).Select(r => r.AssetId).ToList();
                 Assert.Equal(taken.Count, stats.Downloadable);
                 Assert.Equal(new long[] { 1 }, taken);

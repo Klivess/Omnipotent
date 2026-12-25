@@ -451,7 +451,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                     if (!string.IsNullOrEmpty(summary.PostUrl)) post.TumblrUrl = summary.PostUrl;
                     // Tumblr reports the original's notes on a reblog: they are not this blog's.
                     if (!post.IsReblog) UpdateMetrics(post, summary.NoteCount, null, null, now);
-                    s.Touch(post, now);
+                    TouchMetrics(s, post, now);
                 }
                 if (total.HasValue) blog.Stats.Posts = total;
                 blog.Stats.PostsIndexSyncedUtc = now;
@@ -460,6 +460,20 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 return ours.Any(p => p.PublishedUtc > now.AddDays(-14));
             });
             return active ? PostsActiveEvery : PostsIdleEvery;
+        }
+
+        /// <summary>
+        /// Marks a post changed after a sync that read only its numbers, and lets its pictures keep their address. Only for a
+        /// published post, whose pictures nothing makes again. Not for a reblog (the curator can replace its preview in
+        /// place) or a picture that is its own preview (the media file, which somebody could overwrite).
+        /// </summary>
+        internal static void TouchMetrics(OmniTumblrState s, OmniTumblrPost post, DateTime now)
+        {
+            DateTime pictures = post.PictureVersionUtc;
+            s.Touch(post, now);
+            if (post.Status != PostStatus.Published || post.IsReblog || post.Media.Any(m => m.ThumbnailPath != null && m.ThumbnailPath == m.Path)) return;
+            post.PictureUtc = pictures;
+            post.PictureKeptAtUtc = now;
         }
 
         /// <summary>Records a metrics reading: totals, the 24h/7d milestones, and a thinned history.</summary>
@@ -519,7 +533,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                     if (post == null) return;
                     UpdateMetrics(post, Math.Max(post.Metrics.Notes, notes.TotalNotes), notes.TotalLikes, notes.TotalReblogs, now);
                     post.Metrics.BreakdownSyncedUtc = now;
-                    s.Touch(post, now);
+                    TouchMetrics(s, post, now);
                 });
             }
             return NotesEvery;

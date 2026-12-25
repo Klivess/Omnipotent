@@ -287,7 +287,7 @@ namespace Omnipotent.Services.OmniTumblr.Engine
                 OriginalCaption = p.Content?.OriginalCaption,
                 ContentViews = p.Content?.Views,
                 TumblrState = p.TumblrState.ToString(),
-                MediaVersion = p.UpdatedUtc.Ticks.ToString("x"),
+                MediaVersion = p.PictureVersionUtc.Ticks.ToString("x"),
                 ReblogOf = p.Reblog?.ParentBlogName,
                 ReblogUrl = p.Reblog?.ParentUrl,
                 ReblogSummary = p.Reblog?.Summary,

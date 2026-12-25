@@ -83,7 +83,7 @@ VALUES ($id, $name, $desc, $status, $attempts, $placeable, $tri, $scripts, $m, $
     public virtual Task RunAsync(int iteration)
     {
         library.MarkFailed(rejected[iteration], "download timed out");
-        stats = library.Stats();
+        stats = library.CurrentStats();
         return Task.CompletedTask;
     }
 
@@ -117,8 +117,8 @@ public sealed class AssetLibraryWriteDuringCountsBenchmark : AssetLibraryCountsB
     public override async Task SetupAsync(string workDirectory)
     {
         await base.SetupAsync(workDirectory);
-        library.Stats();
-        reader = Task.Factory.StartNew(() => { while (!stop) library.Stats(); }, TaskCreationOptions.LongRunning);
+        library.CurrentStats();
+        reader = Task.Factory.StartNew(() => { while (!stop) library.CurrentStats(); }, TaskCreationOptions.LongRunning);
     }
 
     public override Task RunAsync(int iteration)
@@ -134,7 +134,7 @@ public sealed class AssetLibraryWriteDuringCountsBenchmark : AssetLibraryCountsB
     {
         stop = true;
         await reader;
-        return Digest(library.Stats());
+        return Digest(library.CurrentStats());
     }
 
     public override async Task CleanupAsync()
