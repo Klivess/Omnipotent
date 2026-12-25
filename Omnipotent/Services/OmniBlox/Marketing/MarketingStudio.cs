@@ -137,7 +137,7 @@ namespace Omnipotent.Services.OmniBlox.Marketing
                         else
                         {
                             var camera = CameraFor(shot.Kind, t, world.Parts, center, extent, radius);
-                            png = await Task.Run(() => WorldRenderer.Render(world, new RenderRequest { Width = width, Height = height, Caption = false, Marketing = true, Supersample = 1, Camera = camera }), ct);
+                            png = await Task.Run(() => WorldRenderer.Render(world, new RenderRequest { Width = width, Height = height, Caption = false, Marketing = true, Supersample = 1, Camera = camera, Throwaway = true }), ct);
                             if (!string.IsNullOrWhiteSpace(shot.Caption)) png = Caption(png, shot.Caption!, t);
                         }
                         await File.WriteAllBytesAsync(Path.Combine(frames, $"f{++frame:D5}.png"), png, ct);
@@ -521,7 +521,7 @@ namespace Omnipotent.Services.OmniBlox.Marketing
             FittedText(c, title, new SKRect(w * 0.08f, h * 0.25f, w * 0.92f, h * 0.62f), Heavy, h * 0.16f, new SKColor(255, 255, 255, alpha), new SKColor(0, 0, 0, alpha), 2);
             if (!string.IsNullOrWhiteSpace(caption))
                 FittedText(c, caption!, new SKRect(w * 0.08f, h * 0.66f, w * 0.92f, h * 0.8f), Regular, h * 0.06f, new SKColor(255, 214, 92, alpha), new SKColor(0, 0, 0, alpha), 1);
-            return Encode(surface);
+            return Encode(surface, throwaway: true);
         }
 
         private static byte[] Caption(byte[] png, string caption, float t)
@@ -533,13 +533,14 @@ namespace Omnipotent.Services.OmniBlox.Marketing
             using (var band = new SKPaint { Color = new SKColor(0, 0, 0, 120) })
                 c.DrawRect(new SKRect(0, bitmap.Height * 0.8f, bitmap.Width, bitmap.Height), band);
             FittedText(c, caption, new SKRect(bitmap.Width * 0.05f, bitmap.Height * 0.82f, bitmap.Width * 0.95f, bitmap.Height * 0.97f), Regular, bitmap.Height * 0.08f, SKColors.White, new SKColor(0, 0, 0), 1);
-            return Encode(surface);
+            return Encode(surface, throwaway: true);
         }
 
-        private static byte[] Encode(SKSurface surface)
+        private static byte[] Encode(SKSurface surface, bool throwaway = false)
         {
             using var image = surface.Snapshot();
-            using var data = image.Encode(SKEncodedImageFormat.Png, 100);
+            // A trailer's frames are read once by ffmpeg and deleted: the same pixels, packed lightly.
+            using var data = throwaway ? surface.PeekPixels().Encode(new SKPngEncoderOptions(SKPngEncoderFilterFlags.Sub, 1)) : image.Encode(SKEncodedImageFormat.Png, 100);
             return data.ToArray();
         }
     }
