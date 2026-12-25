@@ -1128,7 +1128,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                 }
                 return;
             }
-            if (profile.SessionProblem == null || profile.LoginPromptOpen) return;
+            if (!profile.SessionNeedsApproval || profile.LoginPromptOpen) return; // Steam being unreachable is nothing Klives can approve
             string reason = $"{waiting.Count} item{(waiting.Count == 1 ? " is" : "s are")} waiting to be sold on Steam: " +
                             string.Join(", ", waiting.Take(5).Select(p => p.ItemMarketHashName)) + (waiting.Count > 5 ? $" and {waiting.Count - 5} more" : "") + ".";
             _ = Task.Run(async () =>
@@ -1824,6 +1824,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                 steamSession = !ready || steamAPIWrapper?.profileWrapper is not { } profile ? null : new
                 {
                     problem = profile.SessionProblem,
+                    needsApproval = profile.SessionNeedsApproval,
+                    approvalEndsUtc = profile.ApprovalEndsUtc,
                     problemSinceUtc = profile.SessionProblemSinceUtc,
                     lastWorkedUtc = profile.SessionOkUtc,
                     checkedUtc = profile.SessionCheckedUtc,

@@ -28,6 +28,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
         public static readonly TimeSpan LoginPromptCooldown = TimeSpan.FromHours(6);
         private static readonly TimeSpan BackgroundAuthWait = TimeSpan.FromSeconds(30);
         private volatile string? sessionProblem;
+        private volatile bool sessionNeedsApproval;
         private DateTime sessionProblemSinceUtc;
         private DateTime sessionOkUtc;
         private DateTime sessionCheckedUtc;
@@ -36,8 +37,10 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
         private string? loginPromptReason;
         private string? lastLoginPromptAnswer;
 
-        /// <summary>Why the Steam session does not work (it needs Klives's approval), or null when it works or has not been checked.</summary>
+        /// <summary>Why the Steam session does not work, or null when it works or has not been checked.</summary>
         public string? SessionProblem => sessionProblem;
+        /// <summary>True only when a new approval from Klives is what fixes <see cref="SessionProblem"/>; false when Steam just can't be reached and the bot keeps trying.</summary>
+        public bool SessionNeedsApproval => sessionProblem != null && sessionNeedsApproval;
         public DateTime? SessionProblemSinceUtc => sessionProblem == null || sessionProblemSinceUtc == default ? null : sessionProblemSinceUtc;
         /// <summary>When a Steam request last proved the session works.</summary>
         public DateTime? SessionOkUtc => sessionOkUtc == default ? null : sessionOkUtc;
@@ -58,8 +61,15 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
         public static readonly TimeSpan RejectedTokenRetry = TimeSpan.FromHours(6);
         private string? rejectedTokenFingerprint;
         private DateTime rejectedTokenAtUtc;
+        private DateTime steamUnreachableUtc;
+        private DateTime lastRenewedUtc;
+        private bool renewalTroubleLogged;
+        private bool tokensUnsaved;
+        private string? steamAccountName;
         private string? lastLoggedBalanceProblem;
         public DateTime? RefreshTokenRejectedUtc => rejectedTokenFingerprint == null ? null : rejectedTokenAtUtc;
+        /// <summary>When the approved login runs out unless Steam extends it at a renewal (null when there is none or it can't be read).</summary>
+        public DateTime? ApprovalEndsUtc => SteamLoginRenewal.TokenTimes(steamRefreshToken).ExpiresUtc;
 
         internal static string? TokenFingerprint(string? token)
         {
@@ -80,12 +90,12 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
             sessionOkUtc = sessionCheckedUtc = DateTime.UtcNow;
             sessionProblemSinceUtc = default;
             sessionProblem = null;
-            rejectedTokenFingerprint = null;
             lastLoggedBalanceProblem = null;
         }
 
-        private void MarkSessionDown(string problem)
+        private void MarkSessionDown(string problem, bool needsApproval = true)
         {
+            sessionNeedsApproval = needsApproval;
             sessionCheckedUtc = DateTime.UtcNow;
             if (sessionProblem == null || sessionProblemSinceUtc == default) sessionProblemSinceUtc = DateTime.UtcNow;
             sessionProblem = problem;
@@ -132,6 +142,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
             public string? RefreshToken { get; set; }
             public string? AccessToken { get; set; }
             public string? GuardData { get; set; }
+            /// <summary>The account the approved login belongs to, as Steam spells it (signing in with the token needs it).</summary>
+            public string? AccountName { get; set; }
             public DateTime UpdatedAtUtc { get; set; }
             /// <summary>When Klives was last asked to approve a login, and how it ended ("open" while waiting).</summary>
             public DateTime? LastLoginPromptUtc { get; set; }
@@ -691,7 +703,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
             }
             else
             {
-                parent.parent.ServiceLogError($"Steam login is not working ({SessionProblem ?? "unknown reason"}). Selling on Steam waits until Klives approves a new login; the bot asks when something needs it.", false);
+                string next = SessionNeedsApproval ? "Selling on Steam waits until Klives approves a new login; the bot asks when something needs it." : "The bot keeps trying by itself.";
+                parent.parent.ServiceLogError($"Steam login is not working ({SessionProblem ?? "unknown reason"}). {next}", false);
             }
         }
 
@@ -720,21 +733,38 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
         }
 
         /// <summary>
-        /// Makes sure there is an access token. Without <paramref name="interactive"/> it never asks Klives: a rejected
-        /// saved login is recorded in <see cref="SessionProblem"/> and false returned, and it gives up after a short wait
-        /// rather than queue behind an open login prompt.
+        /// Makes sure there is an access token, renewing it from the approved login before it runs out. Without
+        /// <paramref name="interactive"/> it never asks Klives: what is wrong is recorded in <see cref="SessionProblem"/>
+        /// and false returned, and it gives up after a short wait rather than queue behind an open login prompt.
+        /// <paramref name="forceRefresh"/>: Steam no longer accepts the current access token.
         /// </summary>
         private async Task<bool> EnsureSteamAuthAsync(bool forceRefresh = false, bool interactive = false)
         {
             if (interactive) await authLock.WaitAsync();
-            else if (!await authLock.WaitAsync(BackgroundAuthWait)) return false;
+            else if (!await authLock.WaitAsync(BackgroundAuthWait))
+                return !forceRefresh && SteamLoginRenewal.IsUsable(steamAccessToken, DateTime.UtcNow); // a login prompt is open: the current session still serves
             try
             {
                 await LoadSteamAuthStateFromDisk();
+                if (tokensUnsaved) await SaveSteamAuthStateToDisk();
 
-                if (!forceRefresh && !string.IsNullOrWhiteSpace(steamAccessToken) && !string.IsNullOrWhiteSpace(steamRefreshToken))
+                if (!interactive)
                 {
-                    return true;
+                    DateTime now = DateTime.UtcNow;
+                    bool refusedRecently = ShouldSkipRejectedToken(steamRefreshToken, rejectedTokenFingerprint, rejectedTokenAtUtc, now);
+                    switch (SteamLoginRenewal.NextStep(steamAccessToken, steamRefreshToken, forceRefresh, refusedRecently, steamUnreachableUtc, now))
+                    {
+                        case SteamAuthStep.UseCurrent:
+                            return true;
+                        case SteamAuthStep.WaitForSteam:
+                            MarkSteamUnreachable();
+                            return false;
+                        case SteamAuthStep.NeedsApproval:
+                            MarkSessionDown(string.IsNullOrWhiteSpace(steamRefreshToken)
+                                ? "there is no saved Steam login; it needs approving in the Steam app"
+                                : LoginRejectedProblem);
+                            return false;
+                    }
                 }
 
                 if (!ulong.TryParse(parent.SteamIDOfSteamClient, out ulong steamId64))
@@ -743,58 +773,31 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
                     MarkSessionDown("the configured SteamID is invalid");
                     return false;
                 }
-
                 steamId64 = ResolveSteamIdForTokenGeneration(steamId64);
 
-                bool loggedInNow = false;
-                if (string.IsNullOrWhiteSpace(steamRefreshToken))
-                {
-                    if (!interactive)
-                    {
-                        MarkSessionDown("there is no saved Steam login; it needs approving in the Steam app");
-                        return false;
-                    }
-                    if (!await AcquireRefreshTokenProgrammatically()) return false;
-                    loggedInNow = true;
-                }
+                var outcome = string.IsNullOrWhiteSpace(steamRefreshToken) ? SteamRenewalOutcome.Refused : await RenewAccessTokenAsync(steamId64);
+                if (outcome == SteamRenewalOutcome.Renewed) return true;
 
-                if (!loggedInNow && !interactive && ShouldSkipRejectedToken(steamRefreshToken, rejectedTokenFingerprint, rejectedTokenAtUtc, DateTime.UtcNow))
+                if (!interactive)
                 {
-                    MarkSessionDown("Steam rejected the saved login; it needs approving in the Steam app");
+                    // Renewing starts early, so the current session usually still has hours left: nothing is wrong yet.
+                    if (!forceRefresh && SteamLoginRenewal.IsUsable(steamAccessToken, DateTime.UtcNow)) return true;
+                    if (outcome == SteamRenewalOutcome.Refused) MarkSessionDown(LoginRejectedProblem);
+                    else MarkSteamUnreachable();
                     return false;
                 }
 
-                if (!loggedInNow && !await TryGenerateAccessTokenFromRefreshToken(steamId64))
+                if (!await AcquireRefreshTokenProgrammatically()) return false;
+                // The login came with its own access token. Renewing at once is only a check that this login can be kept
+                // alive: a failure there must not throw away what Klives has just approved.
+                if (await RenewAccessTokenAsync(steamId64) == SteamRenewalOutcome.Renewed) return true;
+                if (string.IsNullOrWhiteSpace(steamAccessToken))
                 {
-                    if (!interactive)
-                    {
-                        MarkSessionDown("Steam rejected the saved login; it needs approving in the Steam app");
-                        return false;
-                    }
-                    if (!await AcquireRefreshTokenProgrammatically()) return false;
-                    loggedInNow = true;
+                    parent.parent.ServiceLogError("Steam gave no access token even after a new login.");
+                    MarkSessionDown("the approved Steam login returned no usable access token");
+                    return false;
                 }
-
-                if (loggedInNow)
-                {
-                    // The login returned its own access token. Minting one from the new refresh token is only a bonus: a
-                    // failure there used to throw away a login Klives had just approved.
-                    string? fromLogin = steamAccessToken;
-                    if (!await TryGenerateAccessTokenFromRefreshToken(steamId64))
-                    {
-                        steamAccessToken = fromLogin;
-                        if (string.IsNullOrWhiteSpace(steamAccessToken))
-                        {
-                            parent.parent.ServiceLogError("SteamKit2 failed to mint an access token even after programmatic re-login.");
-                            MarkSessionDown("the approved Steam login returned no usable access token");
-                            return false;
-                        }
-                        parent.parent.ServiceLogError("Couldn't mint an access token from the new Steam refresh token; using the one the login returned.", false);
-                    }
-                }
-
                 steamSessionId = Guid.NewGuid().ToString("N");
-                await SaveSteamAuthStateToDisk();
                 return true;
             }
             catch (Exception ex)
@@ -807,6 +810,10 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
                 authLock.Release();
             }
         }
+
+        private const string LoginRejectedProblem = "Steam rejected the saved login; it needs approving in the Steam app";
+
+        private void MarkSteamUnreachable() => MarkSessionDown("Steam can't be reached to renew the login; the bot keeps trying", needsApproval: false);
 
         private async Task LoadLoginPromptStateAsync()
         {
@@ -842,53 +849,51 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
             }
         }
 
-        private async Task<bool> TryGenerateAccessTokenFromRefreshToken(ulong steamId64)
+        /// <summary>
+        /// Gets a new access token from the approved login and saves it at once: when Steam hands out a new refresh token
+        /// with it, the old one is dead from that moment. The current access token is kept when it fails.
+        /// </summary>
+        private async Task<SteamRenewalOutcome> RenewAccessTokenAsync(ulong steamId64)
         {
-            SteamClient client = new();
-            try
+            string accountName = steamAccountName ?? (await parent.parent.GetStringOmniSetting("CS2ArbitrageBotSteamLoginUsername", "", false, true)).Trim();
+            if (string.IsNullOrEmpty(accountName))
             {
-                if (!await ConnectSteamClientAsync(client, "generate access token from refresh token"))
-                {
-                    return false;
-                }
+                parent.parent.ServiceLogError("No Steam username is configured, so the saved Steam login can't be renewed.");
+                return SteamRenewalOutcome.Refused;
+            }
 
-                var accessTokenResult = await client.Authentication.GenerateAccessTokenForAppAsync(new SteamID(steamId64), steamRefreshToken!, true);
-                if (string.IsNullOrWhiteSpace(accessTokenResult.AccessToken))
-                {
-                    return false;
-                }
-
-                steamAccessToken = accessTokenResult.AccessToken;
-                if (!string.IsNullOrWhiteSpace(accessTokenResult.RefreshToken))
-                {
-                    steamRefreshToken = accessTokenResult.RefreshToken;
-                }
-
-                authenticatedSteamId64 = TryExtractSteamIdFromJwt(steamAccessToken) ?? TryExtractSteamIdFromJwt(steamRefreshToken) ?? steamId64;
-                return true;
-            }
-            catch (AuthenticationException ex)
+            var result = await SteamLoginRenewal.RenewAsync(accountName, steamId64, steamRefreshToken!);
+            switch (result.Outcome)
             {
-                // A definite refusal (AccessDenied: revoked or expired): remember it so background checks stop retrying it.
-                string? fingerprint = TokenFingerprint(steamRefreshToken);
-                bool firstTime = fingerprint != rejectedTokenFingerprint;
-                rejectedTokenFingerprint = fingerprint;
-                rejectedTokenAtUtc = DateTime.UtcNow;
-                if (firstTime)
-                    parent.parent.ServiceLogError(ex, $"Steam refused the saved refresh token ({ex.Result}); background checks retry it every {RejectedTokenRetry.TotalHours:0} h until Klives approves a new login.");
-                steamAccessToken = null;
-                return false;
+                case SteamRenewalOutcome.Renewed:
+                    steamAccessToken = result.AccessToken;
+                    steamRefreshToken = result.RefreshToken ?? steamRefreshToken;
+                    authenticatedSteamId64 = TryExtractSteamIdFromJwt(steamAccessToken) ?? TryExtractSteamIdFromJwt(steamRefreshToken) ?? steamId64;
+                    steamSessionId = Guid.NewGuid().ToString("N");
+                    rejectedTokenFingerprint = null;
+                    lastRenewedUtc = DateTime.UtcNow;
+                    steamUnreachableUtc = default;
+                    renewalTroubleLogged = false;
+                    tokensUnsaved = true;
+                    await SaveSteamAuthStateToDisk();
+                    parent.parent.ServiceLog($"Steam login renewed without asking: this session lasts until {SteamLoginRenewal.TokenTimes(steamAccessToken).ExpiresUtc:yyyy-MM-dd HH:mm} UTC, the approved login until {ApprovalEndsUtc:yyyy-MM-dd} (Steam extends it).");
+                    break;
+                case SteamRenewalOutcome.Refused:
+                    // Remembered, so background checks stop offering Steam a login it has just turned down.
+                    string? fingerprint = TokenFingerprint(steamRefreshToken);
+                    if (fingerprint != rejectedTokenFingerprint)
+                        parent.parent.ServiceLogError($"Steam refused the saved login ({result.Detail}); background checks retry it every {RejectedTokenRetry.TotalHours:0} h until Klives approves a new one.");
+                    rejectedTokenFingerprint = fingerprint;
+                    rejectedTokenAtUtc = DateTime.UtcNow;
+                    break;
+                default:
+                    steamUnreachableUtc = DateTime.UtcNow;
+                    if (!renewalTroubleLogged)
+                        parent.parent.ServiceLogError($"Couldn't reach Steam to renew the login ({result.Detail}); trying again every {SteamLoginRenewal.UnreachableRetry.TotalMinutes:0} minutes or so. Not repeated until it works.");
+                    renewalTroubleLogged = true;
+                    break;
             }
-            catch (Exception ex)
-            {
-                parent.parent.ServiceLogError(ex, "Failed generating Steam access token from refresh token.");
-                steamAccessToken = null;
-                return false;
-            }
-            finally
-            {
-                client.Disconnect();
-            }
+            return result.Outcome;
         }
 
         /// <summary>The interactive login: Steam sends a sign-in request to Klives's Steam app and a Discord prompt asks him to approve it.</summary>
@@ -946,23 +951,10 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
                 steamAccessToken = authResult.AccessToken;
                 authenticatedSteamId64 = TryExtractSteamIdFromJwt(steamRefreshToken) ?? TryExtractSteamIdFromJwt(steamAccessToken);
 
-                string statePath = OmniPaths.GetPath(OmniPaths.GlobalPaths.CS2ArbitrageBotSteamAuthState);
-                string stateJson = await parent.parent.GetDataHandler().ReadDataFromFile(statePath);
-                SteamAuthState state = string.IsNullOrWhiteSpace(stateJson)
-                    ? new SteamAuthState()
-                    : (JsonConvert.DeserializeObject<SteamAuthState>(stateJson) ?? new SteamAuthState());
-
-                if (!string.IsNullOrWhiteSpace(authResult.NewGuardData))
-                {
-                    state.GuardData = authResult.NewGuardData;
-                }
-
-                state.RefreshToken = Seal(steamRefreshToken);
-                state.AccessToken = Seal(steamAccessToken);
-                state.GuardData = Seal(state.GuardData);
-                state.UpdatedAtUtc = DateTime.UtcNow;
-                await parent.parent.GetDataHandler().WriteToFile(statePath, JsonConvert.SerializeObject(state, Formatting.Indented));
-                await RemoveLegacyRefreshTokenFileAsync();
+                steamAccountName = string.IsNullOrWhiteSpace(authResult.AccountName) ? credentials.Value.Username : authResult.AccountName;
+                rejectedTokenFingerprint = null;
+                tokensUnsaved = true;
+                await SaveSteamAuthStateToDisk(authResult.NewGuardData);
                 await RecordLoginPromptAsync(promptedAt.Value, "approved");
 
                 parent.parent.ServiceLog("Programmatically obtained Steam refresh token via SteamKit2 credentials flow.");
@@ -1127,6 +1119,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
                     {
                         steamRefreshToken ??= Unseal(state.RefreshToken);
                         steamAccessToken ??= Unseal(state.AccessToken);
+                        steamAccountName ??= string.IsNullOrWhiteSpace(state.AccountName) ? null : state.AccountName;
                         plainOnDisk = HasPlainSecret(state);
                     }
                 }
@@ -1157,7 +1150,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
             }
         }
 
-        private async Task SaveSteamAuthStateToDisk()
+        private async Task SaveSteamAuthStateToDisk(string? newGuardData = null)
         {
             // Merge: GuardData (it spares a re-approval of this machine on the next login) must survive token refreshes.
             string statePath = OmniPaths.GetPath(OmniPaths.GlobalPaths.CS2ArbitrageBotSteamAuthState);
@@ -1180,18 +1173,21 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
             {
                 state.RefreshToken = Seal(steamRefreshToken);
                 state.AccessToken = Seal(steamAccessToken);
-                state.GuardData = Seal(state.GuardData);
+                state.GuardData = Seal(string.IsNullOrWhiteSpace(newGuardData) ? state.GuardData : newGuardData);
             }
             catch (CryptographicException ex)
             {
                 // Never fall back to plain text; the login still works from memory until the next restart.
                 parent.parent.ServiceLogError(ex, "Couldn't encrypt the Steam tokens; they were not saved.", false);
+                tokensUnsaved = false;
                 return;
             }
+            state.AccountName = steamAccountName ?? state.AccountName;
             state.UpdatedAtUtc = DateTime.UtcNow;
 
             string stateJson = JsonConvert.SerializeObject(state, Formatting.Indented);
             await parent.parent.GetDataHandler().WriteToFile(statePath, stateJson);
+            tokensUnsaved = false;
             await RemoveLegacyRefreshTokenFileAsync();
         }
 
@@ -1271,24 +1267,31 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
                         continue;
                     }
 
-                    // Never interactive: a rejected saved login is recorded, and only RequestInteractiveLoginAsync asks Klives.
-                    if (reLogin && attempt == 0)
+                    if ((int)response.StatusCode >= 500)
                     {
-                        await EnsureSteamAuthAsync(forceRefresh: true);
+                        // Steam's own trouble says nothing about the login: no renewal, and nothing for Klives to approve.
+                        MarkSessionDown($"Steam isn't answering (HTTP {(int)response.StatusCode}); the bot keeps trying", needsApproval: false);
+                        if (attempt == 0) continue;
+                        return false;
+                    }
+
+                    // Never interactive: a rejected saved login is recorded, and only RequestInteractiveLoginAsync asks Klives.
+                    // One renewed within the hour is not renewed again: that would sign in to Steam on every check for nothing.
+                    if (reLogin && attempt == 0 && DateTime.UtcNow - lastRenewedUtc > TimeSpan.FromHours(1))
+                    {
+                        if (!await EnsureSteamAuthAsync(forceRefresh: true)) return false;
                         continue;
                     }
 
-                    MarkSessionDown(sessionProblem ?? "Steam no longer accepts the bot's session");
+                    // The login itself was accepted a moment ago, so another approval would end up here again.
+                    MarkSessionDown($"Steam accepts the login but not the bot's web session (HTTP {(int)response.StatusCode}); the bot keeps trying", needsApproval: false);
                     return false;
                 }
                 catch (Exception ex)
                 {
                     parent.parent.ServiceLogError(ex, $"Error checking Steam community cookie string: {ex.Message}");
-                    if (reLogin && attempt == 0)
-                    {
-                        await EnsureSteamAuthAsync(forceRefresh: true);
-                        continue;
-                    }
+                    MarkSessionDown("Steam isn't answering; the bot keeps trying", needsApproval: false);
+                    if (attempt == 0) continue;
                     return false;
                 }
             }
