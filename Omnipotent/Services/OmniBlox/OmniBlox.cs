@@ -57,9 +57,18 @@ namespace Omnipotent.Services.OmniBlox
                 var library = new AssetLibrary(Path.Combine(root, "assets"));
                 library.Open();
                 if (library.OpenNote != null) await ServiceLog("[OmniBlox] " + library.OpenNote, false);
-                // The overview's first poll used to work the counts out itself, under the lock, behind whatever held it.
-                _ = Task.Run(() =>
+                // One pass over the file first: the count, the index and the catalog below each read most of it, and on a
+                // cold, busy disk they kept each other waiting for half an hour.
+                var readAhead = Task.Run(() =>
                 {
+                    var timer = System.Diagnostics.Stopwatch.StartNew();
+                    long bytes = library.ReadAhead();
+                    _ = ServiceLog($"[OmniBlox] asset library read into memory: {bytes / 1048576.0:0} MB in {timer.ElapsedMilliseconds} ms", false);
+                });
+                // The overview's first poll used to work the counts out itself, under the lock, behind whatever held it.
+                _ = Task.Run(async () =>
+                {
+                    await readAhead;
                     var timer = System.Diagnostics.Stopwatch.StartNew();
                     try { library.WarmStats(); _ = ServiceLog($"[OmniBlox] asset library counted in {timer.ElapsedMilliseconds} ms", false); }
                     catch (Exception ex) { _ = ServiceLogError(ex, "[OmniBlox] counting the asset library failed", false); }
@@ -109,9 +118,10 @@ namespace Omnipotent.Services.OmniBlox
                     LocalEngine = new LuneEngine(new Build.LuneToolchain(Path.Combine(root, "tools"), message => _ = ServiceLog(message, false))),
                 };
                 Context = ctx;
-                // Reads every labelled model once; the first map report or world tool would wait for it otherwise.
-                _ = Task.Run(() =>
+                // Reads every labelled model once; the first world tool would wait for it otherwise.
+                _ = Task.Run(async () =>
                 {
+                    await readAhead;
                     var timer = System.Diagnostics.Stopwatch.StartNew();
                     try { ctx.Catalog(); _ = ServiceLog($"[OmniBlox] world catalog ready in {timer.ElapsedMilliseconds} ms", false); }
                     catch (Exception ex) { _ = ServiceLogError(ex, "[OmniBlox] building the world catalog failed", false); }

@@ -756,6 +756,39 @@ WHERE asset_id = $id";
 
         public AssetRecord? Get(long assetId) => Read(conn => GetOn(conn, assetId, null));
 
+        /// <summary>
+        /// Reads the whole database file once, front to back in large pieces, so that the scans after it find it in the
+        /// file cache. On the server's disk (busy all day, about half a second a request) the first catalog after a start
+        /// fetched its rows one page at a time in index order, beside a count and an index build doing the same: it took
+        /// 34 minutes, and the index was given up every time (25 Dec 2026). Returns the bytes read; 0 when the file is
+        /// too large for the memory there is, or gone.
+        /// </summary>
+        public long ReadAhead()
+        {
+            try
+            {
+                var file = new FileInfo(DatabasePath);
+                if (!file.Exists || file.Length > GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / 8) return 0;
+                using var handle = File.OpenHandle(DatabasePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); // without SequentialScan, which lets go of what was read
+                var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(ReadAheadPiece);
+                try
+                {
+                    long at = 0;
+                    while (!IsClosing)
+                    {
+                        int read = RandomAccess.Read(handle, buffer.AsSpan(0, ReadAheadPiece), at);
+                        if (read == 0) break;
+                        at += read;
+                    }
+                    return at;
+                }
+                finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer); }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return 0; } // the scans read it themselves
+        }
+
+        private const int ReadAheadPiece = 4 * 1024 * 1024;
+
         private AssetRecord? GetLocked(long assetId, SqliteTransaction? tx) => GetOn(Db, assetId, tx);
 
         private static AssetRecord? GetOn(SqliteConnection conn, long assetId, SqliteTransaction? tx)
@@ -770,11 +803,32 @@ WHERE asset_id = $id";
         private readonly System.Collections.Concurrent.ConcurrentDictionary<long, (DateTime Stamp, byte[] Bytes)> modelBytes = new();
 
         /// <summary>
+        /// Fetches the files of models about to be placed, several at a time. A disk that takes half a second a request
+        /// takes hardly longer for eight at once. What cannot be read is left for <see cref="LoadModel"/> to report.
+        /// </summary>
+        public void Prefetch(IEnumerable<long> assetIds)
+        {
+            var missing = assetIds.Where(id => !modelBytes.ContainsKey(id)).Distinct().ToList();
+            if (missing.Count < 2) return;
+            Parallel.ForEach(missing, new ParallelOptions { MaxDegreeOfParallelism = 8 }, id =>
+            {
+                try
+                {
+                    Get(id);
+                    Bytes(id);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException) { }
+            });
+        }
+
+        /// <summary>
         /// The cleaned model, ready to place (scripts and unsafe instances already removed). A fresh copy every call
         /// (the compiler moves its parts); the file's bytes are kept in memory, since a forest of 80 trees is 80
         /// loads of the same model.
         /// </summary>
-        public RbxInstance? LoadModel(long assetId)
+        public RbxInstance? LoadModel(long assetId) => Bytes(assetId) is { } bytes ? RbxFile.Read(bytes).Roots.FirstOrDefault() : null;
+
+        private byte[]? Bytes(long assetId)
         {
             string path = CleanModelPath(assetId);
             if (!File.Exists(path)) return null;
@@ -785,8 +839,7 @@ WHERE asset_id = $id";
                 if (modelBytes.Count > 600) modelBytes.Clear();
                 modelBytes[assetId] = cached;
             }
-            var doc = RbxFile.Read(cached.Bytes);
-            return doc.Roots.FirstOrDefault();
+            return cached.Bytes;
         }
 
         public List<AssetRecord> Search(AssetSearchQuery q)

@@ -341,7 +341,7 @@ namespace Omnipotent.Services.OmniBlox
             if (!ws.Exists) return null;
             var result = ctx.Compile(gameId, placeFile: false);
             var scene = ws.LoadScene();
-            var analysis = Build.MapReport.Analyze(scene, result.Parts, result.Terrain, ws.LoadManifest(), catalog: ctx.Catalog().Get);
+            var analysis = Build.MapReport.Analyze(scene, result.Parts, result.Terrain, ws.LoadManifest(), catalog: ctx.CatalogLookup());
             return new
             {
                 analysis.Score,
