@@ -93,7 +93,11 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
                 Pooling = true,
                 DefaultTimeout = 30,
             }.ToString();
+            Recent = new LlmRecentAggregates(this);
         }
+
+        /// <summary>The newest summary rows in memory; off until <see cref="LlmRecentAggregates.Enabled"/> is set.</summary>
+        internal LlmRecentAggregates Recent { get; }
 
         public SqliteConnection Open()
         {
@@ -119,6 +123,7 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
             using (var cmd = conn.CreateCommand()) { cmd.CommandText = "PRAGMA user_version;"; version = Convert.ToInt32(cmd.ExecuteScalar()); }
             if (version < 1) CreateSchema(conn);
             if (version < 2) RenameServices(conn);
+            Recent.DropAll();
         }
 
         /// <summary>
@@ -211,6 +216,9 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         public void Write(Batch batch)
         {
             if (batch.IsEmpty) return;
+            // The rows as they are stored, for the copy in memory once they are committed.
+            var changes = new List<LlmRecentAggregates.Change>();
+            bool committing = false;
             WriteLock.Wait();
             try
             {
@@ -241,8 +249,11 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                             cmd.Parameters["$p"].Value = key.Provider;
                             cmd.Parameters["$m"].Value = key.Model;
                             cmd.Parameters["$k"].Value = key.Kind;
-                            cmd.Parameters["$payload"].Value = agg.ToBytes();
+                            byte[] payload = agg.ToBytes();
+                            cmd.Parameters["$payload"].Value = payload;
                             cmd.ExecuteNonQuery();
+                            changes.Add(LlmRecentAggregates.Change.Put(table, key.Ts,
+                                new(key.Service, key.Lane, key.Router, key.Provider, key.Model, key.Kind), payload));
                         }
                     }
                     finally { foreach (var c in commands.Values) c.Dispose(); }
@@ -272,20 +283,33 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                     cmd.Parameters.AddWithValue("$r", router);
                     cmd.Parameters.AddWithValue("$p", json);
                     cmd.ExecuteNonQuery();
-                    if (table == "router_1h") StoreRouterHour(conn, tx, ts, router, json);
+                    if (table != "router_1h") continue;
+                    var counts = StoreRouterHour(conn, tx, ts, router, json);
+                    changes.Add(LlmRecentAggregates.Change.Put(LlmRecentAggregates.RouterHourRows, ts, LlmRecentAggregates.RowName.OfRouter(router), json));
+                    if (counts is { } h) changes.Add(LlmRecentAggregates.Change.Put(LlmRecentAggregates.RouterHours, ts, LlmRecentAggregates.RowName.OfRouter(router), h));
                 }
                 foreach (var (ts, kind, title, detail) in batch.Marks)
                 {
                     using var cmd = conn.CreateCommand();
                     cmd.Transaction = tx;
-                    cmd.CommandText = "INSERT INTO marks(ts, kind, title, detail) VALUES ($ts, $k, $t, $d);";
+                    cmd.CommandText = "INSERT INTO marks(ts, kind, title, detail) VALUES ($ts, $k, $t, $d); SELECT last_insert_rowid();";
                     cmd.Parameters.AddWithValue("$ts", ts);
                     cmd.Parameters.AddWithValue("$k", kind);
                     cmd.Parameters.AddWithValue("$t", title);
                     cmd.Parameters.AddWithValue("$d", (object?)detail ?? DBNull.Value);
-                    cmd.ExecuteNonQuery();
+                    long id = (long)cmd.ExecuteScalar()!;
+                    changes.Add(LlmRecentAggregates.Change.Put(LlmRecentAggregates.Marks, ts, LlmRecentAggregates.RowName.OfMark(id),
+                        new LlmRecentAggregates.MarkText(kind, title, detail)));
                 }
+                committing = true;
                 tx.Commit();
+                Recent.Apply(changes);
+            }
+            catch when (committing)
+            {
+                // A commit that failed may or may not be in the file.
+                Recent.Drop(changes.Select(c => c.Table).Distinct());
+                throw;
             }
             finally { WriteLock.Release(); }
         }
@@ -310,6 +334,9 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             "UNION ALL SELECT (SELECT MIN(router) FROM router_hours WHERE router > r.router) FROM r WHERE r.router IS NOT NULL) ";
         private volatile bool routerHoursChecked;
         private volatile bool routerHoursDamaged;
+        private volatile bool routerHoursComplete;
+        /// <summary>Whether router_hours has everything it should, so that it may be read into memory.</summary>
+        internal bool RouterHoursReady => routerHoursChecked && routerHoursComplete && !routerHoursDamaged;
 
         private static void CreateRouterHours(SqliteConnection conn, SqliteTransaction tx)
             => Execute(conn, tx, "CREATE TABLE IF NOT EXISTS router_hours (router TEXT NOT NULL, ts INTEGER NOT NULL, up INTEGER NOT NULL, degraded INTEGER NOT NULL, " +
@@ -348,17 +375,19 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             cmd.ExecuteNonQuery();
         }
 
-        private void StoreRouterHour(SqliteConnection conn, SqliteTransaction tx, long ts, string router, string json)
+        /// <summary>Returns the counts it stored, or null when there were none to store.</summary>
+        private LlmRouterHourCounts? StoreRouterHour(SqliteConnection conn, SqliteTransaction tx, long ts, string router, string json)
         {
             CreateRouterHours(conn, tx);
             // The check at this run's start failed: this hour would hide from the next one what an older build wrote.
             if (!routerHoursChecked) Execute(conn, tx, "DELETE FROM router_hours WHERE router = '';");
             LlmRouterHourCounts? counts = null;
             try { counts = CountsOf(ts, router, json); } catch (JsonException) { }
-            if (counts is { } h && router.Length > 0) { PutRouterHour(conn, tx, h, replace: true); return; }
+            if (counts is { } h && router.Length > 0) { PutRouterHour(conn, tx, h, replace: true); return h; }
             // An hour that cannot be copied: from here on only router_1h has everything.
             routerHoursDamaged = true;
             Execute(conn, tx, "DELETE FROM router_hours WHERE router = '';");
+            return null;
         }
 
         /// <summary>
@@ -371,6 +400,8 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             WriteLock.Wait();
             try
             {
+                routerHoursComplete = false;
+                Recent.Drop(new[] { LlmRecentAggregates.RouterHours });
                 using var conn = Open();
                 using var tx = conn.BeginTransaction();
                 CreateRouterHours(conn, tx);
@@ -378,6 +409,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 if (!complete) Execute(conn, tx, "DELETE FROM router_hours;");
                 tx.Commit();
                 routerHoursChecked = true;
+                routerHoursComplete = complete;
                 return complete;
             }
             finally { WriteLock.Release(); }
@@ -429,12 +461,14 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             const long day = 86_400_000;
             long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             long from = LlmTiers.Align(now - RouterHoursDays * day, LlmTier.H1);
+            routerHoursComplete = false;
+            Recent.Drop(new[] { LlmRecentAggregates.RouterHours });
             for (long start = from; ; start += day)
             {
                 ct.ThrowIfCancellationRequested();
                 bool last = start + day > now;
                 var hours = new List<LlmRouterHourCounts>();
-                foreach (var (ts, router, json) in ReadRouterRows("router_1h", start, last ? long.MaxValue : start + day))
+                foreach (var (ts, router, json) in ReadRouterRowsFromFile("router_1h", start, last ? long.MaxValue : start + day))
                     if (router.Length > 0 && CountsOf(ts, router, json) is { } h) hours.Add(h);
                 if (hours.Count > 0 || last)
                 {
@@ -446,6 +480,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                         foreach (var h in hours) PutRouterHour(conn, tx, h, replace: false);
                         if (last && !routerHoursDamaged) PutRouterHour(conn, tx, new LlmRouterHourCounts(from, "", 0, 0, 0, 0, 0, 0), replace: true);
                         tx.Commit();
+                        if (last && !routerHoursDamaged) routerHoursComplete = true;
                     }
                     finally { WriteLock.Release(); }
                 }
@@ -458,6 +493,14 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         public List<LlmRouterHourCounts>? ReadRouterHours(long fromMs, long toMs, string? router = null)
         {
             if (!routerHoursChecked || routerHoursDamaged) return null;
+            if (RouterHoursReady && (router == null || LlmRecentAggregates.IsPlain(router)) && Recent.TryRead(LlmRecentAggregates.RouterHours, fromMs, toMs, out var kept))
+            {
+                var hours = new List<LlmRouterHourCounts>();
+                foreach (var row in kept)
+                    if (router == null || row.Name.Router == router) hours.Add((LlmRouterHourCounts)row.Value);
+                // Each router's hours together, as the table has them; within one they are in time order already.
+                return router == null ? hours.OrderBy(h => h.Router, StringComparer.Ordinal).ToList() : hours;
+            }
             try
             {
                 using var conn = Open();
@@ -652,8 +695,49 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         }
 
         /// <summary>Aggregate rows in [from, to), filtered by any of the dimensions (values are OR'd within one
-        /// dimension and AND'd across them). The primary key starts with ts, so the range is an index seek.</summary>
+        /// dimension and AND'd across them), from <see cref="Recent"/> when it has the window. For what is shown: a
+        /// budget reads <see cref="ReadAggregatesFromFile"/>.</summary>
         public List<LlmAggRow> ReadAggregates(LlmTier tier, long fromMs, long toMs, IReadOnlyDictionary<string, string[]>? filters = null)
+        {
+            if (!Recent.Enabled || !TryFilters(filters, out var wanted) || !Recent.TryRead(LlmTiers.Table(tier), fromMs, toMs, out var kept))
+                return ReadAggregatesFromFile(tier, fromMs, toMs, filters);
+            var rows = new List<LlmAggRow>();
+            foreach (var (ts, name, value) in kept)
+            {
+                if (!wanted.TrueForAll(w => w.Values.Contains(name.Dimension(w.Dimension)))) continue;
+                rows.Add(new LlmAggRow
+                {
+                    Ts = ts,
+                    Service = name.Service,
+                    Lane = name.Lane,
+                    Router = name.Router,
+                    Provider = name.Provider,
+                    Model = name.Model,
+                    Kind = name.Kind,
+                    // Decoded for each reader: it writes its costs into the row.
+                    Agg = LlmAggregate.FromBytes((byte[])value),
+                });
+            }
+            return rows;
+        }
+
+        /// <summary>The filters as <see cref="AppendFilters"/> reads them; false when only SQLite compares a value rightly.</summary>
+        private static bool TryFilters(IReadOnlyDictionary<string, string[]>? filters, out List<(string Dimension, HashSet<string> Values)> wanted)
+        {
+            wanted = new();
+            if (filters == null) return true;
+            foreach (var (dimension, values) in filters)
+            {
+                if (values == null || values.Length == 0 || !FilterColumns.ContainsKey(dimension)) continue;
+                var set = new HashSet<string>(values.Take(50).Select(v => v ?? ""), StringComparer.Ordinal);
+                if (!set.All(LlmRecentAggregates.IsPlain)) return false;
+                wanted.Add((dimension.ToLowerInvariant(), set));
+            }
+            return true;
+        }
+
+        /// <summary>As <see cref="ReadAggregates"/>, always from the file. The primary key starts with ts, so the range is an index seek.</summary>
+        internal List<LlmAggRow> ReadAggregatesFromFile(LlmTier tier, long fromMs, long toMs, IReadOnlyDictionary<string, string[]>? filters = null)
         {
             var rows = new List<LlmAggRow>();
             using var conn = Open();
@@ -685,19 +769,24 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         public Dictionary<string, (long Calls, long Tokens)> ReadTraffic(LlmTier tier, long fromMs, long toMs)
         {
             var traffic = new Dictionary<string, (long Calls, long Tokens)>(StringComparer.OrdinalIgnoreCase);
+            void Count(string router, byte[] payload)
+            {
+                var (calls, tokens) = LlmAggregate.CallsAndTokens(payload);
+                traffic.TryGetValue(router, out var t);
+                traffic[router] = (t.Calls + calls, t.Tokens + tokens);
+            }
+            if (Recent.TryRead(LlmTiers.Table(tier), fromMs, toMs, out var kept))
+            {
+                foreach (var row in kept) Count(row.Name.Router, (byte[])row.Value);
+                return traffic;
+            }
             using var conn = Open();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = $"SELECT router, payload FROM {LlmTiers.Table(tier)} WHERE ts >= $from AND ts < $to;";
             cmd.Parameters.AddWithValue("$from", fromMs);
             cmd.Parameters.AddWithValue("$to", toMs);
             using var reader = cmd.ExecuteReader();
-            while (reader.Read())
-            {
-                string router = reader.GetString(0);
-                var (calls, tokens) = LlmAggregate.CallsAndTokens((byte[])reader.GetValue(1));
-                traffic.TryGetValue(router, out var t);
-                traffic[router] = (t.Calls + calls, t.Tokens + tokens);
-            }
+            while (reader.Read()) Count(reader.GetString(0), (byte[])reader.GetValue(1));
             return traffic;
         }
 
@@ -759,6 +848,16 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
         public List<(long Ts, string Router, string Json)> ReadRouterRows(string table, long fromMs, long toMs, string? router = null)
         {
+            if (table != LlmRecentAggregates.RouterHourRows || (router != null && !LlmRecentAggregates.IsPlain(router)) || !Recent.TryRead(table, fromMs, toMs, out var kept))
+                return ReadRouterRowsFromFile(table, fromMs, toMs, router);
+            var rows = new List<(long, string, string)>();
+            foreach (var row in kept)
+                if (router == null || row.Name.Router == router) rows.Add((row.Ts, row.Name.Router, (string)row.Value));
+            return rows;
+        }
+
+        private List<(long Ts, string Router, string Json)> ReadRouterRowsFromFile(string table, long fromMs, long toMs, string? router = null)
+        {
             var rows = new List<(long, string, string)>();
             using var conn = Open();
             using var cmd = conn.CreateCommand();
@@ -772,6 +871,50 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             using var reader = cmd.ExecuteReader();
             while (reader.Read()) rows.Add((reader.GetInt64(0), reader.GetString(1), reader.GetString(2)));
             return rows;
+        }
+
+        /// <summary>
+        /// Every row of a summary table from a time on, as <see cref="Recent"/> keeps them. Returns the time from which
+        /// the table itself is complete. One transaction, so all of it is one state of the file.
+        /// </summary>
+        internal long ReadForMemory(string table, long fromMs, Action<LlmRecentAggregates.Row> add, CancellationToken ct)
+        {
+            using var conn = Open();
+            using var tx = conn.BeginTransaction(deferred: true);
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.Parameters.AddWithValue("$from", fromMs);
+            long complete = long.MinValue;
+            Func<SqliteDataReader, LlmRecentAggregates.Row> read;
+            switch (table)
+            {
+                case LlmRecentAggregates.Marks:
+                    cmd.CommandText = "SELECT ts, id, kind, title, detail FROM marks WHERE ts >= $from ORDER BY ts;";
+                    read = r => new(r.GetInt64(0), LlmRecentAggregates.RowName.OfMark(r.GetInt64(1)), new LlmRecentAggregates.MarkText(r.GetString(2), r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4)));
+                    break;
+                case LlmRecentAggregates.RouterHourRows:
+                    cmd.CommandText = "SELECT ts, router, payload FROM router_1h WHERE ts >= $from ORDER BY ts;";
+                    read = r => new(r.GetInt64(0), LlmRecentAggregates.RowName.OfRouter(r.GetString(1)), r.GetString(2));
+                    break;
+                case LlmRecentAggregates.RouterHours:
+                    complete = CoveredFrom(conn, tx) ?? throw new InvalidOperationException("router_hours is not complete.");
+                    cmd.CommandText = EachRouter + "SELECT h.ts, h.router, h.up, h.degraded, h.down, h.nodata, h.probe_ok, h.probe_fail " +
+                        "FROM r CROSS JOIN router_hours h WHERE h.router = r.router AND h.ts >= $from;";
+                    read = r => new(r.GetInt64(0), LlmRecentAggregates.RowName.OfRouter(r.GetString(1)), ReadCounts(r));
+                    break;
+                default:
+                    if (!LlmTiers.All.Any(t => LlmTiers.Table(t) == table)) throw new ArgumentException($"{table} is not kept in memory.", nameof(table));
+                    cmd.CommandText = $"SELECT ts, service, lane, router, provider, model, kind, payload FROM {table} WHERE ts >= $from ORDER BY ts;";
+                    read = r => new(r.GetInt64(0), new(r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetString(5), r.GetString(6)), (byte[])r.GetValue(7));
+                    break;
+            }
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                ct.ThrowIfCancellationRequested();
+                add(read(reader));
+            }
+            return complete;
         }
 
         // ── reads: calls ──
@@ -805,12 +948,13 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
         /// <summary>
         /// Builds the <see cref="CallIndexes"/> that are missing. A build reads every call and nothing can be written
-        /// meanwhile, so the calls are first read without any lock, a few at a time: the build then finds them in the
+        /// meanwhile, so right before each one the file is read without any lock: the build then finds its pages in the
         /// system's file cache rather than on the disk. One that still takes longer than <paramref name="longestHold"/>
-        /// is undone and left for the next start, and the next one is still tried; the calls recorded meanwhile wait in
-        /// the queue. Returns each one tried, how long it kept writers waiting, and what stopped it if it was not built.
+        /// is undone and noted (<see cref="IndexAttempt"/>), and the next one is still tried; the calls recorded meanwhile
+        /// wait in the queue. With <paramref name="skipFailed"/>, one that failed lately is left alone. Returns each one
+        /// tried, how long it kept writers waiting, and what stopped it if it was not built.
         /// </summary>
-        public List<(string Index, TimeSpan Held, string? Error)> BuildCallIndexes(TimeSpan longestHold, CancellationToken ct)
+        public List<(string Index, TimeSpan Held, string? Error)> BuildCallIndexes(TimeSpan longestHold, CancellationToken ct, bool skipFailed = false, Action<string>? log = null)
         {
             var tried = new List<(string, TimeSpan, string?)>();
             var missing = new List<(string Name, string Sql)>();
@@ -819,19 +963,19 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                     if (!HasIndex(conn, index.Name)) missing.Add(index);
             if (missing.Count == 0) return tried;
 
-            for (object last = long.MinValue; last is long;)
-            {
-                ct.ThrowIfCancellationRequested();
-                using var conn = Open();
-                using var cmd = conn.CreateCommand();
-                cmd.CommandText = "SELECT MAX(id), SUM(LENGTH(outcome)) FROM (SELECT id, outcome FROM calls NOT INDEXED WHERE id > $last ORDER BY id LIMIT 5000);";
-                cmd.Parameters.AddWithValue("$last", last);
-                last = cmd.ExecuteScalar() ?? DBNull.Value;
-            }
-
             foreach (var (name, sql) in missing)
             {
+                var failed = ReadIndexAttempt(name);
+                if (skipFailed && failed != null && failed.NextTryUtc > DateTime.UtcNow && failed.Utc <= DateTime.UtcNow)
+                {
+                    log?.Invoke($"KliveLLM ledger: {name} is not tried before {failed.NextTryUtc:yyyy-MM-dd HH:mm} UTC; it failed {failed.Tries} times, last with: {failed.Error}");
+                    continue;
+                }
+                var (bytes, took) = ReadIntoFileCache(ct);
+                log?.Invoke($"KliveLLM ledger: read {bytes / 1_048_576.0:0.0} MB in {took.TotalMilliseconds:N0} ms before building {name}.");
                 WriteLock.Wait(ct);
+                TimeSpan waited;
+                string? error = null;
                 try
                 {
                     using var conn = Open();
@@ -841,14 +985,78 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                     using var cmd = conn.CreateCommand();
                     cmd.CommandText = sql;
                     var held = System.Diagnostics.Stopwatch.StartNew();
-                    string? error = null;
                     try { cmd.ExecuteNonQuery(); }
                     catch (SqliteException ex) when (!ct.IsCancellationRequested) { error = ex.Message; }
-                    tried.Add((name, held.Elapsed, error));
+                    waited = held.Elapsed;
                 }
                 finally { WriteLock.Release(); }
+                tried.Add((name, waited, error));
+                try
+                {
+                    if (error != null)
+                        SetMeta(IndexAttemptKey(name), JsonConvert.SerializeObject(new IndexAttempt { Utc = DateTime.UtcNow, Tries = (failed?.Tries ?? 0) + 1, HeldMs = (long)waited.TotalMilliseconds, Error = error }));
+                    else if (failed != null) DeleteMeta(IndexAttemptKey(name));
+                }
+                // Then the next start only tries it sooner than it should.
+                catch (SqliteException ex) { log?.Invoke($"KliveLLM ledger: how building {name} went could not be noted ({ex.Message})."); }
             }
             return tried;
+        }
+
+        /// <summary>
+        /// The last failed build of an index, kept in meta so that the reading and the wait for writers are not repeated
+        /// at every start. It only says when to try again; whether the index is there is always asked of the file.
+        /// </summary>
+        internal sealed class IndexAttempt
+        {
+            public DateTime Utc;
+            public int Tries;
+            public long HeldMs;
+            public string? Error;
+            [JsonIgnore] public DateTime NextTryUtc => Utc + (Tries >= 3 ? TimeSpan.FromDays(7) : TimeSpan.FromHours(24));
+        }
+
+        internal static string IndexAttemptKey(string index) => "call_index_attempt:" + index;
+
+        internal IndexAttempt? ReadIndexAttempt(string index)
+        {
+            if (GetMeta(IndexAttemptKey(index)) is not { } json) return null;
+            try { return JsonConvert.DeserializeObject<IndexAttempt>(json); }
+            catch (JsonException) { return null; }
+        }
+
+        /// <summary>
+        /// Reads the ledger's file, and what is still in its write-ahead log, from front to back, so that the system has
+        /// its pages in memory: one large read at a time, where SQLite would ask a busy disk for every page by itself.
+        /// Takes no lock. A file that cannot be read is left: whoever comes next is only slower.
+        /// </summary>
+        internal (long Bytes, TimeSpan Took) ReadIntoFileCache(CancellationToken ct)
+        {
+            ct.ThrowIfCancellationRequested();
+            // Elsewhere, closing a second handle to the file would let go of SQLite's own locks on it.
+            if (!OperatingSystem.IsWindows()) return default;
+            var took = System.Diagnostics.Stopwatch.StartNew();
+            long bytes = 0;
+            byte[] buffer = new byte[1024 * 1024];
+            foreach (string suffix in new[] { "", "-wal" })
+            {
+                try
+                {
+                    // Not SequentialScan: that lets the system drop the pages behind the reader.
+                    using var file = new FileStream(Path + suffix, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, bufferSize: 0);
+                    // Up to where it ends now: the log may go on growing.
+                    for (long left = file.Length; left > 0;)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        int read = file.Read(buffer, 0, (int)Math.Min(buffer.Length, left));
+                        if (read == 0) break;
+                        left -= read;
+                        bytes += read;
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            }
+            return (bytes, took.Elapsed);
         }
 
         public List<LlmCallRecord> QueryCalls(LlmCallFilter f, out bool capped)
@@ -1030,6 +1238,16 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
         public List<(long Id, long Ts, string Kind, string Title, string? Detail)> ReadMarks(long fromMs, long toMs, int limit = 500)
         {
             var rows = new List<(long, long, string, string, string?)>();
+            if (Recent.TryRead(LlmRecentAggregates.Marks, fromMs, toMs, out var kept))
+            {
+                // Newest first, and of the same time the one written last.
+                for (int i = kept.Count - 1; i >= 0 && rows.Count < Math.Clamp(limit, 1, 5000); i--)
+                {
+                    var mark = (LlmRecentAggregates.MarkText)kept[i].Value;
+                    rows.Add((kept[i].Name.Id, kept[i].Ts, mark.Kind, mark.Title, mark.Detail));
+                }
+                return rows;
+            }
             using var conn = Open();
             using var cmd = conn.CreateCommand();
             cmd.CommandText = "SELECT id, ts, kind, title, detail FROM marks WHERE ts >= $from AND ts < $to ORDER BY ts DESC LIMIT $n;";
@@ -1045,6 +1263,9 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
         public int Prune(string table, string column, long olderThanMs)
         {
+            var changes = new List<LlmRecentAggregates.Change> { LlmRecentAggregates.Change.Pruned(table, olderThanMs) };
+            if (table == "router_1h") changes.Add(LlmRecentAggregates.Change.Pruned(LlmRecentAggregates.RouterHours, olderThanMs));
+            bool committing = false;
             WriteLock.Wait();
             try
             {
@@ -1061,8 +1282,15 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 }
                 cmd.CommandText = $"DELETE FROM {table} WHERE {column} < $cut;";
                 int removed = cmd.ExecuteNonQuery();
+                committing = true;
                 tx.Commit();
+                Recent.Apply(changes);
                 return removed;
+            }
+            catch when (committing)
+            {
+                Recent.Drop(changes.Select(c => c.Table));
+                throw;
             }
             finally { WriteLock.Release(); }
         }
@@ -1100,6 +1328,20 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 cmd.CommandText = "INSERT OR REPLACE INTO meta(key, value) VALUES ($k, $v);";
                 cmd.Parameters.AddWithValue("$k", key);
                 cmd.Parameters.AddWithValue("$v", value);
+                cmd.ExecuteNonQuery();
+            }
+            finally { WriteLock.Release(); }
+        }
+
+        private void DeleteMeta(string key)
+        {
+            WriteLock.Wait();
+            try
+            {
+                using var conn = Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "DELETE FROM meta WHERE key = $k;";
+                cmd.Parameters.AddWithValue("$k", key);
                 cmd.ExecuteNonQuery();
             }
             finally { WriteLock.Release(); }

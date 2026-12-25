@@ -68,6 +68,7 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
 
         private Task? writer;
         private Task? derived;
+        private Task? recentRows;
         private long nextId;
         private long enqueued;
         private long processed;
@@ -86,6 +87,8 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
             this.prices = prices ?? (() => null);
             Content = content;
             this.log = log ?? (_ => { });
+            Db.Recent.Log = this.log;
+            Db.Recent.Stopping = stop.Token;
             channel = Channel.CreateBounded<LlmCallRecord>(new BoundedChannelOptions(Math.Max(100, this.options.Capacity))
             {
                 SingleReader = true,
@@ -96,6 +99,10 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
         }
 
         public LlmTelemetryDb Db { get; }
+        /// <summary>When after the start the recent summary rows are read into memory, if no page asked for them sooner.</summary>
+        internal TimeSpan RecentLoadDelay { get; init; } = TimeSpan.FromMinutes(2);
+        /// <summary>When after the start missing indexes are built. KliveLLM waits until the other services have loaded.</summary>
+        internal TimeSpan IndexBuildDelay { get; init; } = TimeSpan.Zero;
         /// <summary>A router's billing as configured now; set by KliveLLM.</summary>
         public Func<string, LlmBilling?>? BillingOf { get; set; }
         public LlmRouterHealth Health { get; } = new();
@@ -132,25 +139,52 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
             try { fill = !Db.CheckRouterHours(); }
             catch (Exception ex) { log($"KliveLLM ledger: router_hours could not be checked ({ex.Message}); router uptime is read from the full hours."); }
             writer = Task.Run(WriteLoopAsync);
-            derived = Task.Run(() => BuildDerived(fill));
+            derived = Task.Run(() => BuildDerivedAsync(fill));
+            recentRows = Task.Run(KeepRecentRowsAsync);
+        }
+
+        /// <summary>Loads <see cref="LlmTelemetryDb.Recent"/> once the start is over, and every hour what is missing from it or a day old.</summary>
+        private async Task KeepRecentRowsAsync()
+        {
+            try
+            {
+                await Task.Delay(RecentLoadDelay, stop.Token).ConfigureAwait(false);
+                while (true)
+                {
+                    Db.Recent.LoadMissingOrOld(stop.Token);
+                    await Task.Delay(TimeSpan.FromHours(1), stop.Token).ConfigureAwait(false);
+                }
+            }
+            catch (Exception) when (stop.IsCancellationRequested) { }
+            catch (Exception ex) { log($"KliveLLM ledger: the recent rows are no longer refreshed in memory ({ex.Message})."); Db.Recent.Enabled = false; }
         }
 
         /// <summary>Builds what only makes reads faster, beside the running writer. Reads go the slower way until it
-        /// is there, and when it fails, until the next start.</summary>
-        private void BuildDerived(bool fillRouterHours)
+        /// is there, and when it fails, until a later start.</summary>
+        private async Task BuildDerivedAsync(bool fillRouterHours)
         {
-            try { if (fillRouterHours) Db.FillRouterHours(stop.Token); }
+            var took = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                if (fillRouterHours)
+                {
+                    Db.FillRouterHours(stop.Token);
+                    log($"KliveLLM ledger: router_hours was filled in {took.ElapsedMilliseconds:N0} ms.");
+                }
+            }
             catch (Exception) when (stop.IsCancellationRequested) { return; }
             catch (Exception ex) { log($"KliveLLM ledger: router_hours could not be filled ({ex.Message}); router uptime is read from the full hours."); }
             // Recording goes on meanwhile: calls queue in memory while a build holds the write lock. A stop interrupts it.
             try
             {
-                foreach (var (index, held, error) in Db.BuildCallIndexes(TimeSpan.FromSeconds(20), stop.Token))
+                var wait = IndexBuildDelay - took.Elapsed;
+                if (wait > TimeSpan.Zero) await Task.Delay(wait, stop.Token).ConfigureAwait(false);
+                foreach (var (index, held, error) in Db.BuildCallIndexes(TimeSpan.FromSeconds(20), stop.Token, skipFailed: true, log))
                     log(error == null ? $"KliveLLM ledger: {index} was built; writes waited {held.TotalMilliseconds:N0} ms."
-                        : $"KliveLLM ledger: {index} could not be built ({error}); writes waited {held.TotalMilliseconds:N0} ms, and the lists it is for walk the whole window until the next start.");
+                        : $"KliveLLM ledger: {index} could not be built ({error}); writes waited {held.TotalMilliseconds:N0} ms, and the lists it is for walk the whole window until a later start.");
             }
             catch (Exception) when (stop.IsCancellationRequested) { }
-            catch (Exception ex) { log($"KliveLLM ledger: the indexes for a lane's and the failed calls could not be built ({ex.Message}); those lists walk the whole window until the next start."); }
+            catch (Exception ex) { log($"KliveLLM ledger: the indexes for a lane's and the failed calls could not be built ({ex.Message}); those lists walk the whole window until a later start."); }
         }
 
         // ── the request path ──
@@ -515,7 +549,8 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
             long from = new DateTimeOffset(monthStart).ToUnixTimeMilliseconds();
             long today = LlmTiers.Align(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), LlmTier.D1);
             var book = prices();
-            foreach (var row in Db.ReadAggregates(LlmTier.D1, from, today + 86_400_000))
+            // Budgets decide whether calls run: only what is stored counts.
+            foreach (var row in Db.ReadAggregatesFromFile(LlmTier.D1, from, today + 86_400_000))
             {
                 // Billing is not a dimension; the router's current billing decides what its rows cost.
                 var billing = BillingOf?.Invoke(row.Router)
@@ -597,6 +632,10 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
             if (derived != null)
             {
                 try { await derived.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false); } catch { }
+            }
+            if (recentRows != null)
+            {
+                try { await recentRows.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false); } catch { }
             }
         }
 

@@ -20,6 +20,10 @@ public partial class KliveLLM
     /// <summary>Ask Omniscience's detective and value questions once more, with more room, when their answer was cut off.</summary>
     internal const string LongerSessionAnswersSwitch = "KliveLLM_LongerSessionAnswers";
 
+    /// <summary>Answer the page's reads of recent summary rows from memory (<see cref="Telemetry.LlmRecentAggregates"/>). Off, they
+    /// are read from the ledger's file. Looked at every minute.</summary>
+    internal const string RecentAggregatesSwitch = "KliveLLM_RecentAggregatesInMemory";
+
     private readonly ConcurrentDictionary<string, bool> lastReadSwitches = new(StringComparer.Ordinal);
 
     /// <summary>Test seam: answers for the switches instead of the settings service.</summary>
