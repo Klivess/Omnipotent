@@ -127,6 +127,8 @@ namespace Omnipotent.Klives_Management.General_Analytics
             {
                 try
                 {
+                    // Not awaited: the answer is in a later snapshot.
+                    _ = g.Master.RefreshIfOld(DateTime.UtcNow);
                     await req.ReturnResponse(JsonConvert.SerializeObject(g.fpstats));
                 }
                 catch (Exception ex)
