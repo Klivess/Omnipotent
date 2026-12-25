@@ -19,9 +19,9 @@ namespace Omnipotent.Services.OmniUpdater
     /// </summary>
     public class OmniUpdater : OmniService
     {
-        private const string GitHubOwner = "Klivess";
-        private const string GitHubRepo = "Omnipotent";
-        private const string Branch = "master";
+        internal const string GitHubOwner = "Klivess";
+        internal const string GitHubRepo = "Omnipotent";
+        internal const string Branch = "master";
         private const string PollIntervalSettingName = "OmniUpdaterPollIntervalSeconds";
         private const int DefaultPollIntervalSeconds = 15;
         private const int MinimumPollIntervalSeconds = 5;
