@@ -21,6 +21,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
     public static class LaunchSequence
     {
         private const string RatingStep = "maturity rating";
+        private const string PublicOnceRated = "; the game goes public by itself once it is rated";
 
         public static async Task<(LaunchResult Result, string Message)> RunAsync(StudioContext ctx, string gameId, CancellationToken ct)
         {
@@ -68,7 +69,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             {
                 Step(RatingStep);
                 await StorePageChoresAsync(ctx, gameId, ct);
-                if (await PlayerReach.RatingGateAsync(ctx, gameId, slot, ct) is string stillUnrated) return (LaunchResult.Waiting, stillUnrated);
+                if (await PlayerReach.RatingGateAsync(ctx, gameId, slot, ct) is string stillUnrated) return (LaunchResult.Waiting, stillUnrated + PublicOnceRated);
             }
 
             // 4. The final build and 5. the game running clean in Roblox's engine — before anything irreversible
@@ -168,7 +169,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             // 11. A maturity rating. Roblox lets nobody but the creator play an unrated experience, so going public
             // without one launches a game no player can open (the first launch did, and nothing noticed for four days).
             Step(RatingStep);
-            if (await PlayerReach.RatingGateAsync(ctx, gameId, slot, ct) is string unrated) return (LaunchResult.Waiting, unrated);
+            if (await PlayerReach.RatingGateAsync(ctx, gameId, slot, ct) is string unrated) return (LaunchResult.Waiting, unrated + PublicOnceRated);
 
             // 12. Publish and 13. go public — unless the owner held the launch while this step ran.
             Step("publish");

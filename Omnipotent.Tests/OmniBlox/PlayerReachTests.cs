@@ -170,6 +170,177 @@ namespace Omnipotent.Tests.OmniBlox
             Assert.DoesNotContain(Open(h), t => t.Kind == OwnerTaskKind.Questionnaire);
         }
 
+        // ─────────────── the studio gets the rating itself ───────────────
+
+        private static async Task<string> LaunchToTheRating(StudioHarness h)
+        {
+            await h.Harvester.RunOnceAsync(None);
+            PipelineEndToEndTests.ScriptResearch(h.Llm);
+            PipelineEndToEndTests.ScriptBuild(h);
+            PipelineEndToEndTests.ScriptReview(h.Llm);
+            await h.StepUntilAsync(() => h.Ctx.Store.Read(s => s.Games.Count) == 1 && h.OnlyGame().Stage == GameStage.Launch, 60);
+            h.Roblox.Maturity = "unrated";
+            PipelineEndToEndTests.ScriptMarketing(h.Llm);
+            await h.StepUntilAsync(() => h.OnlyGame().WaitingReason?.Contains("maturity rating") == true, 60);
+            return h.OnlyGame().GameId;
+        }
+
+        /// <summary>
+        /// The live bug (Dec 2026): the answers were with Roblox, which rates them in its own time, and the owner had a
+        /// task for 41 hours telling them to answer the questionnaire. There is nothing for the owner to do.
+        /// </summary>
+        [Fact]
+        public async Task WhileRobloxRatesTheAnswers_TheOwnerIsNotAsked_AndTheGameGoesPublicByItself()
+        {
+            using var h = new StudioHarness(session: true);
+            h.Roblox.PublishState = "pending";
+            string id = await LaunchToTheRating(h);
+            Assert.Contains("the studio sent Roblox the answers", h.Game(id).WaitingReason);
+            Assert.DoesNotContain(Open(h), t => t.Kind == OwnerTaskKind.Questionnaire);
+
+            // The task an older studio left closes at the next look.
+            h.Ctx.Store.Mutate(s => s.FileOwnerTask(OwnerTaskKind.Questionnaire, StorePageChores.QuestionnaireKey(id), "Answer the maturity questionnaire: nobody can play it until you do", "…", id, h.Now));
+            h.Now += Orchestrator.WaitRecheck;
+            for (int i = 0; i < 4; i++) await h.Orchestrator.StepAsync(None);
+            Assert.DoesNotContain(Open(h), t => t.Kind == OwnerTaskKind.Questionnaire);
+            Assert.Equal("pending", h.Game(id).Publish.Questionnaire!.RobloxState);
+            Assert.False(h.Game(id).Publish.IsPublic);
+            Assert.Single(h.Roblox.Published); // waited for, not sent again
+
+            h.Roblox.Rate();
+            h.Now += Orchestrator.WaitRecheck;
+            await h.StepUntilAsync(() => h.OnlyGame().Stage == GameStage.Live);
+            Assert.True(h.Game(id).Publish.IsPublic);
+        }
+
+        [Fact]
+        public async Task ARatingRobloxTellsOnlyTheOwnersSession_IsEnoughToGoPublic()
+        {
+            using var h = new StudioHarness(session: true);
+            h.Roblox.PublishState = "pending";
+            h.Roblox.ShowsRatingPublicly = false; // a private experience still reads as unrated signed out
+            string id = await LaunchToTheRating(h);
+            h.Roblox.Rate();
+            h.Now += Orchestrator.WaitRecheck;
+            await h.StepUntilAsync(() => h.OnlyGame().Stage == GameStage.Live);
+            Assert.True(h.Game(id).Publish.IsPublic);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)] // Roblox starts over on the refused request's own row
+        public async Task RefusedAnswers_AreAnsweredAgain_AndOnlyAfterThreeTimesIsTheOwnerAsked(bool reusesRow)
+        {
+            using var h = new StudioHarness(session: true);
+            string id = SeedPublicGame(h);
+            h.Roblox.Maturity = "unrated";
+            h.Roblox.Playability = PlayerReach.Unrated;
+            h.Roblox.ReusesPublishRow = reusesRow;
+            (h.Roblox.PublishState, h.Roblox.PublishError) = ("rejected", "Answers do not match the experience");
+
+            async Task Pass()
+            {
+                h.Now += StorePageChores.MaxRetry;
+                await PlayerReach.CheckAsync(h.Ctx, id, None);
+                await StorePageChores.SweepAsync(h.Ctx, None);
+            }
+            await Pass(); // answered and sent
+            Assert.Single(h.Roblox.Published);
+            for (int sent = 1; sent < StorePageChores.MaxRefusals; sent++)
+            {
+                await Pass(); // refused
+                Assert.DoesNotContain(Open(h), t => t.Kind == OwnerTaskKind.Questionnaire);
+                await Pass(); // sent again
+                Assert.Equal(sent + 1, h.Roblox.Published.Count);
+                Assert.Contains("do not match the experience", string.Join("\n", h.Llm.QuestionnairePrompts[^1]));
+            }
+            await Pass();
+            Assert.Contains("refused the answers 3 times", Assert.Single(Open(h), t => t.Kind == OwnerTaskKind.Questionnaire).Detail);
+            await Pass();
+            Assert.Equal(StorePageChores.MaxRefusals, h.Roblox.Published.Count); // and nothing more is sent by itself
+        }
+
+        [Fact]
+        public async Task AnswersRobloxNeverRecorded_AreSentAgain()
+        {
+            using var h = new StudioHarness(session: true);
+            string id = SeedPublicGame(h);
+            h.Roblox.Maturity = "unrated";
+            h.Roblox.Playability = PlayerReach.Unrated;
+            h.Roblox.PublishState = null;
+            await PlayerReach.CheckAsync(h.Ctx, id, None);
+            await StorePageChores.SweepAsync(h.Ctx, None);
+            Assert.Single(h.Roblox.Published);
+
+            h.Now += TimeSpan.FromMinutes(10); // it may still turn up
+            await StorePageChores.SweepAsync(h.Ctx, None);
+            Assert.True(h.Game(id).Publish.Questionnaire!.Published);
+
+            h.Roblox.PublishState = "assigned";
+            h.Now += StorePageChores.PublishGrace;
+            await StorePageChores.SweepAsync(h.Ctx, None);
+            Assert.False(h.Game(id).Publish.Questionnaire!.Published);
+            h.Now += StorePageChores.FirstRetry;
+            await StorePageChores.SweepAsync(h.Ctx, None);
+            Assert.Equal(2, h.Roblox.Published.Count);
+            Assert.DoesNotContain(Open(h), t => t.Kind == OwnerTaskKind.Questionnaire);
+        }
+
+        [Fact]
+        public async Task ARatingThatTakesAWeek_IsTheOwnersToLookAt_WithoutSayingTheyMustAnswer()
+        {
+            using var h = new StudioHarness(session: true);
+            string id = SeedPublicGame(h);
+            h.Roblox.Maturity = "unrated";
+            h.Roblox.PublishState = "pending";
+            await PlayerReach.CheckAsync(h.Ctx, id, None);
+            await StorePageChores.SweepAsync(h.Ctx, None);
+            Assert.DoesNotContain(Open(h), t => t.Kind == OwnerTaskKind.Questionnaire);
+
+            h.Now += StorePageChores.RatingOverdue;
+            await PlayerReach.CheckAsync(h.Ctx, id, None);
+            var task = Assert.Single(Open(h), t => t.Kind == OwnerTaskKind.Questionnaire);
+            Assert.StartsWith("Roblox has not rated", task.Title);
+            Assert.DoesNotContain("until this is answered", task.Detail);
+            Assert.Contains("Content ratings page", task.Detail);
+        }
+
+        // ─────────────── abandoned games ───────────────
+
+        /// <summary>Two games abandoned before abandoning closed their sign-offs left them in the inbox for seven weeks, with the studio off.</summary>
+        [Fact]
+        public async Task AbandonedGames_AskForNothing_EvenWithTheStudioOff()
+        {
+            using var h = new StudioHarness();
+            h.Ctx.Settings.Enabled = false;
+            h.Ctx.Store.Mutate(s =>
+            {
+                foreach (var (id, title, stage) in new[] { ("g-candy", "Candy Mountain Harvest", GameStage.Abandoned), ("g-build", "Lava Forest Obby", GameStage.Launch) })
+                {
+                    s.Games[id] = new GameDossier { GameId = id, WorkingTitle = title, Stage = stage, CreatedUtc = h.Now, UpdatedUtc = h.Now, StageEnteredUtc = h.Now };
+                    s.FileOwnerTask(OwnerTaskKind.BuildSignoff, Approvals.SignoffKey(id), $"Play and sign off \"{title}\" (r20)", "…", id, h.Now);
+                    s.FileOwnerTask(OwnerTaskKind.Questionnaire, StorePageChores.QuestionnaireKey(id), "Answer the maturity questionnaire", "…", id, h.Now);
+                    s.Studio.Chores[StorePageChores.IconKey(id)] = new ChoreState { Failures = 3 };
+                }
+                s.FileOwnerTask(OwnerTaskKind.Other, StorePageChores.RetireKey(5), "Take \"VIP\" off sale", "…", "g-candy", h.Now);
+                s.FileOwnerTask(OwnerTaskKind.ApiKey, "apikey", "Add a Roblox Open Cloud API key", "…", null, h.Now);
+            });
+
+            await new LiveWatch(h.Ctx).StepAsync(None);
+
+            // A product still on sale has to come off whatever became of its game; the rest of its tasks are gone.
+            Assert.Equal(StorePageChores.RetireKey(5), Assert.Single(Open(h), t => t.GameId == "g-candy").DedupeKey);
+            Assert.Equal(2, Open(h).Count(t => t.GameId == "g-build"));
+            Assert.Single(Open(h), t => t.GameId == null);
+            Assert.Equal(new[] { StorePageChores.IconKey("g-build") }, h.Ctx.Store.Read(s => s.Studio.Chores.Keys.ToArray()));
+
+            // Abandoning clears them at once, and a sign-off its tests were about to ask for is not asked.
+            Orchestrator.Abandon(h.Ctx, "g-build", "not fun");
+            Approvals.RequestSignoff(h.Ctx, "g-build");
+            Assert.DoesNotContain(Open(h), t => t.GameId == "g-build");
+            Assert.Null(h.Game("g-build").WaitingReason);
+        }
+
         [Fact]
         public async Task TheWatchRunsWithTheStudioSwitchedOff()
         {

@@ -157,7 +157,12 @@ namespace Omnipotent.Tests.OmniBlox
             Assert.Contains("publish.roblox.com", icon.Message);
             var thumbnail = await Assert.ThrowsAsync<RobloxSessionException>(() => session.UploadGameThumbnailAsync(1_000_000_001, new byte[] { 0x89, 0x50, 0x4E, 0x47 }, CancellationToken.None));
             Assert.Contains("/thumbnail/image", thumbnail.Message);
-            await Assert.ThrowsAsync<RobloxSessionException>(() => session.GetLatestQuestionnaireIdAsync(1_000_000_001, CancellationToken.None));
+            await Assert.ThrowsAsync<RobloxSessionException>(() => session.GetLatestQuestionnaireAsync(1_000_000_001, CancellationToken.None));
+            await Assert.ThrowsAsync<RobloxSessionException>(() => session.GetAdditionalQuestionnaireAsync(1_000_000_001, CancellationToken.None));
+            await Assert.ThrowsAsync<RobloxSessionException>(() => session.GetPublishStatusesAsync(1_000_000_001, CancellationToken.None));
+            await Assert.ThrowsAsync<RobloxSessionException>(() => session.DetailsCompleteAsync(1_000_000_001, CancellationToken.None));
+            await Assert.ThrowsAsync<RobloxSessionException>(() => session.GetGenreAsync(1_000_000_001, CancellationToken.None));
+            await Assert.ThrowsAsync<RobloxSessionException>(() => session.SetGenreAsync(1_000_000_001, "classic_obby", CancellationToken.None));
             await Assert.ThrowsAsync<RobloxSessionException>(() => session.GetSignedInUserAsync(CancellationToken.None));
         }
 

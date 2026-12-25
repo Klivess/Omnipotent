@@ -663,8 +663,22 @@ namespace Omnipotent.Services.OmniBlox.Core
         /// <summary>The game's content facts the answers were drawn from, by hash: new facts mean answering again.</summary>
         public string FactsHash { get; set; } = "";
         public List<string> QuestionnaireIds { get; set; } = new();
-        /// <summary>Published to Roblox: the experience carries the rating below.</summary>
+        /// <summary>Sent to Roblox to be rated. Roblox gives the rating afterwards (<see cref="RobloxState"/>): at once, or after a few days when a person reviews it.</summary>
         public bool Published { get; set; }
+        /// <summary>Roblox's word on the answers sent: pending, assigned (rated), failed, error or rejected; null while it has said nothing.</summary>
+        public string? RobloxState { get; set; }
+        /// <summary>When Roblox was last asked about the answers sent.</summary>
+        public DateTime? CheckedUtc { get; set; }
+        /// <summary>The newest publication Roblox had on record before this one, so an older refusal is not read as this one's.</summary>
+        public long StatusIdBefore { get; set; }
+        /// <summary>When the newest of those was last changed.</summary>
+        public DateTime? StatusUtcBefore { get; set; }
+        /// <summary>Why Roblox refused the answers before these; the next answering is told.</summary>
+        public string? RefusedReason { get; set; }
+        /// <summary>How many times Roblox has refused the answers for these facts.</summary>
+        public int Refusals { get; set; }
+        /// <summary>The studio's way of answering when this was written: one stopped under older rules is answered again.</summary>
+        public int Rules { get; set; }
         /// <summary>Why it was not published, when the studio left the decision to the owner.</summary>
         public string? StoppedReason { get; set; }
         /// <summary>Answered outside the studio (the owner, in the Creator Dashboard): the game went from unrated to rated without the studio answering.</summary>

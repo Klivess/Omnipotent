@@ -19,10 +19,10 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
     /// experience come off sale (API key), and the experience icon, store thumbnails and Roblox's maturity
     /// questionnaire are done with the owner's Roblox session (no API key can do them). Each runs at launch and again
     /// from housekeeping until it is done, waiting longer after each failure. The owner is asked only for what needs
-    /// a person: a session to act with (once), a session Roblox signed out, a questionnaire whose rating comes out
-    /// above what the game's content allows, or a chore Roblox keeps refusing for a day.
+    /// a person: a session to act with (once), a session Roblox signed out, a questionnaire Roblox would rate Restricted
+    /// or keeps refusing, or a chore Roblox keeps refusing for a day.
     /// </summary>
-    public static class StorePageChores
+    public static partial class StorePageChores
     {
         public static readonly TimeSpan FirstRetry = TimeSpan.FromMinutes(5);
         public static readonly TimeSpan MaxRetry = TimeSpan.FromHours(6);
@@ -30,11 +30,16 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         public static readonly TimeSpan EscalateAfter = TimeSpan.FromHours(24);
         public const string SessionKey = "roblox-session";
 
-        public static string IconKey(string gameId) => "icon:" + gameId;
-        public static string QuestionnaireKey(string gameId) => "questionnaire:" + gameId;
-        public static string RetireKey(long productId) => "retire:" + productId.ToString(CultureInfo.InvariantCulture);
-        private const string ProductsPrefix = "products:";
+        private const string IconPrefix = "icon:", QuestionnairePrefix = "questionnaire:", ProductsPrefix = "products:";
+        internal const string RetirePrefix = "retire:";
+        public static string IconKey(string gameId) => IconPrefix + gameId;
+        public static string QuestionnaireKey(string gameId) => QuestionnairePrefix + gameId;
+        public static string RetireKey(long productId) => RetirePrefix + productId.ToString(CultureInfo.InvariantCulture);
         public static string ProductsKey(string gameId) => ProductsPrefix + gameId;
+
+        /// <summary>The game a store-page chore is for; null for the ones that are not a game's own.</summary>
+        internal static string? GameOf(string key) =>
+            new[] { IconPrefix, QuestionnairePrefix, ProductsPrefix }.FirstOrDefault(p => key.StartsWith(p, StringComparison.Ordinal)) is { } prefix ? key[prefix.Length..] : null;
 
         internal const string SessionHint =
             "To have OmniBlox do this itself, now and for every later game, connect the Roblox account that owns the experiences once: OmniBlox dashboard → Roblox account → Connect, " +
@@ -65,8 +70,9 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 if (IconPending(ctx, ctx.Game(gameId)!)) await IconAsync(ctx, gameId, ct);
                 if (QuestionnairePending(ctx.Game(gameId)!))
                 {
-                    modelUp ??= (await ctx.Llm.CheckAvailableAsync(ct)).Ok;
-                    if (modelUp == true) await QuestionnaireAsync(ctx, gameId, ct);
+                    // Only answering takes the model; asking Roblox about answers already sent does not.
+                    if (CurrentAnswers(ctx.Game(gameId)!) is not { Published: true }) modelUp ??= (await ctx.Llm.CheckAvailableAsync(ct)).Ok;
+                    if (modelUp != false) await QuestionnaireAsync(ctx, gameId, ct);
                 }
             }
 
@@ -110,11 +116,11 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             var pending = ctx.Store.Read(s =>
             {
                 var keys = s.Studio.Chores.Keys.Concat(s.Studio.OwnerTasks.Where(t => t.Status == OwnerTaskStatus.Open).Select(t => t.DedupeKey))
-                    .Where(k => k.StartsWith("retire:", StringComparison.Ordinal)).Distinct().ToList();
+                    .Where(k => k.StartsWith(RetirePrefix, StringComparison.Ordinal)).Distinct().ToList();
                 var found = new List<(string Key, string? Game, ProductRecord? Product, long? Universe)>();
                 foreach (var key in keys)
                 {
-                    long id = long.TryParse(key["retire:".Length..], NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed) ? parsed : 0;
+                    long id = long.TryParse(key[RetirePrefix.Length..], NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed) ? parsed : 0;
                     var owner = s.Games.Values.FirstOrDefault(g => g.Products.Any(p => p.RobloxId == id) || g.DroppedProducts.Any(p => p.RobloxId == id));
                     var product = owner?.Products.FirstOrDefault(p => p.RobloxId == id) ?? owner?.DroppedProducts.First(p => p.RobloxId == id);
                     // The experience it sells in: its own game's, else the game that took the experience over (the task's).
@@ -338,228 +344,6 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             };
             ctx.Event(EventLevel.Success, "store.icon", $"Uploaded {uploaded} for \"{game.Store.Title}\" to experience {slot.UniverseId}; Roblox shows images once its moderation passes them.", gameId);
             return true;
-        }
-
-        // ─────────────── maturity questionnaire ───────────────
-
-        /// <summary>The content notes the rating rests on, by hash (the monetization line's prices change without changing the content).</summary>
-        internal static string NotesHash(IEnumerable<string> notes) =>
-            MaturityQuestionnaire.FactsHash(string.Join("\n", notes.Where(n => !n.StartsWith("Monetization:", StringComparison.Ordinal))));
-
-        internal static bool QuestionnairePending(GameDossier game)
-        {
-            if (game.Slot == null) return false;
-            string hash = NotesHash(ComplianceChecker.Check(game.Store, game.Products, game.Brief).QuestionnaireNotes);
-            // Answered for these facts: published, or stopped for the owner's decision.
-            return game.Publish.Questionnaire is not { } q || q.FactsHash != hash;
-        }
-
-        /// <summary>
-        /// Answers Roblox's Maturity &amp; Compliance questionnaire for the game and publishes the rating, through the
-        /// owner's session. Nothing is published when Roblox's preview rates the answers above what the game's
-        /// content allows; the owner gets the answers and the preview to decide. True when the rating is published.
-        /// </summary>
-        public static async Task<bool> QuestionnaireAsync(StudioContext ctx, string gameId, CancellationToken ct)
-        {
-            string key = QuestionnaireKey(gameId);
-            var game = ctx.Game(gameId)!;
-            if (game.Slot is not { } slot) return false;
-            var compliance = ComplianceChecker.Check(game.Store, game.Products, game.Brief);
-            string hash = NotesHash(compliance.QuestionnaireNotes);
-            if (game.Publish.Questionnaire is { } prior && prior.FactsHash == hash)
-            {
-                if (prior.Published) Succeeded(ctx, key);
-                return prior.Published;
-            }
-            string prepared = "Prepared honest answers:\n- " + string.Join("\n- ", compliance.QuestionnaireNotes);
-            string title = $"Answer the maturity questionnaire for \"{game.Store.Title}\"";
-
-            if (ctx.Session is not { HasSession: true } session)
-            {
-                FileQuestionnaireTask(ctx, game, "Roblox has no API key for the questionnaire; it needs a signed-in session.\n" + SessionHint);
-                return false;
-            }
-            if (!Due(ctx, key)) return false;
-
-            QuestionnaireRecord record;
-            try
-            {
-                record = await AnswerAsync(ctx, session, game, slot, compliance, ct);
-            }
-            catch (RobloxSessionException ex)
-            {
-                SessionRefused(ctx, ex);
-                return false;
-            }
-            catch (Exception ex) when (ex is QuestionnaireException or RobloxApiException or HttpRequestException or TimeoutException or Newtonsoft.Json.JsonException)
-            {
-                var state = Failed(ctx, key, ex.Message);
-                ctx.Event(EventLevel.Warning, "store.questionnaire", $"The maturity questionnaire is not done yet ({ex.Message}); retrying {RetryIn(state, ctx.Clock())}.", gameId);
-                if (Stuck(state, ctx.Clock()))
-                    ctx.Store.Mutate(s => s.FileOwnerTask(OwnerTaskKind.Questionnaire, key, title,
-                        $"{prepared}\n\nThe studio has not managed to submit it since {state.FirstFailureUtc:yyyy-MM-dd HH:mm} UTC: {ex.Message}\nIt keeps trying; you can also answer it in the Creator Dashboard for experience {slot.UniverseId}.", gameId, ctx.Clock()));
-                return false;
-            }
-
-            record.FactsHash = hash;
-            ctx.Update(gameId, g => g.Publish.Questionnaire = record);
-            Succeeded(ctx, SessionKey); // the session worked, whatever the answers came to
-            if (record.Published)
-            {
-                Succeeded(ctx, key);
-                ctx.Event(EventLevel.Success, "store.questionnaire", $"Answered Roblox's maturity questionnaire for \"{game.Store.Title}\": rated {record.AgeRating ?? "(no label)"}" + (record.MinimumAge is int age ? $" (ages {age}+)" : "") + ".", gameId);
-                return true;
-            }
-            // Roblox would rate it above what the content allows: the owner decides, with everything in hand.
-            ctx.Store.Mutate(s =>
-            {
-                if (s.Studio.Chores.Remove(key)) s.MarkStudio();
-                s.FileOwnerTask(OwnerTaskKind.Questionnaire, key, title,
-                    $"The studio answered the questionnaire but did not publish the rating: {record.StoppedReason}\n" +
-                    $"Its answers are saved in the Creator Dashboard for experience {slot.UniverseId}: check them there and submit, or change them.\n\n" +
-                    $"{prepared}\n\nAnswers given:\n- " + string.Join("\n- ", record.Answers.Take(60)), gameId, ctx.Clock());
-            });
-            ctx.Event(EventLevel.Warning, "store.questionnaire", $"Did not publish the questionnaire for \"{game.Store.Title}\": {record.StoppedReason}", gameId);
-            return false;
-        }
-
-        private static async Task<QuestionnaireRecord> AnswerAsync(StudioContext ctx, RobloxSessionClient session, GameDossier game, ExperienceSlot slot, ComplianceReport compliance, CancellationToken ct)
-        {
-            long universe = slot.UniverseId;
-            string mainId = await session.GetLatestQuestionnaireIdAsync(universe, ct);
-            var forms = new List<Questionnaire> { await session.GetQuestionnaireAsync(mainId, ct) };
-            if (await session.GetAdditionalQuestionnaireAsync(universe, ct) is { } additional && additional.Id != mainId) forms.Add(additional);
-
-            var answers = await PickAnswersAsync(ctx, session, game, compliance, forms, ct);
-            var record = new QuestionnaireRecord
-            {
-                Utc = ctx.Clock(),
-                QuestionnaireIds = forms.Select(f => f.Id).ToList(),
-                Answers = forms.SelectMany(f => answers[f.Id].Readable).ToList(),
-            };
-            int ceiling = MaturityQuestionnaire.AgeCeiling(compliance.QuestionnaireNotes);
-
-            // Roblox's rating for these answers, before anything is saved.
-            var preview = await session.PreviewAsync(universe, mainId, answers[mainId].Answers, ct);
-            if (Refusal(preview, ceiling) is string stop) return Stopped(record, preview, stop);
-
-            if (forms.Count == 1)
-            {
-                await session.SubmitSingleAsync(universe, mainId, answers[mainId].Answers, ct);
-            }
-            else
-            {
-                foreach (var form in forms)
-                {
-                    var check = await session.SubmitAsync(universe, form.Id, answers[form.Id].Answers, ct);
-                    if (!check.Valid)
-                        throw new QuestionnaireException($"Roblox refused the answers to {form.Id}: " + string.Join("; ", check.Failures.Select(f => $"{f.QuestionId}: {f.Reason}").DefaultIfEmpty("no reason given")));
-                }
-                // Together the questionnaires may rate higher than the first alone.
-                preview = await session.PreviewSubmittedAsync(universe, record.QuestionnaireIds, ct);
-                if (Refusal(preview, ceiling) is string stopAll) return Stopped(record, preview, stopAll);
-                await session.PublishAsync(universe, record.QuestionnaireIds, ct);
-            }
-            record.Published = true;
-            record.AgeRating = preview.AgeRating;
-            record.MinimumAge = preview.MinimumAge;
-            return record;
-        }
-
-        /// <summary>
-        /// The owner's task to answer the questionnaire in the Creator Dashboard, with the prepared answers. While Roblox
-        /// shows the experience unrated it says what that costs: nobody but the owner can play the game, which the old
-        /// task never said (the first launched game sat unplayable for four days behind a routine-looking task).
-        /// </summary>
-        internal static void FileQuestionnaireTask(StudioContext ctx, GameDossier game, string how)
-        {
-            var compliance = ComplianceChecker.Check(game.Store, game.Products, game.Brief);
-            string prepared = "Prepared honest answers:\n- " + string.Join("\n- ", compliance.QuestionnaireNotes);
-            bool unrated = PlayerReach.ShowsUnrated(game);
-            string title = unrated
-                ? $"Answer the maturity questionnaire: nobody can play \"{game.Store.Title}\" until you do"
-                : $"Answer the maturity questionnaire for \"{game.Store.Title}\"";
-            string stakes = unrated
-                ? $"Roblox shows experience {game.Slot?.UniverseId} as unrated, and it lets nobody but the creator play an unrated experience: the game gets no players at all until this is answered " +
-                  "(Creator Dashboard → the experience → Maturity & Compliance questionnaire). The studio sees the rating appear by itself and closes this task.\n\n"
-                : "";
-            ctx.Store.Mutate(s =>
-            {
-                var task = s.FileOwnerTask(OwnerTaskKind.Questionnaire, QuestionnaireKey(game.GameId), title, $"{stakes}{prepared}\n\n{how}", game.GameId, ctx.Clock());
-                if (task.Title != title)
-                {
-                    task.Title = title;
-                    s.MarkStudio();
-                }
-            });
-        }
-
-        private static QuestionnaireRecord Stopped(QuestionnaireRecord record, QuestionnairePreview preview, string reason)
-        {
-            record.StoppedReason = reason;
-            record.AgeRating = preview.AgeRating;
-            record.MinimumAge = preview.MinimumAge;
-            return record;
-        }
-
-        /// <summary>Why a previewed rating must not be published (null when it fits the game's content).</summary>
-        internal static string? Refusal(QuestionnairePreview preview, int ceiling)
-        {
-            if (preview.Error != null) return "Roblox's preview reported a problem: " + preview.Error;
-            if (preview.SubmitDisabled) return "Roblox's preview does not allow these answers to be submitted" + (preview.Warning != null ? ": " + preview.Warning : ".");
-            if (preview.MinimumAge is not int age) return "Roblox's preview gave no age rating for these answers, so the studio cannot check it against the game's content.";
-            if (age > ceiling)
-                return $"Roblox would rate the game {preview.AgeRating ?? "?"} (ages {age}+), above what its content allows ({(ceiling < 9 ? "all ages" : "9+ at most")}), so the answers say more than the game's content does.";
-            if (preview.RestrictedCountries.Count > 0)
-                return $"The answers would make the game unavailable in {string.Join(", ", preview.RestrictedCountries.Take(8))}{(preview.RestrictedCountries.Count > 8 ? "…" : "")}.";
-            return null;
-        }
-
-        /// <summary>The model maps the game's facts onto Roblox's questions; every shown question must be answered with its own options, and Roblox's own check must pass, or the model is told what to fix.</summary>
-        private static async Task<Dictionary<string, QuestionnaireResolution>> PickAnswersAsync(StudioContext ctx, RobloxSessionClient session, GameDossier game,
-            ComplianceReport compliance, List<Questionnaire> forms, CancellationToken ct)
-        {
-            string llmSession = "omniblox-questionnaire-" + game.GameId + "-" + Guid.NewGuid().ToString("N")[..6];
-            ctx.Llm.StartSession(llmSession, AgentPrompts.QuestionnaireAnswerer);
-            try
-            {
-                ctx.Llm.AppendUser(llmSession, "FACTS\n" + MaturityQuestionnaire.Facts(game, compliance) + "\n\n" +
-                    string.Join("\n\n", forms.Select(MaturityQuestionnaire.Render)) +
-                    $"\n\nAnswer every question shown in {(forms.Count == 1 ? "the questionnaire" : "both questionnaires")}.");
-                var picks = new Dictionary<string, ChosenAnswer>(StringComparer.Ordinal);
-                List<string> problems = new();
-                for (int round = 1; round <= 3; round++)
-                {
-                    var turn = await ctx.Llm.QueryAsync(llmSession, Array.Empty<ToolDefinition>(), new LlmCallOptions { MaxTokens = 8000, Thinking = "medium", WorkClass = AIRouterWorkClass.OneShot }, ct);
-                    ctx.AddUsage(game.GameId, new CycleReport { Turns = 1, PromptTokens = turn.PromptTokens, CachedTokens = turn.CachedTokens, CompletionTokens = turn.CompletionTokens });
-                    if (!turn.Success) throw new QuestionnaireException("the model call failed: " + turn.Error);
-                    // A correction may resend only the questions that change.
-                    foreach (var (id, pick) in MaturityQuestionnaire.ParseReply(turn.Text)) picks[id] = pick;
-
-                    var resolved = forms.ToDictionary(f => f.Id, f => MaturityQuestionnaire.Resolve(f, picks), StringComparer.Ordinal);
-                    problems = resolved.Values.SelectMany(r => r.Problems).ToList();
-                    if (problems.Count == 0 && resolved.Values.Any(r => r.Answers.Count == 0)) problems.Add("no answers were readable; reply with the JSON object only");
-                    if (problems.Count == 0)
-                    {
-                        foreach (var form in forms)
-                        {
-                            QuestionnaireCheck check;
-                            try { check = await session.ValidateAsync(form.Id, resolved[form.Id].Answers, ct); }
-                            catch (RobloxApiException ex) when (form.Id != forms[0].Id && (int)ex.Status is >= 400 and < 500) { continue; } // only the first questionnaire is checked this way; the second is checked when submitted
-                            if (!check.Valid)
-                                problems.AddRange(check.Failures.Count > 0 ? check.Failures.Select(f => $"Roblox refused the answer to {f.QuestionId}: {f.Reason}") : new[] { $"Roblox refused the answers to {form.Id} without saying why" });
-                        }
-                        if (problems.Count == 0) return resolved;
-                    }
-                    ctx.Llm.AppendUser(llmSession, "These answers cannot be submitted yet:\n- " + string.Join("\n- ", problems.Take(40)) +
-                        "\nReply with the corrected answers in the same JSON shape (you may send only the questions that change).");
-                }
-                throw new QuestionnaireException("the answers were still not complete after three tries: " + string.Join("; ", problems.Take(5)));
-            }
-            finally
-            {
-                ctx.Llm.EndSession(llmSession);
-            }
         }
 
         // ─────────────── the session ───────────────

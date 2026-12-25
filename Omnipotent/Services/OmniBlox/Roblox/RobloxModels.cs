@@ -288,6 +288,20 @@ namespace Omnipotent.Services.OmniBlox.Roblox
         public bool SubmitDisabled { get; set; }
     }
 
+    /// <summary>Where one published set of answers stands with Roblox (the rating is given afterwards, by the age-rating body and sometimes a person).</summary>
+    public sealed class QuestionnairePublishStatus
+    {
+        public const string Pending = "pending", Assigned = "assigned";
+
+        public long Id { get; set; }
+        /// <summary>pending, assigned (rated), or failed / error / rejected; lower case.</summary>
+        public string State { get; set; } = "";
+        public string? Error { get; set; }
+        /// <summary>When Roblox last changed it: a refused publication sent again may keep its id.</summary>
+        public DateTime? UpdatedUtc { get; set; }
+        public bool Refused => State is "failed" or "error" or "rejected";
+    }
+
     public sealed class QuestionnaireCheck
     {
         public bool Valid { get; set; }

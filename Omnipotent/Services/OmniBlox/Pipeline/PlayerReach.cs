@@ -115,10 +115,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 s.Touch(g, now);
             });
 
-            if (reach.Status == Unrated || string.Equals(reach.Maturity, "unrated", StringComparison.OrdinalIgnoreCase))
-                StorePageChores.FileQuestionnaireTask(ctx, ctx.Game(gameId)!, ctx.Session is { HasSession: true }
-                    ? "The studio answers it with your Roblox session; this task stays open until Roblox shows the rating."
-                    : "Roblox has no API key for the questionnaire; it needs a signed-in session.\n" + StorePageChores.SessionHint);
+            if (ShowsUnrated(ctx.Game(gameId)!)) StorePageChores.SettleQuestionnaireTask(ctx, gameId);
             if (alert)
                 await ctx.Alert($"Nobody can play \"{title}\": {Why(reach)}. https://www.roblox.com/games/{slot.PlaceId}");
             return reach;
@@ -127,7 +124,9 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         /// <summary>
         /// The launch's last check before a game goes public: Roblox must show a maturity rating, or the game would go
         /// public with nobody able to play it. Null when it may go public (rated, or Roblox could not be asked: the
-        /// watch catches it afterwards); otherwise why the launch waits. The questionnaire task says what is at stake.
+        /// watch catches it afterwards); otherwise why the launch waits. The owner is asked only when the studio cannot
+        /// get the rating itself. Roblox's word that the answers were rated counts too: what a signed-out visitor is
+        /// told of a private experience may trail behind it.
         /// </summary>
         public static async Task<string?> RatingGateAsync(StudioContext ctx, string gameId, ExperienceSlot slot, CancellationToken ct)
         {
@@ -152,10 +151,8 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 s.Touch(g, now);
             });
             if (rating.Rated) return null;
-            StorePageChores.FileQuestionnaireTask(ctx, ctx.Game(gameId)!, ctx.Session is { HasSession: true }
-                ? "The studio answered it with your Roblox session, but Roblox does not show the rating yet; this task closes when it does."
-                : "Roblox has no API key for the questionnaire; it needs a signed-in session.\n" + StorePageChores.SessionHint);
-            return "waiting for the maturity rating: Roblox lets nobody play an unrated experience, so the game goes public once its questionnaire is answered";
+            StorePageChores.SettleQuestionnaireTask(ctx, gameId);
+            return StorePageChores.RatedByRoblox(ctx.Game(gameId)!) ? null : StorePageChores.RatingWait(ctx, ctx.Game(gameId)!);
         }
 
         private static string Title(GameDossier game) => game.Store.Title.Length > 0 ? game.Store.Title : game.DisplayTitle;

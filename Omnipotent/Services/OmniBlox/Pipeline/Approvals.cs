@@ -60,10 +60,10 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 "Then Approve the build, or Request changes with what to fix (it goes to the builder as a direction and the game goes back to Build). Nothing is published or created on Roblox until the launch approval that follows.";
             ctx.Store.Mutate(s =>
             {
+                if (s.Game(gameId) is not { Stage: not GameStage.Abandoned } game) return; // abandoned while its tests ran
                 // A sign-off asked for an older revision is replaced by this one.
                 s.ResolveOwnerTasks(SignoffKey(gameId), now);
                 s.FileOwnerTask(OwnerTaskKind.BuildSignoff, SignoffKey(gameId), $"Play and sign off \"{g.DisplayTitle}\" (r{g.Build.Revision})", detail, gameId, now);
-                var game = s.Game(gameId)!;
                 game.WaitingReason = $"waiting for you to play r{g.Build.Revision} and sign it off";
                 s.Touch(game, now);
             });
@@ -82,8 +82,8 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                 "Maturity questionnaire answers prepared:\n- " + string.Join("\n- ", questionnaire);
             ctx.Store.Mutate(s =>
             {
+                if (s.Game(gameId) is not { Stage: not GameStage.Abandoned } game) return; // abandoned while it was launching
                 s.FileOwnerTask(OwnerTaskKind.LaunchApproval, LaunchKey(gameId), $"Approve the launch of \"{g.Store.Title}\"", detail, gameId, now, files);
-                var game = s.Game(gameId)!;
                 game.WaitingReason = "waiting for your launch approval";
                 s.Touch(game, now);
             });

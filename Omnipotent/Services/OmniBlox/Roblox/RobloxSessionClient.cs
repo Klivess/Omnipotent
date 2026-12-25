@@ -196,10 +196,12 @@ namespace Omnipotent.Services.OmniBlox.Roblox
 
         // ─────────────── Maturity & Compliance questionnaire ───────────────
 
-        public async Task<string> GetLatestQuestionnaireIdAsync(long universeId, CancellationToken ct)
+        /// <summary>The questionnaire Roblox asks this experience now; a legacy one has no second part.</summary>
+        public async Task<(string Id, bool Legacy)> GetLatestQuestionnaireAsync(long universeId, CancellationToken ct)
         {
             var r = await SendAsync("session", HttpMethod.Get, $"{Questionnaires}/v1/questionnaires/{universeId}/latest", null, ct);
-            return (string?)JObject.Parse(r.Body)["questionnaireId"] ?? throw new RobloxApiException("experience-questionnaire", r.Status, r.Body, "no questionnaire id");
+            var j = JObject.Parse(r.Body);
+            return ((string?)j["questionnaireId"] ?? throw new RobloxApiException("experience-questionnaire", r.Status, r.Body, "no questionnaire id"), (bool?)j["isLegacyQuestionnaire"] ?? false);
         }
 
         public async Task<Questionnaire> GetQuestionnaireAsync(string questionnaireId, CancellationToken ct)
@@ -208,18 +210,22 @@ namespace Omnipotent.Services.OmniBlox.Roblox
             return ParseQuestionnaire(JObject.Parse(r.Body)["questionnaire"] as JObject ?? throw new RobloxApiException("experience-questionnaire", r.Status, r.Body, "no questionnaire"));
         }
 
-        /// <summary>The second questionnaire the dashboard asks after the first; null when Roblox has none for this experience.</summary>
-        public async Task<Questionnaire?> GetAdditionalQuestionnaireAsync(long universeId, CancellationToken ct)
+        /// <summary>
+        /// The second questionnaire the dashboard asks after the first. Roblox opens it once the first part's answers are
+        /// in and answers 409 until then (<c>NotYet</c>); null without NotYet means it has none for this experience.
+        /// </summary>
+        public async Task<(Questionnaire? Form, bool NotYet)> GetAdditionalQuestionnaireAsync(long universeId, CancellationToken ct)
         {
+            string? id;
             try
             {
                 var r = await SendAsync("session", HttpMethod.Get, $"{Questionnaires}/v2/questionnaires/additional/universes/{universeId}", null, ct);
-                return JObject.Parse(r.Body)["questionnaire"] is JObject q && q.HasValues ? ParseQuestionnaire(q) : null;
+                id = (string?)(JObject.Parse(r.Body)["questionnaire"] as JObject)?["id"];
             }
-            catch (RobloxApiException ex) when (ex.IsNotFound)
-            {
-                return null;
-            }
+            catch (RobloxApiException ex) when (ex.IsNotFound) { return (null, false); }
+            catch (RobloxApiException ex) when (ex.Status == HttpStatusCode.Conflict) { return (null, true); }
+            // As the dashboard does: this route names the questionnaire, the questions are read by its id.
+            return string.IsNullOrEmpty(id) ? (null, true) : (await GetQuestionnaireAsync(id, ct), false);
         }
 
         public async Task<QuestionnaireCheck> ValidateAsync(string questionnaireId, IReadOnlyList<QuestionnaireAnswer> answers, CancellationToken ct)
@@ -265,6 +271,44 @@ namespace Omnipotent.Services.OmniBlox.Roblox
         public async Task PublishAsync(long universeId, IReadOnlyList<string> questionnaireIds, CancellationToken ct) =>
             await SendAsync("session", HttpMethod.Post, $"{Questionnaires}/v2/responses/publish",
                 () => Json(new JObject { ["universeId"] = universeId, ["questionnaireIds"] = new JArray(questionnaireIds) }), ct);
+
+        /// <summary>What became of the answers published for an experience (empty when nothing was).</summary>
+        public async Task<List<QuestionnairePublishStatus>> GetPublishStatusesAsync(long universeId, CancellationToken ct)
+        {
+            RobloxResponse r;
+            try { r = await SendAsync("session", HttpMethod.Get, $"{Questionnaires}/v1/responses/{universeId}/submissions/statuses", null, ct); }
+            catch (RobloxApiException ex) when (ex.IsNotFound) { return new(); }
+            return (JObject.Parse(r.Body)["statuses"] as JArray ?? new JArray()).OfType<JObject>().Select(s => new QuestionnairePublishStatus
+            {
+                Id = (long?)s["id"] ?? 0,
+                State = ((string?)s["externalState"] ?? "").ToLowerInvariant(),
+                UpdatedUtc = Time(s["updatedUtc"]) ?? Time(s["createdUtc"]),
+                Error = NullIfBlank(s["error"] is JValue e ? e.ToString(CultureInfo.InvariantCulture) : s["error"]?.ToString(Formatting.None)),
+            }).ToList();
+        }
+
+        private static DateTime? Time(JToken? t) =>
+            t is JValue { Type: JTokenType.Date } v ? v.Value<DateTime>().ToUniversalTime() :
+            DateTime.TryParse((string?)t, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal, out var parsed) ? parsed : null;
+
+        /// <summary>Whether the experience has the name, description and genre Roblox wants before it rates it; null when Roblox does not say.</summary>
+        public async Task<bool?> DetailsCompleteAsync(long universeId, CancellationToken ct)
+        {
+            var r = await SendAsync("session", HttpMethod.Get, $"{Questionnaires}/v1/metadata/{universeId}/status", null, ct);
+            return (string?)JObject.Parse(r.Body)["status"] switch { "Complete" => true, "Incomplete" => false, _ => null };
+        }
+
+        private const string Genres = "https://apis.roblox.com/experience-genre-api/v1/Creator/ExperienceGenre";
+
+        /// <summary>The experience's genre on Roblox; null when none was ever set.</summary>
+        public async Task<string?> GetGenreAsync(long universeId, CancellationToken ct)
+        {
+            var r = await SendAsync("session", HttpMethod.Get, $"{Genres}?universeId={universeId}&genreTaxonomyVersion=1", null, ct);
+            return (string?)JObject.Parse(r.Body)["genre"] is { Length: > 0 } genre && genre != "na" ? genre : null;
+        }
+
+        public async Task SetGenreAsync(long universeId, string genre, CancellationToken ct) =>
+            await SendAsync("session", HttpMethod.Post, Genres, () => Json(new JObject { ["universeId"] = universeId, ["genre"] = genre, ["genreTaxonomyVersion"] = 1 }), ct);
 
         private static StringContent Json(JObject body) => new(body.ToString(Formatting.None), Encoding.UTF8, "application/json");
 
@@ -332,13 +376,14 @@ namespace Omnipotent.Services.OmniBlox.Roblox
         {
             var age = j["ageRecommendationDetails"]?["summary"]?["ageRecommendation"];
             static string Text(JToken t) => t.Type == JTokenType.String ? (string)t! :
-                (string?)t["displayName"] ?? (string?)t["name"] ?? (string?)t["countryName"] ?? (string?)t["contentDescriptorType"] ?? t.ToString(Formatting.None);
+                (string?)t["displayName"] ?? (string?)t["displayCountryName"] ?? (string?)t["descriptor"]?["displayName"] ?? (string?)t["name"] ?? (string?)t["countryName"] ?? (string?)t["contentDescriptorType"] ?? t.ToString(Formatting.None);
             return new QuestionnairePreview
             {
                 AgeRating = (string?)age?["displayName"],
                 MinimumAge = age?["minimumAge"] is JToken min && min.Type is JTokenType.Integer or JTokenType.Float ? (int)min : int.TryParse((string?)age?["minimumAge"], NumberStyles.Integer, CultureInfo.InvariantCulture, out int m) ? m : null,
-                RestrictedCountries = (j["restrictedCountries"] as JArray ?? new JArray()).Select(Text).ToList(),
-                Descriptors = (j["contentDescriptorUsages"] as JArray ?? new JArray()).Select(Text).ToList(),
+                // Australia is listed for every experience its own ratings scheme has not rated yet; the dashboard leaves it out too.
+                RestrictedCountries = (j["restrictedCountries"] as JArray ?? new JArray()).Where(c => c is not JObject o || (string?)o["countryCode"] != "AU").Select(Text).ToList(),
+                Descriptors = (j["ageRecommendationDetails"]?["descriptorUsages"] as JArray ?? j["contentDescriptorUsages"] as JArray ?? new JArray()).Select(Text).ToList(),
                 Error = NullIfBlank((string?)j["userErrorMessage"]),
                 Warning = NullIfBlank((string?)j["userWarningMessage"]),
                 SubmitDisabled = (bool?)j["disableSubmitButton"] ?? false,

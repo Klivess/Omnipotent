@@ -195,7 +195,7 @@ namespace Omnipotent.Tests.OmniBlox
             Assert.Contains(record.Answers, a => a.Contains("violence") && a.Contains("→ No") && a.Contains("Violence: none"));
 
             // The model read the game's facts and the kit's.
-            string prompt = string.Join("\n", h.Llm.QuestionnairePrompts.Single());
+            string prompt = string.Join("\n", h.Llm.QuestionnairePrompts[^1]); // the second part is asked in the same conversation
             Assert.Contains("Violence: none.", prompt);
             Assert.Contains("only Roblox's standard text chat", prompt);
             Assert.Contains("q-violence-kind", prompt);
@@ -208,7 +208,7 @@ namespace Omnipotent.Tests.OmniBlox
             int requests = h.Roblox.Requests.Count;
             await StorePageChores.SweepAsync(h.Ctx, CancellationToken.None);
             Assert.Equal(requests, h.Roblox.Requests.Count);
-            Assert.Equal(1, h.Llm.QuestionnaireCalls);
+            Assert.Equal(2, h.Llm.QuestionnaireCalls); // one per part
         }
 
         [Fact]
@@ -360,38 +360,147 @@ namespace Omnipotent.Tests.OmniBlox
         }
 
         [Fact]
-        public async Task ARatingAboveWhatTheContentAllows_IsNotPublished_TheOwnerDecides()
+        public async Task AHigherRatingThanExpected_IsCheckedAgain_AndTheCorrectedAnswersAreSent()
         {
             using var h = new StudioHarness(session: true);
             string id = SeedLiveGame(h);
-            h.Roblox.PreviewMinimumAge = 13;
-            h.Roblox.PreviewRating = "Moderate";
+            h.Llm.QuestionnaireReplies.Clear();
+            h.Llm.QuestionnaireReplies.Add(HonestReply(violence: "o-violence-yes", kinds: new[] { "o-kind-mild" })); // more than the facts say
+            h.Llm.QuestionnaireReplies.Add(HonestReply(violence: "o-violence-yes", kinds: new[] { "o-kind-mild" }));
+            h.Llm.QuestionnaireReplies.Add("{\"answers\":[{\"question\":\"q-violence\",\"choose\":[\"o-violence-no\"]}]}");
+            (h.Roblox.PreviewMinimumAge, h.Roblox.PreviewRating) = (13, "Moderate");
+            h.Roblox.PreviewAfterRecheck = (0, "Minimal");
+
+            Assert.True(await StorePageChores.QuestionnaireAsync(h.Ctx, id, CancellationToken.None));
+
+            string asked = h.Llm.QuestionnairePrompts[^1].Last();
+            Assert.Contains("ages 13+", asked);
+            Assert.Contains("for: Violence", asked);
+            Assert.Contains("Never change an answer the facts support", asked);
+            // The first part went in again with the correction, the second with it, and only then were they published.
+            Assert.Equal(new[] { "main-1", "add-1", "main-1", "add-1" }, h.Roblox.Submissions.Select(x => x.QuestionnaireId));
+            Assert.Equal("\"o-violence-no\"", (string)h.Roblox.Submissions[2].Answers.Single(a => (string)a["questionId"]! == "q-violence")["value"]!);
+            Assert.Single(h.Roblox.Published);
+            Assert.Equal("Minimal", h.Game(id).Publish.Questionnaire!.AgeRating);
+            Assert.Empty(Open(h));
+        }
+
+        [Fact]
+        public async Task AHigherRatingTheModelStandsBy_IsSentAnyway_AndNobodyIsAsked()
+        {
+            using var h = new StudioHarness(session: true);
+            string id = SeedLiveGame(h);
+            (h.Roblox.PreviewMinimumAge, h.Roblox.PreviewRating) = (13, "Moderate");
+            h.Llm.QuestionnaireReplies.Add(h.Llm.QuestionnaireReplies[0]);
+            h.Llm.QuestionnaireReplies.Add("{ \"answers\": [] }"); // every answer stands
+
+            Assert.True(await StorePageChores.QuestionnaireAsync(h.Ctx, id, CancellationToken.None));
+
+            Assert.Equal(3, h.Llm.QuestionnaireCalls); // asked once more, not until it gives in
+            Assert.Equal(2, h.Roblox.Submissions.Count); // and nothing is sent again
+            Assert.Single(h.Roblox.Published);
+            Assert.Equal(("Moderate", 13), (h.Game(id).Publish.Questionnaire!.AgeRating, h.Game(id).Publish.Questionnaire!.MinimumAge));
+            Assert.Contains(h.Ctx.Store.Read(s => s.Events.ToList()), e => e.Kind == "store.questionnaire" && e.Level == EventLevel.Warning && e.Message.Contains("ages 13+"));
+            Assert.Empty(Open(h));
+        }
+
+        [Fact]
+        public async Task ARestrictedRating_IsNotSent_TheOwnerDecides_AndCanHandItBack()
+        {
+            using var h = new StudioHarness(session: true);
+            string id = SeedLiveGame(h);
+            (h.Roblox.PreviewMinimumAge, h.Roblox.PreviewRating) = (18, "Restricted");
 
             Assert.False(await StorePageChores.QuestionnaireAsync(h.Ctx, id, CancellationToken.None));
 
             Assert.Empty(h.Roblox.Published);
-            Assert.Empty(h.Roblox.Submissions); // stopped at the preview, before anything was saved
             var record = h.Game(id).Publish.Questionnaire!;
             Assert.False(record.Published);
-            Assert.Contains("ages 13+", record.StoppedReason);
+            Assert.Contains("ages 18+", record.StoppedReason);
             var task = Assert.Single(Open(h), t => t.Kind == OwnerTaskKind.Questionnaire);
-            Assert.Contains("did not publish", task.Detail);
+            Assert.Contains("did not get it rated", task.Detail);
             Assert.Contains("Answers given:", task.Detail);
 
             // Not retried for the same facts: the decision is the owner's.
+            int calls = h.Llm.QuestionnaireCalls;
             await StorePageChores.SweepAsync(h.Ctx, CancellationToken.None);
-            Assert.Equal(1, h.Llm.QuestionnaireCalls);
+            Assert.Equal(calls, h.Llm.QuestionnaireCalls);
+
+            // "Do it yourself": answered afresh.
+            (h.Roblox.PreviewMinimumAge, h.Roblox.PreviewRating) = (0, "Minimal");
+            StorePageChores.ReopenQuestionnaire(h.Ctx, id);
+            Assert.True(await StorePageChores.QuestionnaireAsync(h.Ctx, id, CancellationToken.None));
+            await StorePageChores.SweepAsync(h.Ctx, CancellationToken.None);
+            Assert.Empty(Open(h));
         }
+
+        [Fact]
+        public async Task WhatAnOlderStudioStoppedAt_IsAnsweredAgain_AndItsTaskCloses()
+        {
+            using var h = new StudioHarness(session: true);
+            string id = SeedLiveGame(h);
+            h.Ctx.Update(id, g => g.Publish.Questionnaire = new QuestionnaireRecord
+            {
+                Utc = h.Now.AddHours(-41),
+                FactsHash = StorePageChores.NotesHash(ComplianceChecker.Check(g.Store, g.Products, g.Brief).QuestionnaireNotes),
+                StoppedReason = "The answers would make the game unavailable in Australia.",
+            });
+            h.Ctx.Store.Mutate(s => s.FileOwnerTask(OwnerTaskKind.Questionnaire, StorePageChores.QuestionnaireKey(id), "Answer the maturity questionnaire", "The studio answered it…", id, h.Now));
+            h.Roblox.RestrictedCountries.Add(("AU", "Australia"));
+            h.Roblox.RestrictedCountries.Add(("KR", "Korea")); // some countries leaving it out is no reason to have no players anywhere
+
+            await StorePageChores.SweepAsync(h.Ctx, CancellationToken.None);
+
+            Assert.Single(h.Roblox.Published);
+            Assert.True(h.Game(id).Publish.Questionnaire!.Published);
+            Assert.Empty(Open(h));
+        }
+
+        [Fact]
+        public async Task TheSecondPart_OpensOnlyAfterTheFirstIsIn_AndIsWaitedFor()
+        {
+            StorePageChores.SecondPartWait = TimeSpan.FromMilliseconds(5);
+            using var h = new StudioHarness(session: true);
+            string id = SeedLiveGame(h);
+            h.Roblox.SecondPartLate = 2;
+            Assert.True(await StorePageChores.QuestionnaireAsync(h.Ctx, id, CancellationToken.None));
+            Assert.Equal(new[] { "main-1", "add-1" }, h.Roblox.Submissions.Select(x => x.QuestionnaireId));
+            Assert.Contains(h.Roblox.Requests, r => r.Url.EndsWith("/v1/questionnaires/add-1")); // the additional route names it, its questions are read by id
+        }
+
+        [Fact]
+        public async Task AnExperienceWithoutAGenre_GetsOneBeforeItsQuestionnaire()
+        {
+            using var h = new StudioHarness(session: true);
+            string id = SeedLiveGame(h);
+            h.Roblox.Genre = null;
+            Assert.True(await StorePageChores.QuestionnaireAsync(h.Ctx, id, CancellationToken.None));
+            Assert.Equal("classic_obby", h.Roblox.Genre);
+            Assert.Contains(h.Ctx.Store.Read(s => s.Events.ToList()), e => e.Kind == "store.genre" && e.Message.Contains("classic obby"));
+        }
+
+        [Theory]
+        [InlineData("Obby", "classic_obby")]
+        [InlineData("Simulator", "incremental_simulator")]
+        [InlineData("Collecting simulator", "incremental_simulator")]
+        [InlineData("Tycoon / Simulator", "tycoon")]
+        [InlineData("Tower Defense", "tower_defense")]
+        [InlineData("Survival horror", "escape")]
+        [InlineData("Something new", "other_party_and_casual")]
+        public void TheStudiosGenre_MapsOntoRobloxsList(string genre, string expected) =>
+            Assert.Equal(expected, RobloxGenre.For(new GameDossier { Store = new StorePage { Genre = genre } }));
 
         [Fact]
         public async Task MildViolence_MayRateNinePlus_ButNotThirteen()
         {
             Assert.Equal(8, MaturityQuestionnaire.AgeCeiling(new[] { "Violence: none.", "Fear: none." }));
             Assert.Equal(12, MaturityQuestionnaire.AgeCeiling(new[] { "Violence: mild, unrealistic (cartoon combat, no blood).", "Fear: none." }));
-            Assert.Null(StorePageChores.Refusal(new QuestionnairePreview { MinimumAge = 9, AgeRating = "Mild" }, 12));
-            Assert.NotNull(StorePageChores.Refusal(new QuestionnairePreview { MinimumAge = 9, AgeRating = "Mild" }, 8));
-            Assert.NotNull(StorePageChores.Refusal(new QuestionnairePreview { MinimumAge = null }, 8)); // no rating to check: not published
-            Assert.NotNull(StorePageChores.Refusal(new QuestionnairePreview { MinimumAge = 0, RestrictedCountries = { "Korea" } }, 8));
+            Assert.Null(StorePageChores.Concern(new QuestionnairePreview { MinimumAge = 9, AgeRating = "Mild" }, 12));
+            Assert.NotNull(StorePageChores.Concern(new QuestionnairePreview { MinimumAge = 9, AgeRating = "Mild" }, 8));
+            Assert.NotNull(StorePageChores.Concern(new QuestionnairePreview { MinimumAge = 13, AgeRating = "Moderate" }, 12));
+            Assert.NotNull(StorePageChores.Concern(new QuestionnairePreview { AgeRating = "Restricted" }, 12));
+            Assert.Null(StorePageChores.Concern(new QuestionnairePreview { MinimumAge = null }, 8)); // Roblox rates it afterwards; the preview need not say
+            Assert.Null(StorePageChores.Concern(new QuestionnairePreview { MinimumAge = 0, RestrictedCountries = { "Korea" } }, 8));
 
             // A sword-fighting game: the notes say mild violence, so the model is told so.
             using var h = new StudioHarness(session: true);
@@ -400,7 +509,7 @@ namespace Omnipotent.Tests.OmniBlox
             h.Roblox.PreviewMinimumAge = 9;
             h.Roblox.PreviewRating = "Mild";
             Assert.True(await StorePageChores.QuestionnaireAsync(h.Ctx, id, CancellationToken.None));
-            Assert.Contains("Violence: mild", string.Join("\n", h.Llm.QuestionnairePrompts.Single()));
+            Assert.Contains("Violence: mild", string.Join("\n", h.Llm.QuestionnairePrompts[0]));
             var main = h.Roblox.Submissions[0].Answers.ToDictionary(a => (string)a["questionId"]!, a => (string)a["value"]!);
             Assert.Equal("[\"o-kind-mild\"]", main["q-violence-kind"]);
         }
@@ -417,7 +526,7 @@ namespace Omnipotent.Tests.OmniBlox
 
             Assert.True(await StorePageChores.QuestionnaireAsync(h.Ctx, id, CancellationToken.None));
 
-            Assert.Equal(2, h.Llm.QuestionnaireCalls);
+            Assert.Equal(3, h.Llm.QuestionnaireCalls); // the first part, its correction, the second part
             string correction = h.Llm.QuestionnairePrompts[1].Last();
             Assert.Contains("q-violence-kind", correction);
             Assert.Contains("o-chat-maybe is not one of its options", correction);

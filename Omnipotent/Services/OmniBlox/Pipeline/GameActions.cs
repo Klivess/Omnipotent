@@ -219,8 +219,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             }
 
             if (await PlayerReach.RatingGateAsync(ctx, gameId, slot, ct) is { } unrated)
-                throw new GameActionRefused("Not made public: it has no maturity rating, and Roblox lets nobody play an unrated experience. " +
-                                            "Answer its questionnaire (connect your Roblox account and the studio does it), then try again.");
+                throw new GameActionRefused("Not made public: it has no maturity rating, and Roblox lets nobody play an unrated experience. It is " + unrated + ". Try again once it is rated.");
             // A game taken down earlier: its products go back on sale with it.
             bool wasTakenDown = game.Stage == GameStage.Sunset && game.SunsetReason?.StartsWith(TakenDown, StringComparison.Ordinal) == true;
             if (wasTakenDown)
@@ -497,7 +496,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         {
             if (reuploadIcon) ctx.Update(gameId, g => g.Publish.IconUploadedHash = null);
             StorePageChores.MakeDue(ctx, StorePageChores.IconKey(gameId));
-            StorePageChores.MakeDue(ctx, StorePageChores.QuestionnaireKey(gameId));
+            StorePageChores.ReopenQuestionnaire(ctx, gameId);
             bool session = ctx.Session is { HasSession: true };
             bool icon = await UnderChoreGateAsync(() => StorePageChores.IconAsync(ctx, gameId, ct), ct);
             bool rated = await UnderChoreGateAsync(() => StorePageChores.QuestionnaireAsync(ctx, gameId, ct), ct);
@@ -505,7 +504,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
             else
             {
                 step(icon ? "Icon uploaded." : "The icon did not go up yet; the studio keeps trying.");
-                step(rated ? "Maturity questionnaire answered." : "The maturity questionnaire is not done yet (see its task).");
+                step(rated ? "Maturity questionnaire answered." : "The maturity questionnaire did not go through yet; the studio keeps trying, and asks you only if it needs you.");
             }
         }
 
@@ -563,10 +562,10 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                             step("Uploaded.");
                             return "Uploaded the icon.";
                         }
-                        StorePageChores.MakeDue(ctx, StorePageChores.QuestionnaireKey(id));
+                        StorePageChores.ReopenQuestionnaire(ctx, id);
                         bool rated = await UnderChoreGateAsync(() => StorePageChores.QuestionnaireAsync(ctx, id, ct), ct);
                         if (!rated) throw new GameActionRefused("The questionnaire is not done (see the task for why).");
-                        step("Answered and published the rating.");
+                        step("Answered and sent to Roblox, which gives the rating.");
                         await ReachAsync(id, step, ct);
                         return "Answered the maturity questionnaire.";
                     });
@@ -583,7 +582,7 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
                         });
                     }
                     return "Making an experience on your account now.";
-                case OwnerTaskKind.Other when task.DedupeKey.StartsWith("retire:", StringComparison.Ordinal):
+                case OwnerTaskKind.Other when task.DedupeKey.StartsWith(StorePageChores.RetirePrefix, StringComparison.Ordinal):
                     StorePageChores.MakeDue(ctx, task.DedupeKey);
                     _ = Task.Run(async () =>
                     {

@@ -65,6 +65,27 @@ namespace Omnipotent.Services.OmniBlox.Core
             return task;
         }
 
+        /// <summary>
+        /// Closes everything an abandoned game still asks the owner for, and drops its store-page chores: there is nothing
+        /// to sign off, upload or answer for it any more (a revived game asks again). Its products still on sale are
+        /// the exception: those have to come off whatever became of the game. Returns how many tasks closed.
+        /// </summary>
+        public int DropAbandoned(DateTime nowUtc)
+        {
+            bool Abandoned(string? gameId) => gameId != null && Game(gameId) is { Stage: GameStage.Abandoned };
+            int closed = 0;
+            foreach (var t in Studio.OwnerTasks.Where(t => t.Status == OwnerTaskStatus.Open && Abandoned(t.GameId) && !t.DedupeKey.StartsWith(Pipeline.StorePageChores.RetirePrefix, StringComparison.Ordinal)))
+            {
+                t.Status = OwnerTaskStatus.Done;
+                t.ResolvedUtc = nowUtc;
+                closed++;
+            }
+            var chores = Studio.Chores.Keys.Where(k => Abandoned(Pipeline.StorePageChores.GameOf(k))).ToList();
+            foreach (var key in chores) Studio.Chores.Remove(key);
+            if (closed + chores.Count > 0) MarkStudio();
+            return closed;
+        }
+
         public void ResolveOwnerTasks(string dedupeKey, DateTime nowUtc)
         {
             foreach (var t in Studio.OwnerTasks.Where(t => t.Status == OwnerTaskStatus.Open && t.DedupeKey == dedupeKey))

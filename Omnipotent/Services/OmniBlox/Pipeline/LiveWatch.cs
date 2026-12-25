@@ -7,7 +7,9 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
     /// can join them (<see cref="PlayerReach"/>, every 30 minutes) and Roblox's analytics (every 12 hours). Switching
     /// the studio off stops work on games, not the dashboard's view of the ones players have: when it lived in the
     /// orchestrator's housekeeping, the live game's numbers froze the moment the studio was switched off (Oct 27 2026).
-    /// No model calls, no writes to Roblox.
+    /// No model calls, no writes to Roblox. It also clears what abandoned games still ask the owner for, so an inbox
+    /// does not depend on the studio being on: games abandoned before that was cleared at once (Nov 2026) left sign-offs
+    /// that waited for seven weeks.
     /// </summary>
     public sealed class LiveWatch
     {
@@ -24,6 +26,8 @@ namespace Omnipotent.Services.OmniBlox.Pipeline
         public async Task StepAsync(CancellationToken ct)
         {
             var now = ctx.Clock();
+            int closed = ctx.Store.Mutate(s => s.DropAbandoned(now));
+            if (closed > 0) ctx.Log($"[OmniBlox] closed {closed} owner task(s) of abandoned games.");
             var games = ctx.Store.Read(s => s.Games.Values
                 .Where(g => g.Stage is GameStage.Live or GameStage.Sunset && g.Slot != null)
                 .Select(g => (g.GameId, g.Publish.IsPublic)).ToList());

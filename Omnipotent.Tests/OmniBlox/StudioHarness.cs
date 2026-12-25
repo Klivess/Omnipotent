@@ -255,6 +255,32 @@ namespace Omnipotent.Tests.OmniBlox
         public bool HasAdditionalQuestionnaire { get; set; } = true;
         public List<(string QuestionnaireId, JArray Answers)> Submissions { get; } = new();
         public List<JArray> Published { get; } = new();
+        /// <summary>What Roblox says of answers published from now on: assigned rates the experience at once, pending leaves it unrated until <see cref="Rate"/>, rejected never rates it, null loses them.</summary>
+        public string? PublishState { get; set; } = "assigned";
+        public string? PublishError { get; set; }
+        /// <summary>The rating requests on record (id, state, error, last change), newest first.</summary>
+        public List<(long Id, string State, string? Error, DateTime Updated)> PublishStatuses { get; } = new();
+        /// <summary>A refused request sent again takes over its old row instead of adding one.</summary>
+        public bool ReusesPublishRow { get; set; }
+        /// <summary>Whether Roblox tells signed-out visitors the rating it assigned (it need not for a private experience).</summary>
+        public bool ShowsRatingPublicly { get; set; } = true;
+        /// <summary>Set once when the second part opens a few looks after the first is in.</summary>
+        public int SecondPartLate { get; set; }
+        /// <summary>The experience's genre on Roblox (null: none set, so its details are incomplete).</summary>
+        public string? Genre { get; set; } = "classic_obby";
+        /// <summary>Countries Roblox's preview lists the experience as unavailable in (code, name).</summary>
+        public List<(string Code, string Name)> RestrictedCountries { get; } = new();
+        /// <summary>The preview after the first look (the model corrected its answers); null keeps the same one.</summary>
+        public (int Age, string Rating)? PreviewAfterRecheck { get; set; }
+        public int Previews { get; private set; }
+
+        /// <summary>Roblox finishes the newest rating request.</summary>
+        public void Rate(string state = "assigned", string? error = null)
+        {
+            var row = PublishStatuses[0];
+            PublishStatuses[0] = (row.Id, state, error, row.Updated.AddMinutes(1));
+            if (state == "assigned" && ShowsRatingPublicly) Maturity = PreviewRating.ToLowerInvariant();
+        }
         /// <summary>Create Experience calls that got past the session and CSRF checks (made or refused).</summary>
         public int CreateCalls { get; private set; }
         /// <summary>Answer Create Experience with a 500.</summary>
@@ -419,8 +445,25 @@ namespace Omnipotent.Tests.OmniBlox
             const string Q = "/experience-questionnaire";
             if (path.StartsWith(Q + "/v1/questionnaires/") && path.EndsWith("/latest")) return Rotating(Json(new { questionnaireId = "main-1", isOverEighteenQuestionnaire = false }));
             if (path == Q + "/v1/questionnaires/main-1") return Rotating(Json(new JObject { ["questionnaire"] = MainQuestionnaire(), ["localeCode"] = "en_us" }));
+            if (path == Q + "/v1/questionnaires/add-1") return Rotating(Json(new JObject { ["questionnaire"] = AdditionalQuestionnaire(), ["localeCode"] = "en_us" }));
             if (path.StartsWith(Q + "/v2/questionnaires/additional/universes/"))
-                return HasAdditionalQuestionnaire ? Rotating(Json(new JObject { ["questionnaire"] = AdditionalQuestionnaire() })) : new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("{}") };
+            {
+                if (!HasAdditionalQuestionnaire) return new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("{}") };
+                // Opens only once the first part's answers are in, and then names the questionnaire without its questions.
+                bool mainIn;
+                lock (Submissions) mainIn = Submissions.Any(x => x.QuestionnaireId == "main-1");
+                if (!mainIn || SecondPartLate-- > 0) return new HttpResponseMessage(HttpStatusCode.Conflict) { Content = new StringContent("{\"errors\":[{\"code\":9,\"message\":\"No submission for the main questionnaire\"}]}", Encoding.UTF8, "application/json") };
+                return Rotating(Json(new { questionnaire = new { id = "add-1" } }));
+            }
+            if (path.StartsWith(Q + "/v1/metadata/")) return Json(new { status = Genre == null ? "Incomplete" : "Complete" });
+            if (path.StartsWith("/experience-genre-api/"))
+            {
+                if (request.Method == HttpMethod.Post) Genre = (string?)JObject.Parse(body)["genre"];
+                return Json(new { genre = Genre });
+            }
+            if (path.StartsWith(Q + "/v1/responses/") && path.EndsWith("/submissions/statuses"))
+                return PublishStatuses.Count == 0 ? new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("{}") }
+                    : Json(new { statuses = PublishStatuses.Select(x => new { id = x.Id, externalState = char.ToUpperInvariant(x.State[0]) + x.State[1..], error = x.Error, createdUtc = x.Updated, updatedUtc = x.Updated }), hasMore = false });
             var j = body.Length > 0 && body.TrimStart().StartsWith("{") ? JObject.Parse(body) : new JObject();
             var answers = j["response"]?["answers"] as JArray ?? new JArray();
             string qid = (string?)j["questionnaireId"] ?? "";
@@ -429,8 +472,16 @@ namespace Omnipotent.Tests.OmniBlox
                 var failures = Failures(qid, answers);
                 return Json(new { isValid = failures.Count == 0, failures });
             }
-            var preview = new { ageRecommendationDetails = new { summary = new { ageRecommendation = new { displayName = PreviewRating, minimumAge = PreviewMinimumAge } }, descriptorUsages = Array.Empty<object>() }, restrictedCountries = Array.Empty<object>(), contentDescriptorUsages = Array.Empty<object>() };
-            if (path == Q + "/v1/responses/preview" || path == Q + "/v2/responses/preview") return Json(preview);
+            if (path == Q + "/v1/responses/preview" || path == Q + "/v2/responses/preview")
+            {
+                if (Previews++ > 0 && PreviewAfterRecheck is { } corrected) (PreviewMinimumAge, PreviewRating) = corrected;
+                return Json(new
+                {
+                    ageRecommendationDetails = new { summary = new { ageRecommendation = new { displayName = PreviewRating, minimumAge = PreviewMinimumAge } }, descriptorUsages = PreviewMinimumAge > 8 ? new object[] { new { descriptor = new { displayName = "Violence" } } } : Array.Empty<object>() },
+                    restrictedCountries = RestrictedCountries.Select(c => new { countryCode = c.Code, displayCountryName = c.Name }),
+                    contentDescriptorUsages = Array.Empty<object>(),
+                });
+            }
             if (path.StartsWith(Q + "/v2/responses/") && path.EndsWith("/submissions") || path.StartsWith(Q + "/v1/responses/") && path.EndsWith("/submissions"))
             {
                 var failures = Failures(qid, answers);
@@ -440,7 +491,11 @@ namespace Omnipotent.Tests.OmniBlox
             if (path == Q + "/v2/responses/publish")
             {
                 lock (Published) Published.Add((JArray)j["questionnaireIds"]!);
-                Maturity = PreviewRating.ToLowerInvariant();
+                if (PublishState is not { } state) return Json(new { });
+                var now = PublishStatuses.Count == 0 ? new DateTime(2026, 10, 1, 0, 0, 0, DateTimeKind.Utc) : PublishStatuses.Max(x => x.Updated).AddHours(1);
+                if (ReusesPublishRow && PublishStatuses.Count > 0) PublishStatuses[0] = (PublishStatuses[0].Id, state, PublishError, now);
+                else PublishStatuses.Insert(0, (PublishStatuses.Count + 1, state, PublishError, now));
+                if (state == "assigned" && ShowsRatingPublicly) Maturity = PreviewRating.ToLowerInvariant();
                 return Json(new { });
             }
             return null;
@@ -468,7 +523,7 @@ namespace Omnipotent.Tests.OmniBlox
                 if (key == "unknown-key") return new HttpResponseMessage(HttpStatusCode.Unauthorized) { Content = new StringContent("{\"errors\":[{\"code\":0,\"message\":\"Invalid API Key\"}]}", Encoding.UTF8, "application/json") };
                 return Json(new { name = "OmniBlox key", authorizedUserId = KeyOwner, scopes = new[] { new { name = "universe-places", operations = new[] { "write" } }, new { name = "game-pass", operations = new[] { "read", "write" } } }, enabled = KeyEnabled, expired = false, expirationTimeUtc = "2027-10-20T00:00:00Z" });
             }
-            if (uri.Host is "users.roblox.com" or "publish.roblox.com" or "develop.roblox.com" || path.StartsWith("/experience-questionnaire/") || path == "/universes/v1/universes/create")
+            if (uri.Host is "users.roblox.com" or "publish.roblox.com" or "develop.roblox.com" || path.StartsWith("/experience-questionnaire/") || path.StartsWith("/experience-genre-api/") || path == "/universes/v1/universes/create")
                 return Session(request, path, body) ?? new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("{\"error\":\"fake: no session route for " + path + "\"}", Encoding.UTF8, "application/json") };
             if (path.StartsWith("/cloud/v2/universes/") && path.Split('/', ':') is { Length: > 4 } segments && long.TryParse(segments[4], out long target) && KeyUnreachable.Contains(target))
                 return new HttpResponseMessage(HttpStatusCode.Forbidden) { Content = new StringContent("{\"code\":\"PERMISSION_DENIED\",\"message\":\"Insufficient scope.\"}", Encoding.UTF8, "application/json") };
