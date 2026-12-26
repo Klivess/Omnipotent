@@ -1612,9 +1612,8 @@ namespace Omnipotent.Services.Demiurge
                 try
                 {
                     var body = ParseBody(req);
-                    string? id = (string?)body?["containerID"];
                     string action = (string?)body?["action"] ?? "";
-                    var record = parent.Desktops?.Registry.All().LastOrDefault(r => r.ContainerID == id && !r.Lost);
+                    var record = FindComputer(parent.Desktops?.Registry, (string?)body?["containerID"]);
                     if (record == null)
                     {
                         await req.ReturnResponse("Computer not found.", code: HttpStatusCode.NotFound);
@@ -1633,13 +1632,11 @@ namespace Omnipotent.Services.Demiurge
             {
                 try
                 {
-                    if (!RequireSteward(req, out var steward)) return;
-                    string? id = (string?)ParseBody(req)?["containerID"];
-                    var record = parent.Desktops?.Registry.ForSteward(steward!.StewardID)
-                        .FirstOrDefault(r => r.ContainerID == id && !r.Lost);
+                    // Not asked for by Steward: KliveAgent's computer is on the page too, and it belongs to none.
+                    var record = FindComputer(parent.Desktops?.Registry, (string?)ParseBody(req)?["containerID"]);
                     if (record == null)
                     {
-                        await req.ReturnResponse("Computer not found in this Steward.", code: HttpStatusCode.NotFound);
+                        await req.ReturnResponse("Computer not found.", code: HttpStatusCode.NotFound);
                         return;
                     }
                     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(90));
@@ -2220,6 +2217,10 @@ namespace Omnipotent.Services.Demiurge
             byte[] b = SHA256.HashData(Encoding.UTF8.GetBytes(expected));
             return CryptographicOperations.FixedTimeEquals(a, b);
         }
+
+        /// <summary>A computer that still exists, whoever it belongs to: a Steward or KliveAgent.</summary>
+        internal static Containers.DesktopContainerRecord? FindComputer(Containers.ContainerRegistry? registry, string? containerID) =>
+            registry?.All().LastOrDefault(r => r.ContainerID == containerID && !r.Lost);
 
         private bool RequireSteward(Services.KliveAPI.KliveAPI.UserRequest req, out Steward? steward)
         {
