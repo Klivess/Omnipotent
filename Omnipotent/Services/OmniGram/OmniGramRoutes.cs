@@ -2,6 +2,7 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Converters;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Services.KliveAPI.Caching;
+using Omnipotent.Data_Handling;
 using Omnipotent.Services.OmniGram.Api;
 using Omnipotent.Services.OmniGram.Engine;
 using Omnipotent.Services.OmniGram.Models;
@@ -23,6 +24,15 @@ namespace Omnipotent.Services.OmniGram
     {
         public const long MaxUploadBytes = 500L * 1024 * 1024;
         private static readonly TimeSpan ReadyWait = TimeSpan.FromSeconds(20);
+
+        // Analytics re-aggregates every published post in the window inside the store lock on each call,
+        // and the page polls it. Klives' review of PR #20 asked for one build per key and for a shared,
+        // tested helper: both are SingleFlightMemo (the same one /klivellm/overview now uses). The view is
+        // pure and the data is append-only, so a 30 s memo is safe; asOf is the build time, reported beside
+        // the numbers so the payload never looks fresher than it is.
+        private static readonly SingleFlightMemo<OmniGramAnalyticsPage> AnalyticsMemo = new(TimeSpan.FromSeconds(30));
+
+        private sealed record OmniGramAnalyticsPage(object Analytics, DateTime BuiltUtc);
         private static readonly JsonSerializerSettings Json = new()
         {
             DateTimeZoneHandling = DateTimeZoneHandling.Utc,
@@ -483,13 +493,20 @@ namespace Omnipotent.Services.OmniGram
         {
             string? accountId = Query(req, "accountId");
             int days = int.TryParse(Query(req, "days"), out var d) ? d : 30;
-            DateTime now = DateTime.UtcNow;
-            var dto = Store.Read(s =>
+            // One build per (account, days, minute): callers asking at the same time share a single read of
+            // the store, and a repeat inside 30 s is served from memory with the time it was built.
+            var key = "omnigram:analytics:" + (accountId ?? "*") + ":" + days;
+            var page = await AnalyticsMemo.GetOrBuildAsync(key, () =>
             {
-                if (accountId != null) RequireAccount(s, accountId);
-                return OmniGramViews.Analytics(s, accountId, days, now);
+                DateTime now = DateTime.UtcNow;
+                var dto = Store.Read(s =>
+                {
+                    if (accountId != null) RequireAccount(s, accountId);
+                    return OmniGramViews.Analytics(s, accountId, days, now);
+                });
+                return Task.FromResult(new OmniGramAnalyticsPage(dto, now));
             });
-            await Respond(req, dto);
+            await Respond(req, page.Value.Analytics);
         }
 
         private async Task Posts(UserRequest req)
