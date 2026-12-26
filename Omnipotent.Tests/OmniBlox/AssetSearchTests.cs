@@ -190,6 +190,76 @@ namespace Omnipotent.Tests.OmniBlox
             AssertSame();
         }
 
+        /// <summary>
+        /// A write between two steps of a search, taken into memory by another search before the first goes on. The first
+        /// must answer from one moment: every row it returns passes its own filter, and it equals the database's answer
+        /// from before the write or after it.
+        /// </summary>
+        [Theory]
+        [InlineData("marks", false)]
+        [InlineData("marks", true)]
+        [InlineData("matching", false)]
+        [InlineData("matching", true)]
+        public void AWriteInTheMiddleOfASearch_IsAllInItOrNotAtAll(string step, bool alreadyWaiting)
+        {
+            var r = new Random(11);
+            Fill(300, r);
+            library.LoadSearch();
+            var q = new AssetSearchQuery { Text = "ship flower box", Limit = 50 };
+            string Ids(IEnumerable<AssetRecord> found) => string.Join(" ", found.Select(a => $"{a.AssetId}/{a.Status}/{a.Placeable}/{a.TimesUsed}/{a.Label?.Quality}"));
+            string FromDatabase() { library.SearchLoaded = false; try { return Ids(library.Search(q)); } finally { library.SearchLoaded = true; } }
+            for (int round = 0; round < 8; round++)
+            {
+                library.Search(q);
+                if (alreadyWaiting) library.RecordUse(library.Search(q)[3].AssetId, "g", null);
+                string before = FromDatabase(), after = "";
+                var shown = library.Search(q).Select(a => a.AssetId).ToList();
+                bool done = false;
+                library.DuringSearch = at =>
+                {
+                    if (at != step || done) return;
+                    done = true;
+                    Task.Run(() =>
+                    {
+                        library.MarkRejected(shown[0], "no");                                                       // drops out
+                        library.SaveLabel(shown[^1], new AssetLabel { What = "ship flower box", Quality = 10 }, DateTime.UtcNow, 1); // rises
+                        for (int i = 0; i < 5; i++) library.RecordUse(shown[1], "g", null);                          // sinks
+                        after = FromDatabase();
+                        library.Search(q); // takes the changes into memory
+                    }).Wait();
+                };
+                var during = library.Search(q);
+                library.DuringSearch = null;
+                Assert.True(done);
+                Assert.NotEqual(before, after);
+                Assert.All(during, a => Assert.True(a.Placeable && a.Status is AssetStatus.Analyzed or AssetStatus.Labeled, $"{a.AssetId} is {a.Status}"));
+                Assert.Equal(step == "marks" ? after : before, Ids(during));
+                Assert.Equal(after, Ids(library.Search(q)));
+            }
+        }
+
+        [Fact]
+        public void AModelWithTwoTexts_KeepsTheDatabaseSearch_AndItsNextLabelLeavesOne()
+        {
+            var r = new Random(12);
+            Fill(50, r);
+            using (var conn = new SqliteConnection($"Data Source={Path.Combine(dir.Path, "library.db")}"))
+            {
+                conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "INSERT INTO assets_fts(asset_id, name, what, body) VALUES (7919, 'old', 'old', 'old')";
+                cmd.ExecuteNonQuery();
+            }
+            // As after a restart: nobody has noted where this library's texts are.
+            using var again = new AssetLibrary(dir.Path);
+            again.Open();
+            Assert.Contains("two rows", again.LoadSearch());
+            Assert.False(again.SearchLoaded);
+            again.SaveLabel(7919, Label(r), DateTime.UtcNow, 1);
+            AssertOneTextEach();
+            Assert.Contains("50 models", again.LoadSearch());
+        }
+
         // ── cost ──
 
         [StructLayout(LayoutKind.Sequential)]

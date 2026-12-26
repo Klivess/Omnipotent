@@ -23,6 +23,8 @@ namespace Omnipotent.Services.OmniBlox.Assets
         private readonly ConcurrentDictionary<long, RankRow> ranks = new();
         // Changed since ranks was read: the model, and which change it was.
         private readonly ConcurrentDictionary<long, long> changed = new();
+        // The last change of every model changed since the start: what a search must read again if it came while it ran.
+        private readonly ConcurrentDictionary<long, long> lastChange = new();
         // Where a model's text is in assets_fts, and whose text a row is. Written inside the writer's transaction, so an
         // entry can be ahead of the database, or wrong after a rollback: IndexText checks the first before using it, and a
         // row that is committed always had its owner noted by the insert that made it.
@@ -37,13 +39,18 @@ namespace Omnipotent.Services.OmniBlox.Assets
         internal bool SearchLoaded { get => searchLoaded; set => searchLoaded = value; }
         /// <summary>Changed models the memory has not taken in yet.</summary>
         internal int SearchChangesWaiting => changed.Count;
+        /// <summary>Called where a write could come between a search's steps: "marks", then "matching" (tests write there).</summary>
+        internal Action<string>? DuringSearch { get; set; }
 
         private void WatchWrites(SqliteConnection conn)
         {
             writeWatcher = (_, _, _, table, rowid) =>
             {
                 if (table != "assets") return;
-                changed[rowid] = Interlocked.Increment(ref changeCount);
+                long change = Volatile.Read(ref changeCount) + 1; // one connection, one writer at a time
+                lastChange[rowid] = change;
+                changed[rowid] = change;
+                Volatile.Write(ref changeCount, change); // last: who reads this number finds the marks up to it
                 if (searchLoaded) RefreshSoon();
             };
             SQLitePCL.raw.sqlite3_update_hook(conn.Handle, writeWatcher, null);
@@ -56,7 +63,7 @@ namespace Omnipotent.Services.OmniBlox.Assets
             bool oneRowEach = Read(conn =>
             {
                 using var tx = conn.BeginTransaction(deferred: true);
-                var seen = new HashSet<long>();
+                var rowOf = new Dictionary<long, long>();
                 using (var cmd = conn.CreateCommand())
                 {
                     cmd.Transaction = tx;
@@ -66,11 +73,14 @@ namespace Omnipotent.Services.OmniBlox.Assets
                     {
                         if (IsClosing) return false;
                         long row = r.GetInt64(0), asset = r.GetInt64(1);
-                        if (!seen.Add(asset)) return false;
-                        // What a writer noted meanwhile is newer.
-                        textOwner.TryAdd(row, asset);
-                        textRowOf.TryAdd(asset, row);
+                        if (!rowOf.TryAdd(asset, row)) return false; // nothing noted: a new label then deletes both by model id
                     }
+                }
+                foreach (var (asset, row) in rowOf)
+                {
+                    // What a writer noted meanwhile is newer.
+                    textOwner.TryAdd(row, asset);
+                    textRowOf.TryAdd(asset, row);
                 }
                 using (var cmd = conn.CreateCommand())
                 {
@@ -121,11 +131,12 @@ namespace Omnipotent.Services.OmniBlox.Assets
         /// </summary>
         private Dictionary<long, RankRow?> TakeInChanges(SqliteConnection conn, SqliteTransaction tx)
         {
-            if (changed.IsEmpty) return new();
+            if (changed.IsEmpty) { DuringSearch?.Invoke("marks"); return new(); }
             bool committed = Monitor.TryEnter(sync);
             KeyValuePair<long, long>[] marks;
             try { marks = changed.ToArray(); }
             finally { if (committed) Monitor.Exit(sync); }
+            DuringSearch?.Invoke("marks");
             var rows = ReadRanks(conn, tx, marks.Select(m => m.Key));
             if (committed)
                 lock (ranks)
@@ -166,21 +177,33 @@ namespace Omnipotent.Services.OmniBlox.Assets
         /// <summary>The models whose text matches, with their rank and what decides whether they count.</summary>
         private List<(long Asset, double Rank, RankRow Row)> Matches(SqliteConnection conn, SqliteTransaction tx, string match)
         {
+            long before = Volatile.Read(ref changeCount);
             var fresh = TakeInChanges(conn, tx);
-            var found = new List<(long, double, RankRow)>();
-            using var cmd = conn.CreateCommand();
-            cmd.Transaction = tx;
-            // The text index's own rank, as in Search: inside its ORDER BY sum, "rank" is this column, not the weighted value of that name.
-            cmd.CommandText = "SELECT rowid, rank FROM assets_fts WHERE assets_fts MATCH $match";
-            cmd.Parameters.AddWithValue("$match", match);
-            using var r = cmd.ExecuteReader();
-            while (r.Read())
+            var found = new List<(long Asset, double Rank, RankRow? Row)>();
+            using (var cmd = conn.CreateCommand())
             {
-                if (!textOwner.TryGetValue(r.GetInt64(0), out long asset)) throw new InvalidOperationException("A text row of the asset library has no model.");
-                if (!fresh.TryGetValue(asset, out var row)) ranks.TryGetValue(asset, out row);
-                if (row != null) found.Add((asset, r.GetDouble(1), row));
+                cmd.Transaction = tx;
+                // The text index's own rank, as in Search: inside its ORDER BY sum, "rank" is this column, not the weighted value of that name.
+                cmd.CommandText = "SELECT rowid, rank FROM assets_fts WHERE assets_fts MATCH $match";
+                cmd.Parameters.AddWithValue("$match", match);
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
+                {
+                    if (found.Count == 0) DuringSearch?.Invoke("matching");
+                    if (!textOwner.TryGetValue(r.GetInt64(0), out long asset)) throw new InvalidOperationException("A text row of the asset library has no model.");
+                    if (!fresh.TryGetValue(asset, out var row)) ranks.TryGetValue(asset, out row);
+                    found.Add((asset, r.GetDouble(1), row));
+                }
             }
-            return found;
+            // Written to while this ran: `ranks` may be ahead of this transaction for those models, or behind it. It decides.
+            if (Volatile.Read(ref changeCount) != before)
+            {
+                var matched = found.Select(m => m.Asset).ToHashSet();
+                var asHere = ReadRanks(conn, tx, lastChange.Where(c => c.Value > before && matched.Contains(c.Key)).Select(c => c.Key).ToList());
+                for (int i = 0; i < found.Count; i++)
+                    if (asHere.TryGetValue(found[i].Asset, out var row)) found[i] = (found[i].Asset, found[i].Rank, row);
+            }
+            return found.Where(m => m.Row != null).Select(m => (m.Asset, m.Rank, m.Row!)).ToList();
         }
 
         // SQLite's LIKE has wildcards and folds only ASCII letters: such a style is left to it.
