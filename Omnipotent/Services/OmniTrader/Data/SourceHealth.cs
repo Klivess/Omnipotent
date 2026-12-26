@@ -103,6 +103,9 @@ namespace Omnipotent.Services.OmniTrader.Data
     {
         private readonly ConcurrentDictionary<string, Lazy<Task<TResult>>> inflight = new(StringComparer.Ordinal);
 
+        /// <summary>True while the key has a call in flight.</summary>
+        public bool IsRunning(string key) => inflight.ContainsKey(key);
+
         public async Task<TResult> RunAsync(string key, Func<Task<TResult>> work)
         {
             var lazy = inflight.GetOrAdd(key, _ => new Lazy<Task<TResult>>(work, LazyThreadSafetyMode.ExecutionAndPublication));
@@ -114,35 +117,80 @@ namespace Omnipotent.Services.OmniTrader.Data
     /// <summary>Small in-memory TTL cache for data-hub responses.</summary>
     public sealed class TtlCache
     {
-        private readonly ConcurrentDictionary<string, (DateTime ExpiresUtc, object Value)> entries = new(StringComparer.Ordinal);
+        private readonly ConcurrentDictionary<string, (DateTime ExpiresUtc, DateTime StoredUtc, object Value)> entries = new(StringComparer.Ordinal);
         private readonly SingleFlight<object?> flights = new();
         private readonly int maxEntries;
 
         public TtlCache(int maxEntries = 5000) { this.maxEntries = maxEntries; }
 
+        /// <summary>One answer of a shared build and whether it may be stored.</summary>
+        private sealed class Built<T> where T : class
+        {
+            public T? Value { get; init; }
+            public bool Store { get; init; }
+        }
+
         public async Task<T?> GetOrAddAsync<T>(string key, TimeSpan ttl, Func<Task<T?>> factory) where T : class
         {
+            var built = await GetOrAddAsync(key, ttl, async () => (await factory(), true));
+            return built;
+        }
+
+        /// <summary>
+        /// As <see cref="GetOrAddAsync{T}(string, TimeSpan, Func{Task{T?}})"/>, but the build says whether
+        /// its answer may be stored, and that decision travels with the one shared build: every caller
+        /// waiting on it gets the same answer and the same decision. A build that was cut short still
+        /// answers the callers that waited for it and leaves the last good value in place, so a partial
+        /// answer never replaces a complete one.
+        /// </summary>
+        public async Task<T?> GetOrAddAsync<T>(string key, TimeSpan ttl, Func<Task<(T? Value, bool Store)>> factory) where T : class
+        {
             if (entries.TryGetValue(key, out var hit) && hit.ExpiresUtc > DateTime.UtcNow) return (T)hit.Value;
-            var value = await flights.RunAsync(key, async () => (object?)await factory());
-            if (value != null)
+            var value = await flights.RunAsync(key, async () =>
             {
-                if (entries.Count >= maxEntries) Evict();
-                entries[key] = (DateTime.UtcNow + ttl, value);
+                var (fresh, store) = await factory();
+                return (object?)new Built<T> { Value = fresh, Store = store };
+            });
+            if (value is Built<T> built)
+            {
+                if (built.Value is T fresh)
+                {
+                    if (built.Store)
+                    {
+                        if (entries.Count >= maxEntries) Evict();
+                        var now = DateTime.UtcNow;
+                        entries[key] = (now + ttl, now, fresh);
+                    }
+                    return fresh;
+                }
             }
-            else if (hit.Value is T stale)
+            if (hit.Value is T stale)
             {
                 // A failed refresh keeps serving the last good value rather than nothing.
                 return stale;
             }
-            return (T?)value;
+            return null;
         }
 
         public bool TryGetStale<T>(string key, out T? value) where T : class
+            => TryGetStale<T>(key, out value, out _);
+
+        /// <summary>The last good value for a key whatever its TTL, and how long ago it was stored.</summary>
+        public bool TryGetStale<T>(string key, out T? value, out TimeSpan age) where T : class
         {
-            if (entries.TryGetValue(key, out var hit) && hit.Value is T t) { value = t; return true; }
+            if (entries.TryGetValue(key, out var hit) && hit.Value is T t)
+            {
+                value = t;
+                age = DateTime.UtcNow - hit.StoredUtc;
+                return true;
+            }
             value = null;
+            age = TimeSpan.Zero;
             return false;
         }
+
+        /// <summary>True while a build for this key is in flight (one shared call however many askers).</summary>
+        public bool IsBuilding(string key) => flights.IsRunning(key);
 
         public void Invalidate(string prefix)
         {
