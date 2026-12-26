@@ -342,8 +342,20 @@ namespace Omnipotent.Services.OmniTrader.Data
 
         // ── composites ────────────────────────────────────────────────────────────
 
+        // The whole monitor fan-out (Yahoo/Binance/FRED/...) is bounded: a source that stops answering
+        // used to hold every caller on it (573 s measured cold with one feed black-holing), because
+        // Task.WhenAll waits for every section and none of them had a deadline of their own. A linked
+        // timeout cancels the stragglers and the sections that did not finish report it as an error,
+        // which is exactly what a section already does for any other failure.
+        internal static readonly TimeSpan MonitorDeadline = TimeSpan.FromSeconds(45);
+
         public Task<MarketMonitor?> GetMonitorAsync(CancellationToken ct = default)
-            => Cached("monitor", TimeSpan.FromSeconds(20), async () => (MarketMonitor?)await BuildMonitorAsync(ct));
+            => Cached("monitor", TimeSpan.FromSeconds(20), async () =>
+            {
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                limit.CancelAfter(MonitorDeadline);
+                return (MarketMonitor?)await BuildMonitorAsync(limit.Token);
+            });
 
         private async Task<MarketMonitor> BuildMonitorAsync(CancellationToken ct)
         {
