@@ -185,7 +185,7 @@ namespace Omnipotent.Services.OmniTrader.Api
         /// <summary>The Alpha Lab header: settings, schedule stamps, counts, recent runs and the leaderboard.</summary>
         // The Alpha Lab page reads the overview every 30 s; it parsed 200 full candidate documents each time
         // for a synthesis count and the top ten (p95 22.8 s, max 98 s over 243 reads in 30 days).
-        private static (AlphaLab Lab, long Version, List<AlphaCandidate> Top)? overviewTop;
+        private static (AlphaLab Lab, long Version, object Page)? overviewPage;
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Version, List<object> Rows)> candidateRows = new();
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Version, object Page)> paperPages = new();
 
@@ -225,16 +225,17 @@ namespace Omnipotent.Services.OmniTrader.Api
 
         internal static async Task<object> AlphaOverviewAsync(AlphaLab lab)
         {
-            long version = lab.CandidatesVersion;
-            List<AlphaCandidate> top;
-            if (overviewTop is { } memo && ReferenceEquals(memo.Lab, lab) && memo.Version == version) top = memo.Top;
-            else
-            {
-                top = await lab.ListCandidatesAsync(null, null, 200);
-                overviewTop = (lab, version, top);
-            }
+            // The page is only as fresh as its slowest query: two COUNT passes over papers and
+            // ideas plus the 15-run listing cost tens of seconds over 1.6k papers, while nothing
+            // here changes except on ingest (every 6 h) or an analysis write. Memoise the WHOLE
+            // payload keyed by the store versions - the same pattern as the papers page - so warm
+            // calls serve instantly instead of re-running every query.
+            long version = lab.CandidatesVersion + lab.PapersVersion * 1000003 + lab.RunsVersion;
+            if (overviewPage is { } memo && ReferenceEquals(memo.Lab, lab) && memo.Version == version)
+                return memo.Page;
+            var top = await lab.ListCandidatesAsync(null, null, 200);
             static DateTime? Stamp(DateTime t) => t == default || t == DateTime.MinValue ? null : t;
-            return new
+            var page = new
             {
                 lab.Settings,
                 lab.AgentBusy,
@@ -248,6 +249,8 @@ namespace Omnipotent.Services.OmniTrader.Api
                 Runs = (await lab.ListRunsAsync(null, 15)).Select(RunRow),
                 Leaders = top.Where(c => c.Score.HasValue).OrderByDescending(c => c.Score).Take(10).Select(CandidateRow)
             };
+            overviewPage = (lab, version, page);
+            return page;
         }
 
         /// <summary>A paper with the ideas recorded from it and every candidate that draws on it.</summary>

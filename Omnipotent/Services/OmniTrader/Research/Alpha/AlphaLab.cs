@@ -740,6 +740,9 @@ namespace Omnipotent.Services.OmniTrader.Research.Alpha
         /// <summary>Changes whenever any candidate is written: readers can keep what they read until it moves.</summary>
         public long CandidatesVersion => candidates.Version;
 
+        /// <summary>Changes whenever any run is written (ingest, dispatch, evaluation), so overview pages can key on it.</summary>
+        public long RunsVersion => runs.Version;
+
         public Task<AlphaCandidate?> GetCandidateAsync(string id, CancellationToken ct = default) => candidates.GetAsync(id, ct);
 
         /// <summary>Candidates by score. With a paper, every candidate that draws on it — syntheses included.</summary>
