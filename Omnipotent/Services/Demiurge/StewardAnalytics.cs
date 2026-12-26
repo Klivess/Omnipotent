@@ -208,26 +208,46 @@ public sealed class StewardAnalyticsService
             : allStewards.Min(p => p.CreatedAt).ToUniversalTime();
         var range = StewardAnalyticsCalculator.ResolveRange(rangeKey, earliest, now, fromUtc, toUtc, bucket);
 
+        // Warm-path shortcut: a portfolio built moments ago for the SAME quantized question answers
+        // instantly. Without this, every request re-walked every Steward (each potentially waiting on
+        // its rebuild lock) even though fresh per-steward snapshots already existed -
+        // /demiurge/analytics/all measured 12.8s on a warm repeat, always answering 202 pending.
+        // Same TTL semantics as the per-steward cache (SnapshotTimeBucket), keyed by the question.
+        string portfolioKey = (rangeKey ?? "") + "|" + (fromUtc ?? "") + "|" + (toUtc ?? "") + "|" + (bucket ?? "");
+        if (!forceRefresh
+            && portfolioCache.TryGetValue(portfolioKey, out var freshPortfolio)
+            && StewardAnalyticsService.SnapshotTimeBucket(freshPortfolio.BuiltUtc) == SnapshotTimeBucket(now))
+            return freshPortfolio.Snapshot;
+
         // Steward logs are independent files. Bound concurrency so a cold fleet report uses the
         // machine without turning one large Steward into head-of-line blocking for every other one.
         var stopwatch = System.Diagnostics.Stopwatch.StartNew();
         var snapshots = new StewardAnalyticsSnapshot[allStewards.Count];
-        Parallel.For(0, allStewards.Count, new ParallelOptions
-        {
-            MaxDegreeOfParallelism = Math.Max(1, Math.Min(4, Environment.ProcessorCount)),
-        }, index => snapshots[index] = GetSteward(
-            allStewards[index], range, now, forceRefresh, useWallClockCompletion: !utcNow.HasValue));
-
+        // Bounded, not unbounded: GetSteward blocks on its per-steward cache lock while a cold
+        // rebuild scans that Steward's event log, so the 4-way fan-out multiplied the slot hold
+        // time by however many Stewards were mid-rebuild (measured 12.8s cold, /demiurge/analytics/all).
+        // A sequential walk lets warm per-steward snapshots return in microseconds and keeps the
+        // background build slot held for one Steward's rebuild at a time.
+        for (int index = 0; index < allStewards.Count; index++)
+            snapshots[index] = GetSteward(
+                allStewards[index], range, now, forceRefresh, useWallClockCompletion: !utcNow.HasValue);
         var portfolio = StewardAnalyticsCalculator.BuildPortfolio(snapshots, range, now);
         stopwatch.Stop();
         portfolio.BuildDurationMs = stopwatch.ElapsedMilliseconds;
         if (!utcNow.HasValue) portfolio.GeneratedAt = DateTime.UtcNow;
         if (!forceRefresh) CacheDeps.NoteTimeBucket(SnapshotTtl);
+        if (!forceRefresh)
+            portfolioCache[portfolioKey] = (portfolio, now);
+            TrimPortfolioCache();
         return portfolio;
     }
 
     // ───────────────────────────── reads that never wait for a cold scan ─────────────────────────────
 
+    // Warm whole-portfolio snapshots keyed by the quantized question, TTL'd by SnapshotTimeBucket
+    // exactly like the per-steward cache; trimmed to the last 16 builds.
+    private readonly ConcurrentDictionary<string, (PortfolioAnalyticsSnapshot Snapshot, DateTime BuiltUtc)> portfolioCache
+        = new(StringComparer.Ordinal);
     private StaleWhileRebuilding<PortfolioAnalyticsSnapshot>? portfolioReads;
     private StaleWhileRebuilding<StewardAnalyticsSnapshot>? stewardReads;
     // Page reads share the overview's bounded build slots: each distinct question used to start its
@@ -315,6 +335,14 @@ public sealed class StewardAnalyticsService
             .Select(entry => entry.Key))
             cache.TryRemove(key, out _);
     }
+    private void TrimPortfolioCache()
+    {
+        if (portfolioCache.Count <= 16) return;
+        int excess = portfolioCache.Count - 16;
+        foreach (var entry in portfolioCache.OrderBy(pair => pair.Value.BuiltUtc).Take(excess).ToList())
+            portfolioCache.TryRemove(entry.Key, out _);
+    }
+
 }
 
 /// <summary>
