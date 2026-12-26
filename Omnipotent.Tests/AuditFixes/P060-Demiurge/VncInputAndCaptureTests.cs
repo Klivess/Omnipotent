@@ -159,7 +159,7 @@ namespace Omnipotent.Tests.AuditFixes.P060_Demiurge
             public Task MouseUpAsync(int x, int y, int button = 1, CancellationToken ct = default) => Task.CompletedTask;
             public Task ClickAsync(int x, int y, int button = 1, int clicks = 1, CancellationToken ct = default) => Task.CompletedTask;
             public Task DragAsync(int fromX, int fromY, int toX, int toY, int button = 1, CancellationToken ct = default) => Task.CompletedTask;
-            public Task ScrollAsync(int x, int y, int dy, int dx, CancellationToken ct = default) => Task.CompletedTask;
+            public Task ScrollAsync(int x, int y, int dy, int dx, CancellationToken ct = default, int notchDelayMs = 25) => Task.CompletedTask;
             public Task TypeTextAsync(string text, int charDelayMs = 18, CancellationToken ct = default) { Texts.Add(text); return Task.CompletedTask; }
             public Task TypeCharAsync(char c, int holdMs = 45, CancellationToken ct = default) { Chars.Add(c); return Task.CompletedTask; }
             public Task KeyChordAsync(string chord, int holdMs = 55, int repeats = 1, CancellationToken ct = default) => Task.CompletedTask;

@@ -1,3 +1,49 @@
+# Agent computers: remote control without the delay — 25 December 2026
+
+## What was failing
+
+- **Every mouse movement queued for the computer again.** Each event took the action gate for itself, so while an agent was
+  working Klives got one event in between two of its actions. What waited longer than 15 seconds was thrown away.
+- **Every change sent the whole screen**, about 590 KB for a pointer that moved, and nothing limited how many pictures were on
+  their way. On a line slower than that they queued in the network, and he saw his own mouse seconds late.
+- **Events came in faster than they were played.** A scroll step took 25 ms and a key press 55 ms, while a held key repeats
+  every 30 ms, so the screen went on for over a second after he had let go.
+- **Scrolling froze for one to three seconds.** The server took only uncompressed pictures from x11vnc, 8 MB for each step of a
+  page that scrolls. x11vnc's settings for slow lines also held pictures back while a wheel turned.
+- **After a computer restarted, input went to the old connection**, and the other computers' live pictures kept coming
+  behind the control window.
+
+## What it does now
+
+- **The computer is his while he uses it** (`RemoteControlSession`, `DesktopTurns`) and for 8 seconds after his last event, or 60
+  while he holds a button down. An agent's wait ends at once, its typing within 2 seconds, and an action that only looks
+  does not hold him up. If he does have to wait, the page says so. What he did more than 5 seconds before his turn is dropped.
+- **Movements and scroll steps that pile up are joined** into one, and clicks and keys keep their order.
+- **Only what changed is sent** (`ScreenStream`, `VncFrameEncoder.Changed`): up to four parts, 1 KB for a pointer. The page answers
+  each picture, and nothing new is sent while two or more are on their way. On a slow line large pictures come rougher first and get sharp
+  in strips once that part is still.
+- **Pictures from x11vnc are compressed without loss** (Hextile, `RfbReader`), about a quarter of the bytes. x11vnc's
+  settings for slow lines are off; a computer gets that part the next time it wakes or restarts.
+- **Other computers' live pictures rest** while the control window is open.
+
+`answers=1` in the stream's address turns the parts on, so an older website gets whole pictures as before. The full effect needs
+both the server and the website.
+
+## Checked on 25 December 2026 (Klives' PC, not the server)
+
+`RemoteControlMeasurement` (`DEMIURGE_MEASURE_CONTROL=1`), one real computer and the same page before and after:
+
+| | Before | After |
+|---|---|---|
+| Click until it is seen | 141 ms, worst 414 | 61 ms, worst 174 |
+| The same while its agent works | 1,568 ms, worst 2,941 | 57 ms, worst 106 |
+| The same at 10 Mbit/s, 20 ms away | 843 ms, worst 2,292 | 107 ms, worst 136 |
+| Pointer behind the mouse | 123 ms, 5 pictures a second | 49 ms, 30 pictures a second |
+| The same at 10 Mbit/s, 20 ms away | 1,468 ms, 2.5 pictures a second | 112 ms, 22 pictures a second |
+| Longest freeze while scrolling | up to 2.7 s | 0.5 s |
+
+The server's own share, a busy disk or a slow upload, was not measured.
+
 # Agent computers: a dead browser starts again, and agents restart their own — 24 December 2026
 
 ## What was failing

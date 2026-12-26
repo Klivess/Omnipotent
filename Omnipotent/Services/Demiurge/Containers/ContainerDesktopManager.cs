@@ -1831,19 +1831,36 @@ namespace Omnipotent.Services.Demiurge.Containers
         }
 
         /// <summary>
-        /// Everything Klives' remote-control input route needs for one container: the pooled
-        /// transport, the per-container action gate (so human input serialises with agent
+        /// Everything Klives' remote-control input route needs for one container: how his input reaches
+        /// it, the per-container action gate (so human input serialises with agent
         /// observe→act→settle transactions instead of interleaving mid-drag), and the registry
         /// record for steward/agent attribution. Null when the container is unknown or retired.
         /// </summary>
-        public (VncTransport Transport, SemaphoreSlim ActionGate, DesktopContainerRecord Record)? GetRemoteControlByContainerID(string containerID)
+        public (Func<CancellationToken, Task<IDesktopInput>> Route, SemaphoreSlim ActionGate, DesktopContainerRecord Record)? GetRemoteControlByContainerID(string containerID)
         {
             var record = registry.All().FirstOrDefault(r => r.ContainerID == containerID && !r.Lost);
             if (record == null) return null;
             MarkViewed(containerID);
-            return (GetTransport(record),
+            return (ct => InputRouteAsync(containerID, ct),
                 actionGates.GetOrAdd(record.ContainerID, _ => new SemaphoreSlim(1, 1)),
                 record);
+        }
+
+        /// <summary>How input reaches a computer now: over VNC, or through its control program while VNC is away.
+        /// Looked up for every use, because a restart gives a computer another port and closes its old connection.</summary>
+        private Task<IDesktopInput> InputRouteAsync(string containerID, CancellationToken ct)
+        {
+            var record = registry.All().LastOrDefault(r => r.ContainerID == containerID && !r.Lost)
+                ?? throw new InvalidOperationException("The computer no longer exists.");
+            if (record.Suspended) throw new InvalidOperationException("The computer is asleep.");
+            return ContainerToolAdapter.InputRouteAsync(GetTransport(record), DaemonFor(containerID), containerID, () => (record.Width, record.Height), ct);
+        }
+
+        /// <summary>Releases what a remote-control session left pressed, whichever way it was pressed.</summary>
+        internal async Task ReleaseRemoteControlAsync(string containerID)
+        {
+            await ContainerToolAdapter.ReleaseDaemonInputsAsync(containerID);
+            if (transports.TryGetValue(containerID, out var transport)) await ReleaseTransportInputsAsync(containerID, transport);
         }
 
         private VncTransport GetTransport(DesktopContainerRecord record)
@@ -1965,6 +1982,8 @@ namespace Omnipotent.Services.Demiurge.Containers
             {
                 inputLock.Release(record.ContainerID, agentID);
                 if (record.Suspended || record.AgentID != null && record.AgentID != agentID) continue;
+                // Klives is dragging or typing there right now. His session releases everything when it ends.
+                if (DesktopTurns.KlivesControls(record.ContainerID)) continue;
                 // Between actions, not in the middle of a peer's drag on a shared desktop; an action that
                 // takes longer than this does not keep the input pressed.
                 var actionGate = actionGates.GetOrAdd(record.ContainerID, _ => new SemaphoreSlim(1, 1));

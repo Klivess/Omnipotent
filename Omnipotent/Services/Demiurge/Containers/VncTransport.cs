@@ -48,6 +48,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         // Read-only copy of the framebuffer as it stands now; dropped by any write. A static desktop
         // is served from it instead of cloning ~8 MB per live-view tick.
         private byte[]? frameSnapshot;
+        private const int RawEncoding = 0, HextileEncoding = 5;
         private static readonly TimeSpan IncrementalFreshnessWait = TimeSpan.FromMilliseconds(120);
         private static readonly TimeSpan InitialFramebufferTimeout = TimeSpan.FromSeconds(5);
 
@@ -165,11 +166,13 @@ namespace Omnipotent.Services.Demiurge.Containers
                 spf[14] = 16; spf[15] = 8; spf[16] = 0;      // red/green/blue shifts → BGRA in memory
                 await newStream.WriteAsync(spf, hct);
 
-                // SetEncodings: Raw only (loopback bandwidth is free; simplicity wins).
+                // SetEncodings: Hextile, which loses nothing. Plain pixels need no mention, every client has to take
+                // them. Asking for those alone moved 8 MB through Docker's port for every step of a page that
+                // scrolls: 0.1 to 0.3 seconds each, and over a second on a busy host.
                 var se = new byte[8];
                 se[0] = 2;
                 BinaryPrimitives.WriteUInt16BigEndian(se.AsSpan(2), 1);
-                BinaryPrimitives.WriteInt32BigEndian(se.AsSpan(4), 0); // Raw
+                BinaryPrimitives.WriteInt32BigEndian(se.AsSpan(4), HextileEncoding);
                 await newStream.WriteAsync(se, hct);
 
                 var establishedTcp = newTcp;
@@ -421,7 +424,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             => await SendPointerAsync(x, y, (byte)(buttonMask & ~ButtonBit(button)), ct);
 
         /// <summary>Wheel scroll: RFB buttons 4/5 = up/down, 6/7 = left/right, one press per notch.</summary>
-        public async Task ScrollAsync(int x, int y, int dy, int dx, CancellationToken ct = default)
+        public async Task ScrollAsync(int x, int y, int dy, int dx, CancellationToken ct = default, int notchDelayMs = 25)
         {
             async Task Notches(byte bit, int count)
             {
@@ -429,7 +432,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 {
                     await SendPointerAsync(x, y, (byte)(buttonMask | bit), ct);
                     await SendPointerAsync(x, y, (byte)(buttonMask & ~bit), ct);
-                    await Task.Delay(25, ct);
+                    if (notchDelayMs > 0) await Task.Delay(notchDelayMs, ct);
                 }
             }
             if (dy > 0) await Notches(1 << 3, dy);        // up
@@ -651,32 +654,33 @@ namespace Omnipotent.Services.Demiurge.Containers
         private async Task ReceiveLoopAsync(NetworkStream ownedStream, int generation,
             int ownedWidth, int ownedHeight, CancellationToken ct)
         {
+            var incoming = new RfbReader(ownedStream);
             try
             {
                 while (!ct.IsCancellationRequested)
                 {
-                    byte msgType = (await ReadExactAsync(ownedStream, 1, ct))[0];
+                    byte msgType = (await incoming.ReadAsync(1, ct))[0];
                     if (!IsCurrentConnection(ownedStream, generation)) return;
                     switch (msgType)
                     {
                         case 0: // FramebufferUpdate
                         {
-                            await ReadExactAsync(ownedStream, 1, ct); // padding
-                            int nRects = BinaryPrimitives.ReadUInt16BigEndian(await ReadExactAsync(ownedStream, 2, ct));
+                            await incoming.ReadAsync(1, ct); // padding
+                            int nRects = BinaryPrimitives.ReadUInt16BigEndian(await incoming.ReadAsync(2, ct));
                             bool completingFullRequest;
                             lock (fbLock) completingFullRequest = frameRequestIsFull;
                             if (completingFullRequest && nRects == 0)
                                 throw new InvalidDataException("RFB server returned an empty response to a full-frame request.");
                             for (int r = 0; r < nRects; r++)
                             {
-                                byte[] head = await ReadExactAsync(ownedStream, 12, ct);
+                                byte[] head = await incoming.ReadAsync(12, ct);
                                 int rx = BinaryPrimitives.ReadUInt16BigEndian(head.AsSpan(0));
                                 int ry = BinaryPrimitives.ReadUInt16BigEndian(head.AsSpan(2));
                                 int rw = BinaryPrimitives.ReadUInt16BigEndian(head.AsSpan(4));
                                 int rh = BinaryPrimitives.ReadUInt16BigEndian(head.AsSpan(6));
                                 int encoding = BinaryPrimitives.ReadInt32BigEndian(head.AsSpan(8));
-                                if (encoding != 0)
-                                    throw new InvalidOperationException($"Server sent unsupported encoding {encoding} despite Raw-only SetEncodings.");
+                                if (encoding is not (RawEncoding or HextileEncoding))
+                                    throw new InvalidOperationException($"Server sent encoding {encoding}, which was not asked for.");
                                 // A malformed/out-of-date rectangle must never wrap into the next
                                 // scanline. The previous flattened-length check allowed exactly that,
                                 // leaving black/white blocks while keeping the connection apparently up.
@@ -685,18 +689,25 @@ namespace Omnipotent.Services.Demiurge.Containers
                                 long pixelBytes = (long)rw * rh * 4;
                                 if (pixelBytes > int.MaxValue)
                                     throw new InvalidDataException($"RFB rectangle {rw}x{rh} is too large.");
-                                byte[] pixels = await ReadExactAsync(ownedStream, (int)pixelBytes, ct);
-                                lock (fbLock)
+                                byte[] pixels = System.Buffers.ArrayPool<byte>.Shared.Rent((int)pixelBytes);
+                                try
                                 {
-                                    if (framebufferGeneration != generation) return;
-                                    frameSnapshot = null;
-                                    for (int row = 0; row < rh; row++)
+                                    var into = pixels.AsMemory(0, (int)pixelBytes);
+                                    if (encoding == HextileEncoding) await incoming.ReadHextileAsync(into, rw, rh, ct);
+                                    else await incoming.ReadAsync(into, ct);
+                                    lock (fbLock)
                                     {
-                                        int src = row * rw * 4;
-                                        int dst = ((ry + row) * ownedWidth + rx) * 4;
-                                        Buffer.BlockCopy(pixels, src, framebuffer, dst, rw * 4);
+                                        if (framebufferGeneration != generation) return;
+                                        frameSnapshot = null;
+                                        for (int row = 0; row < rh; row++)
+                                        {
+                                            int src = row * rw * 4;
+                                            int dst = ((ry + row) * ownedWidth + rx) * 4;
+                                            Buffer.BlockCopy(pixels, src, framebuffer, dst, rw * 4);
+                                        }
                                     }
                                 }
+                                finally { System.Buffers.ArrayPool<byte>.Shared.Return(pixels); }
                             }
                             TaskCompletionSource<bool>? completedWaiter;
                             lock (fbLock)
@@ -713,21 +724,21 @@ namespace Omnipotent.Services.Demiurge.Containers
                         }
                         case 1: // SetColourMapEntries — impossible in true-colour, but consume it
                         {
-                            await ReadExactAsync(ownedStream, 1, ct);
-                            await ReadExactAsync(ownedStream, 2, ct);
-                            int nColours = BinaryPrimitives.ReadUInt16BigEndian(await ReadExactAsync(ownedStream, 2, ct));
-                            await ReadExactAsync(ownedStream, nColours * 6, ct);
+                            await incoming.ReadAsync(1, ct);
+                            await incoming.ReadAsync(2, ct);
+                            int nColours = BinaryPrimitives.ReadUInt16BigEndian(await incoming.ReadAsync(2, ct));
+                            await incoming.ReadAsync(nColours * 6, ct);
                             break;
                         }
                         case 2: // Bell
                             break;
                         case 3: // ServerCutText
                         {
-                            await ReadExactAsync(ownedStream, 3, ct);
-                            uint len = BinaryPrimitives.ReadUInt32BigEndian(await ReadExactAsync(ownedStream, 4, ct));
+                            await incoming.ReadAsync(3, ct);
+                            uint len = BinaryPrimitives.ReadUInt32BigEndian(await incoming.ReadAsync(4, ct));
                             if (len > 16 * 1024 * 1024)
                                 throw new InvalidDataException($"RFB clipboard announcement is too large ({len} bytes).");
-                            string announced = System.Text.Encoding.UTF8.GetString(await ReadExactAsync(ownedStream, (int)len, ct));
+                            string announced = System.Text.Encoding.UTF8.GetString(await incoming.ReadAsync((int)len, ct));
                             if (IsCurrentConnection(ownedStream, generation)) clipboardText = announced;
                             break;
                         }
