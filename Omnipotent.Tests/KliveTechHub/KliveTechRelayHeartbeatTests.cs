@@ -87,7 +87,7 @@ namespace Omnipotent.Tests.KliveTechHub
         [Fact]
         public async Task AGadgetIsSavedOnlyWhenSomethingChanged_AndAgainAfterAFailure()
         {
-            HubService.KliveTechGadget gadget = new() { name = "Lamp", IPAddress = NewAddress(), gadgetID = "lamp-id" };
+            HubService.KliveTechGadget gadget = new() { deviceName = "Lamp", IPAddress = NewAddress(), gadgetID = "lamp-id" };
 
             Task first = hub.RememberKliveTechDevice(gadget);
             Assert.Equal(1, QueuedWrites());
@@ -99,7 +99,7 @@ namespace Omnipotent.Tests.KliveTechHub
             _ = hub.RememberKliveTechDevice(gadget);
             Assert.Equal(1, QueuedWrites());
 
-            gadget.name = "Desk lamp";
+            gadget.deviceName = "Desk lamp";
             _ = hub.RememberKliveTechDevice(gadget);
             Assert.Equal(2, QueuedWrites());
         }

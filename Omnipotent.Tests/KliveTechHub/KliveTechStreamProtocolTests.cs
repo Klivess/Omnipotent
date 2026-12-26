@@ -177,7 +177,7 @@ namespace Omnipotent.Tests.KliveTechHub
             return new HubService.KliveTechGadget
             {
                 gadgetID = "AABBCCDDEEFF00112233445566778899",
-                name = "Test Gadget",
+                deviceName = "Test Gadget",
                 isOnline = true
             };
         }

@@ -407,7 +407,7 @@ namespace Omnipotent.Services.KliveTechHub
             await UpsertRelayedGadgetAsync(
                 connection,
                 connection.HubId,
-                hub?.name ?? connection.HubName,
+                hub?.deviceName ?? connection.HubName,
                 isHub: true,
                 announce: false);
         }
@@ -638,7 +638,7 @@ namespace Omnipotent.Services.KliveTechHub
                 if (gadgetsByAddress.TryGetValue(deviceId, out KliveTechGadget? current) &&
                     current.isOnline && ReferenceEquals(current.RelayConnection, connection))
                 {
-                    current.name = KliveTechRelayProtocol.NormalizeName(
+                    current.deviceName = KliveTechRelayProtocol.NormalizeName(
                         gadgetName,
                         $"KliveTech-{deviceId}");
                     if (isHub)
@@ -660,7 +660,7 @@ namespace Omnipotent.Services.KliveTechHub
                 firstConnection = !IsKnownDevice(deviceId);
                 rememberedDevices.TryGetValue(deviceId, out RememberedGadget? remembered);
                 gadget = existing ?? new KliveTechGadget();
-                gadget.name = KliveTechRelayProtocol.NormalizeName(gadgetName, $"KliveTech-{deviceId}");
+                gadget.deviceName = KliveTechRelayProtocol.NormalizeName(gadgetName, $"KliveTech-{deviceId}");
                 gadget.IPAddress = deviceId;
                 gadget.IPAddressLong = Convert.ToInt64(deviceId, 16);
                 gadget.gadgetID = string.IsNullOrWhiteSpace(existing?.gadgetID)
@@ -679,6 +679,7 @@ namespace Omnipotent.Services.KliveTechHub
                     ? Math.Max(0, connection.DeviceIds.Count - 1)
                     : 0;
                 RestoreBattery(gadget, remembered);
+                RestoreNickname(deviceId, gadget);
                 gadget.RelayDeviceID = deviceId;
                 gadget.RelayConnection = connection;
                 gadget.ConnectionCancellation =
@@ -722,7 +723,7 @@ namespace Omnipotent.Services.KliveTechHub
             await ServiceLog(
                 isHub
                     ? $"Registered KliveTech hub gadget: {gadget.name}."
-                    : $"Connected to KliveTech gadget {gadget.name} through {connection.HubName}.");
+                    : $"Connected to KliveTech gadget {gadget.name} through {RelayHubName(connection)}.");
             if (announce && firstConnection)
             {
                 _ = NotifyGadgetFound(gadget.name);

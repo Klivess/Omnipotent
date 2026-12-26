@@ -12,7 +12,7 @@ namespace Omnipotent.Profiles.Permissions
             "Operate gadgets", "Run gadget actions.", ProfileRank.Klives, implies: new[] { "gadgets.read" });
 
         public static readonly PermissionDef GadgetsManage = G.Define("gadgets.manage", "Gadgets", PermissionTier.Critical,
-            "Enrol and forget gadgets", "Let a nearby gadget enrol, and forget a remembered one.", ProfileRank.Klives,
+            "Enrol, name and forget gadgets", "Let a nearby gadget enrol, give one a nickname, and forget a remembered one.", ProfileRank.Klives,
             implies: new[] { "gadgets.act", "gadgets.read" });
 
         public static readonly PermissionDef StreamablesRead = G.Define("streamables.read", "Streamables", PermissionTier.Read,

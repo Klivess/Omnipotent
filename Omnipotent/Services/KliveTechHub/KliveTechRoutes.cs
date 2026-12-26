@@ -45,6 +45,12 @@ namespace Omnipotent.Services.KliveTechHub
                 KliveTechPerms.GadgetsManage);
 
             await parent.CreateAPIRoute(
+                "/klivetech/gadgets/nickname",
+                SetGadgetNickname,
+                HttpMethod.Post,
+                KliveTechPerms.GadgetsManage);
+
+            await parent.CreateAPIRoute(
                 "/klivetech/gadgets/forget",
                 ForgetGadget,
                 HttpMethod.Post,
@@ -216,6 +222,41 @@ namespace Omnipotent.Services.KliveTechHub
             catch (KeyNotFoundException ex)
             {
                 await ReturnJsonError(request, ex.Message, HttpStatusCode.NotFound);
+            }
+            catch (Exception ex)
+            {
+                await ReturnError(request, ex);
+            }
+        }
+
+        private async Task SetGadgetNickname(Omnipotent.Services.KliveAPI.KliveAPI.UserRequest request)
+        {
+            try
+            {
+                JObject body = ParseJsonBody(request);
+                // Empty removes the nickname, so a misspelt field must not count as empty.
+                if (body["nickname"]?.Type != JTokenType.String)
+                {
+                    await ReturnJsonError(request, "nickname must be text.", HttpStatusCode.BadRequest);
+                    return;
+                }
+                KliveTechHub.GadgetNames names = await parent.SetNicknameAsync(
+                    body.Value<string>("gadgetID"),
+                    body.Value<string>("nickname"),
+                    request.user?.Name ?? "unknown");
+                await request.ReturnResponse(JsonConvert.SerializeObject(names), "application/json");
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidDataException)
+            {
+                await ReturnJsonError(request, ex.Message, HttpStatusCode.BadRequest);
+            }
+            catch (KeyNotFoundException ex)
+            {
+                await ReturnJsonError(request, ex.Message, HttpStatusCode.NotFound);
+            }
+            catch (InvalidOperationException ex)
+            {
+                await ReturnJsonError(request, ex.Message, HttpStatusCode.Conflict);
             }
             catch (Exception ex)
             {
