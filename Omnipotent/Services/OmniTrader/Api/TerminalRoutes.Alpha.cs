@@ -203,6 +203,10 @@ namespace Omnipotent.Services.OmniTrader.Api
 
         internal async Task<object> IdeasPageAsync(AlphaLab lab, string? role, string? text, string? paperId, int limit, int offset, bool inMemory)
         {
+            // A blank filter is no filter: '?paperId=' used to filter on an empty k1 and answer 0 ideas
+            // where the unfiltered request answered all of them, under a cache key of its own.
+            paperId = string.IsNullOrWhiteSpace(paperId) ? null : paperId;
+            text = string.IsNullOrWhiteSpace(text) ? null : text;
             var key = (role, text, paperId, limit, offset);
             // Read before the rows, so a write in between only costs one more read.
             long version = lab.IdeasVersion;
