@@ -504,12 +504,20 @@ namespace Omnipotent.Services.OmniDefence
 
             // Profiles overview: the last `days` (default 30, at most 90) from the utc_ts index. Over the
             // whole log the grouping walked every profiled row ever logged on an unbounded read slot.
+            // The grouping also runs inline: with a busy read pool it overran the 12 s reply deadline and
+            // every caller got a 503 (the route harness saw exactly this). Like /requests and /ip it now
+            // answers from the read-snapshot cache: warm hits reply 200 at once, cold misses queue the
+            // materialization once and reply 202 pending.
             await parent.CreateRouteAsync("/omnidefence/profiles", async req =>
             {
+                CacheDeps.MarkUncacheable("precomputed OmniDefence profiles overview");
                 int days = int.TryParse(req.userParameters.Get("days"), out int d) ? Math.Clamp(d, 1, MaxProfilesDays) : 30;
                 long since = DateTimeOffset.UtcNow.ToUnixTimeSeconds() - days * 86_400L;
-                await ReplyBoundedAsync(req, async ct => JsonConvert.SerializeObject(await parent.Store.QueryBoundedAsync(
-                    ProfilesSql, new() { ["$since"] = since }, ct)));
+                string key = OmniDefenceReadSnapshotCache.KeyFor("profiles", days + "|" + ProfilesSql);
+                ReadSnapshotReply reply = parent.ReadSnapshots.GetOrQueue(key, false,
+                    async ct => JsonConvert.SerializeObject(await parent.Store.QueryBoundedAsync(
+                        ProfilesSql, new() { ["$since"] = since }, ct)));
+                await SendReadSnapshot(req, reply);
             }, HttpMethod.Get, OmniDefencePerms.AuthRead);
 
             // Profile detail. The newest rows come from ix_requests_profile_ts (added by the store's upkeep);
