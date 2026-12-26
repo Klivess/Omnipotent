@@ -52,6 +52,9 @@ namespace Omnipotent.Services.KliveTechHub
         private int nextMessageId;
         private bool allowNewDevices;
 
+        /// <summary>Test seam: whether this machine has a Bluetooth adapter.</summary>
+        internal Func<bool> BluetoothCheck { get; set; } = CheckIfBluetoothProtocolExistsOnDevice;
+
         public KliveTechHub()
         {
             name = "KliveTech Hub";
@@ -213,25 +216,45 @@ namespace Omnipotent.Services.KliveTechHub
         {
             try
             {
-                bool bluetoothAvailable = CheckIfBluetoothProtocolExistsOnDevice();
-                ResetRuntimeState(bluetoothAvailable);
+                TimeSpan serverUptime = GetManagerUptime();
+                KliveTechStartupTimings timings = new();
+                ResetRuntimeState(bluetoothAvailable: false);
                 ServiceQuitRequest += StopRuntimeState;
-
-                allowNewDevices = await GetBoolOmniSetting(
-                    "KliveTechAllowNewDevices",
-                    defaultValue: false,
-                    askKlivesForFulfillment: false);
-                await InitializeRelayAccessTokenAsync();
-                await InitializeFirmwareManagerAsync();
 
                 CancellationToken serviceToken = cancellationToken.Token;
                 sendLoopTask = Task.Run(() => SendDataLoopAsync(serviceToken), serviceToken);
                 StartStreamableRuntime(serviceToken);
-                // Before the relay route exists: a hub that connects first must find its stored gadget ID.
-                await LoadRememberedDevicesAsync(serviceToken);
 
+                // The hub's address comes first and waits only for what a hub's hello needs: the token it
+                // is checked against, and the remembered gadgets, where it must find its stored gadget ID.
+                // Until the address exists a hub gets 404 and stays offline, so nothing else goes before it.
+                await Task.WhenAll(
+                    timings.TimeAsync("access token", InitializeRelayAccessTokenAsync),
+                    timings.TimeAsync("remembered gadgets", () => LoadRememberedDevicesAsync(serviceToken)));
+                await timings.TimeAsync("hub address", RegisterRelayRouteAsync);
+                await ServiceLog(
+                    $"KliveTech hubs can connect. Service started {KliveTechStartupTimings.Seconds(serverUptime)} " +
+                    $"after the server; {timings.Describe()}.");
+
+                bool bluetoothAvailable = false;
+                await timings.TimeAsync("Bluetooth check", () =>
+                {
+                    bluetoothAvailable = BluetoothCheck();
+                    if (bluetoothAvailable)
+                    {
+                        discoveryClient = new BluetoothClient();
+                        SetBluetoothAvailable();
+                    }
+                    return Task.CompletedTask;
+                });
+                await timings.TimeAsync("enrolment setting", async () => allowNewDevices = await GetBoolOmniSetting(
+                    "KliveTechAllowNewDevices",
+                    defaultValue: false,
+                    askKlivesForFulfillment: false));
+                await timings.TimeAsync("firmware settings", InitializeFirmwareManagerAsync);
                 routes = new KliveTechRoutes(this);
-                await routes.RegisterRoutes();
+                await timings.TimeAsync("other addresses", routes.RegisterRoutes);
+                await ServiceLog($"KliveTech start-up steps: {timings.Describe()}.");
 
                 if (bluetoothAvailable)
                 {
@@ -393,12 +416,19 @@ namespace Omnipotent.Services.KliveTechHub
                 OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveTechHubGadgetsDirectory));
             Directory.CreateDirectory(directory);
 
-            foreach (string file in Directory.EnumerateFiles(directory, "*.kliveTechGadget"))
+            // Read side by side: hubs wait for this, and on a busy disk one read can take up to a minute.
+            // Taken in file order all the same: a gadget can have an older file under its name beside the one
+            // under its address, and the first one taken decides its gadget ID.
+            List<(string File, Task<RememberedGadget> Read)> reads = Directory
+                .EnumerateFiles(directory, "*.kliveTechGadget")
+                .Select(file => (file, ReadRememberedFileAsync(file)))
+                .ToList();
+            foreach ((string file, Task<RememberedGadget> read) in reads)
             {
                 serviceToken.ThrowIfCancellationRequested();
                 try
                 {
-                    RememberedGadget remembered = await ReadRememberedFileAsync(file);
+                    RememberedGadget remembered = await read;
                     string address = AddressKey(remembered.IPAddressLong);
                     if (rememberedDevices.TryAdd(address, remembered))
                     {

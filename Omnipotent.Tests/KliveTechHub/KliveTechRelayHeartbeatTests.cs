@@ -104,6 +104,67 @@ namespace Omnipotent.Tests.KliveTechHub
             Assert.Equal(2, QueuedWrites());
         }
 
+        /// <summary>
+        /// Hubs wait for these files at start-up, and one read on a stalled disk takes up to a minute. The
+        /// answers arrive in the wrong order here: a gadget with an old file beside its current one must not
+        /// get its ID from whichever happens to be read first.
+        /// </summary>
+        [Fact]
+        public async Task RememberedGadgets_AreReadSideBySide_AndTakenInFileOrder()
+        {
+            string directory = Path.GetFullPath(OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveTechHubGadgetsDirectory));
+            Directory.CreateDirectory(directory);
+            string address = NewAddress();
+            string[] files =
+            {
+                Path.Combine(directory, address + ".kliveTechGadget"),
+                Path.Combine(directory, address + "-old-name.kliveTechGadget")
+            };
+            try
+            {
+                foreach (string file in files) File.WriteAllText(file, "{}");
+                string first = Directory.EnumerateFiles(directory, address + "*").First();
+
+                Task loading = hub.LoadRememberedDevicesAsync(hubStop.Token);
+                List<(string Path, TaskCompletionSource<string> Result)> reads = new();
+                while (QueuedWrites() > 0) reads.Add(TakeNext());
+                Assert.Equal(2, reads.Count(read => files.Contains(read.Path)));
+
+                foreach ((string path, TaskCompletionSource<string> result) in reads.OrderBy(read => read.Path == first))
+                {
+                    // Time to act on the others before the first one arrives.
+                    if (path == first) await Task.Delay(300);
+                    result.SetResult(!files.Contains(path) ? "{}" : JsonConvert.SerializeObject(new
+                    {
+                        name = "Lamp",
+                        IPAddress = address,
+                        IPAddressLong = Convert.ToInt64(address, 16),
+                        gadgetID = path == first ? "first-id" : "second-id"
+                    }));
+                }
+                await loading.WaitAsync(TimeSpan.FromSeconds(5));
+
+                System.Collections.IDictionary remembered =
+                    (System.Collections.IDictionary)Field(typeof(HubService), "rememberedDevices").GetValue(hub)!;
+                object gadget = remembered[address]!;
+                Assert.Equal("first-id", gadget.GetType().GetProperty("gadgetID")!.GetValue(gadget));
+            }
+            finally
+            {
+                foreach (string file in files) File.Delete(file);
+            }
+        }
+
+        private (string Path, TaskCompletionSource<string> Result) TakeNext()
+        {
+            object queue = WriteQueue();
+            object?[] taken = { null };
+            Assert.True((bool)queue.GetType().GetMethod("TryRead")!.Invoke(queue, taken)!);
+            Type type = taken[0]!.GetType();
+            return ((string)Field(type, "path").GetValue(taken[0])!,
+                (TaskCompletionSource<string>)Field(type, "result").GetValue(taken[0])!);
+        }
+
         private static FieldInfo Field(Type type, string name) => type.GetField(name, Members)!;
 
         private static string NewAddress() => Convert.ToHexString(Guid.NewGuid().ToByteArray()[..6]);
@@ -124,11 +185,7 @@ namespace Omnipotent.Tests.KliveTechHub
 
         private void FailNextWrite()
         {
-            object queue = WriteQueue();
-            object?[] taken = { null };
-            Assert.True((bool)queue.GetType().GetMethod("TryRead")!.Invoke(queue, taken)!);
-            ((TaskCompletionSource<string>)Field(taken[0]!.GetType(), "result").GetValue(taken[0])!)
-                .SetException(new IOException("The disk is full."));
+            TakeNext().Result.SetException(new IOException("The disk is full."));
         }
 
         private Uri StartListening()
