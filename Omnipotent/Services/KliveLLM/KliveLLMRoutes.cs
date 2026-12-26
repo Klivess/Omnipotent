@@ -1,3 +1,4 @@
+﻿using System;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Converters;
 using Newtonsoft.Json.Linq;
@@ -6,9 +7,12 @@ using Omnipotent.Profiles.Permissions;
 using Omnipotent.Service_Manager;
 using Omnipotent.Services.KliveAPI.Caching;
 using Omnipotent.Services.KliveLLM.Telemetry;
+using System.Collections.Concurrent;
 using System.Collections.Specialized;
 using System.Globalization;
+using System.Linq;
 using System.Net;
+using System.Threading;
 using System.Text;
 using UserRequest = Omnipotent.Services.KliveAPI.KliveAPI.UserRequest;
 
@@ -21,6 +25,33 @@ namespace Omnipotent.Services.KliveLLM
     /// </summary>
     internal static class KliveLLMRoutes
     {
+    // Overview re-aggregates the whole telemetry window from the ledger on every call (two Rows()
+    // passes over the window plus the previous window). That made GET /klivellm/overview cost 22.5s
+    // cold (measured 2026-12-25). The ledger is append-only, so a short-TTL memo of the rendered
+    // payload is safe: worst case a viewer sees data up to 30s stale.
+    private static readonly ConcurrentDictionary<string, (DateTime ExpiresUtc, object Value)> MemoCache = new(StringComparer.Ordinal);
+    private static readonly SemaphoreSlim MemoGate = new(Math.Max(1, Environment.ProcessorCount));
+
+    private static async Task<object> Memoised(string key, Func<object> build)
+    {
+        if (MemoCache.TryGetValue(key, out var hit) && hit.ExpiresUtc > DateTime.UtcNow) return hit.Value;
+        await MemoGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (MemoCache.TryGetValue(key, out hit) && hit.ExpiresUtc > DateTime.UtcNow) return hit.Value;
+            var value = build();
+            if (MemoCache.Count > 64)
+            {
+                var now = DateTime.UtcNow;
+                foreach (var k in MemoCache.Keys.Where(k => MemoCache[k].ExpiresUtc <= now).ToList())
+                    MemoCache.TryRemove(k, out _);
+            }
+            MemoCache[key] = (DateTime.UtcNow.AddSeconds(30), value);
+            return value;
+        }
+        finally { MemoGate.Release(); }
+    }
+
         private const long MaxBodyBytes = 512 * 1024;
 
         private static readonly JsonSerializerSettings Json = new()
@@ -80,10 +111,9 @@ namespace Omnipotent.Services.KliveLLM
                     asOf = Now(),
                     ledger = ledger.Stats(),
                     routing = RoutingSummary(llm),
-                    data = queries.Overview(spec),
+                    data = await Memoised("llm:overview:" + SpecKey(req, spec), () => queries.Overview(spec)),
                     // Routing changes, restarts and imports in the window, for the charts to mark.
-                    marks = ledger.Db.ReadMarks(spec.FromMs, spec.ToMs, 300)
-                        .Select(m => new { id = m.Id, ts = m.Ts, kind = m.Kind, title = m.Title, detail = m.Detail }).ToList(),
+                    marks = await Memoised("llm:marks:" + SpecKey(req, spec), () => ledger.Db.ReadMarks(spec.FromMs, spec.ToMs, 300).Select(m => new { id = m.Id, ts = m.Ts, kind = m.Kind, title = m.Title, detail = m.Detail }).ToList()),
                 });
             }, KliveLLMPerms.OverviewView);
 
@@ -572,6 +602,13 @@ namespace Omnipotent.Services.KliveLLM
         }
 
         private static long Now() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+
+        private static string SpecKey(UserRequest req, LlmQuerySpec spec)
+        {
+            var p = req.userParameters ?? new NameValueCollection();
+            return string.Join("&", new[] { spec.FromMs.ToString(), spec.ToMs.ToString() }.Concat(
+                (p.AllKeys ?? Array.Empty<string>()).OrderBy(k => k, StringComparer.Ordinal).Select(k => k + "=" + p[k])));
+        }
 
         private static JObject Body(UserRequest req)
         {
