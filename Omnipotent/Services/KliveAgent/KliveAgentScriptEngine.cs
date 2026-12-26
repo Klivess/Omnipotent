@@ -155,9 +155,15 @@ namespace Omnipotent.Services.KliveAgent
             // No agent run behind it (a Steward's script): sign-off routes stay as reachable as other writes.
             var decision = V2.ActionPolicy.ForRoute(route, Authority?.PolicyKinds ?? V2.ActionKinds.Approve);
             if (decision.Verdict != V2.PolicyVerdict.Allow)
-                throw new InvalidOperationException(decision.Verdict == V2.PolicyVerdict.Refuse || Authority == null ? $"{route.Id} was not called: {decision.Reason}."
+            {
+                // A policy decision is the route's answer, not a script failure: the same refusal text every
+                // caller returns, delivered as r.Status/r.Text (403 for what nothing may unlock, 424 for what
+                // is held for Klives) instead of an exception a catch-less script loses.
+                string refusal = decision.Verdict == V2.PolicyVerdict.Refuse || Authority == null ? $"{route.Id} was not called: {decision.Reason}."
                     : Authority.KlivesWaits ? $"{route.Id} was not called: {decision.Reason}. If the request needs it, make this call with the {Authority.RouteTool} tool instead."
-                    : Authority.Skip("Route " + route.Id, decision.Reason!));
+                    : Authority.Skip("Route " + route.Id, decision.Reason!);
+                return new V2.RouteResponse(decision.Verdict == V2.PolicyVerdict.Refuse || Authority == null ? 403 : 424, refusal, null, 0);
+            }
             if (MarksOutsideReads && KliveAgentOutsideContent.RouteCarriesOutsideText(route.Path + " " + path)) ReadOutside = true;
             return await runtime.Routes.CallAsync(verb, path.StartsWith('/') ? path : "/" + path,
                 query == null ? null : query as Newtonsoft.Json.Linq.JObject ?? Newtonsoft.Json.Linq.JObject.FromObject(query),
