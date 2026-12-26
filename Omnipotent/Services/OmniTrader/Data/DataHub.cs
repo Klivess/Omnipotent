@@ -342,8 +342,24 @@ namespace Omnipotent.Services.OmniTrader.Data
 
         // ── composites ────────────────────────────────────────────────────────────
 
-        public Task<MarketMonitor?> GetMonitorAsync(CancellationToken ct = default)
-            => Cached("monitor", TimeSpan.FromSeconds(20), async () => (MarketMonitor?)await BuildMonitorAsync(ct));
+        public async Task<MarketMonitor?> GetMonitorAsync(CancellationToken ct = default)
+        {
+            // Stale-while-revalidate: serve the last good monitor immediately and refresh in the
+            // background instead of making every post-TTL caller block on a full upstream rebuild
+            // (Yahoo/Binance/FRED fan-out measured at 25.6s cold, 949ms warm). TtlCache.TryGetStale
+            // returns the last-good entry regardless of TTL; GetOrAddAsync collapses concurrent
+            // rebuilds onto a single in-flight call, and keeps the stale entry if the rebuild fails.
+            if (cache.TryGetStale<MarketMonitor>("monitor", out var stale))
+            {
+                _ = Task.Run(async () =>
+                {
+                    try { await cache.GetOrAddAsync("monitor", TimeSpan.FromSeconds(20), async () => (MarketMonitor?)await BuildMonitorAsync(CancellationToken.None)); }
+                    catch { /* a failed rebuild keeps the stale entry; nothing to observe */ }
+                });
+                return stale;
+            }
+            return await Cached("monitor", TimeSpan.FromSeconds(20), async () => (MarketMonitor?)await BuildMonitorAsync(ct));
+        }
 
         private async Task<MarketMonitor> BuildMonitorAsync(CancellationToken ct)
         {
