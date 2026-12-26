@@ -129,14 +129,14 @@ namespace Omnipotent.Services.OmniBlox.Assets
         /// The changed models as they are in <paramref name="tx"/>, which must not have read anything yet. They are kept only
         /// when nobody was writing: a change is reported before it is committed, and a reader then still sees the old row.
         /// </summary>
-        private Dictionary<long, RankRow?> TakeInChanges(SqliteConnection conn, SqliteTransaction tx)
+        private Dictionary<long, RankRow?> TakeInChanges(SqliteConnection conn, SqliteTransaction tx, bool forSearch = false)
         {
-            if (changed.IsEmpty) { DuringSearch?.Invoke("marks"); return new(); }
+            if (changed.IsEmpty) { if (forSearch) DuringSearch?.Invoke("marks"); return new(); }
             bool committed = Monitor.TryEnter(sync);
             KeyValuePair<long, long>[] marks;
             try { marks = changed.ToArray(); }
             finally { if (committed) Monitor.Exit(sync); }
-            DuringSearch?.Invoke("marks");
+            if (forSearch) DuringSearch?.Invoke("marks");
             var rows = ReadRanks(conn, tx, marks.Select(m => m.Key));
             if (committed)
                 lock (ranks)
@@ -178,7 +178,7 @@ namespace Omnipotent.Services.OmniBlox.Assets
         private List<(long Asset, double Rank, RankRow Row)> Matches(SqliteConnection conn, SqliteTransaction tx, string match)
         {
             long before = Volatile.Read(ref changeCount);
-            var fresh = TakeInChanges(conn, tx);
+            var fresh = TakeInChanges(conn, tx, forSearch: true);
             var found = new List<(long Asset, double Rank, RankRow? Row)>();
             using (var cmd = conn.CreateCommand())
             {
