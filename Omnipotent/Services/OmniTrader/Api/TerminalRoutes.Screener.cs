@@ -179,8 +179,10 @@ namespace Omnipotent.Services.OmniTrader.Api
             await Get("/terminal/layouts", OmniTraderPerms.TerminalRead, async req =>
                 await Json(req, await layouts.QueryAsync(new DocumentQuery
                 {
-                    K1 = req.userParameters.Get("kind"),
-                    K2 = req.userParameters.Get("scope"),
+                    // A blank filter is no filter: '?kind=' answers "" rather than null and the store
+                    // emits k1=$k1 for any non-null K1, so "" matched no layout.
+                    K1 = string.IsNullOrWhiteSpace(req.userParameters.Get("kind")) ? null : req.userParameters.Get("kind")!.Trim(),
+                    K2 = string.IsNullOrWhiteSpace(req.userParameters.Get("scope")) ? null : req.userParameters.Get("scope")!.Trim(),
                     OrderBy = "t1",
                     Limit = 500
                 })));
