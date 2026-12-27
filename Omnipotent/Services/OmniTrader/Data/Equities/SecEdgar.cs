@@ -131,6 +131,10 @@ namespace Omnipotent.Services.OmniTrader.Data.Equities
             return facts;
         }
 
+        /// <summary>A blank form filter is no filter: '?form=' answers "", which skipped every filing.</summary>
+        internal static bool MatchesForm(string? form, string filingForm)
+            => string.IsNullOrWhiteSpace(form) || string.Equals(filingForm, form.Trim(), StringComparison.OrdinalIgnoreCase);
+
         public async Task<List<SecFiling>> GetFilingsAsync(string ticker, int limit = 40, string? form = null, CancellationToken ct = default)
         {
             var resolved = await ResolveAsync(ticker, ct);
@@ -150,7 +154,7 @@ namespace Omnipotent.Services.OmniTrader.Data.Equities
             for (int i = 0; i < forms.Count && list.Count < limit; i++)
             {
                 string f = forms[i]?.Value<string>() ?? "";
-                if (form != null && !string.Equals(f, form, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!MatchesForm(form, f)) continue;
                 string acc = accessions.ElementAtOrDefault(i)?.Value<string>() ?? "";
                 string doc = docs.ElementAtOrDefault(i)?.Value<string>() ?? "";
                 list.Add(new SecFiling
