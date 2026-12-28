@@ -597,8 +597,11 @@ namespace Omnipotent.Services.OmniTrader.Api
         private static double? ParseDouble(string? raw)
             => double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : null;
 
-        private static bool ParseBool(string? raw, bool fallback = false)
-            => raw == null ? fallback : raw is "1" or "true" or "yes" or "on";
+        /// <summary>A blank query value is an absent one: '?starred=' answers "", not null, so only a
+        /// missing parameter reached the fallback and the route default was lost. Tokens are read
+        /// case-insensitively; a non-blank value that is not a recognised token is still false, as before.</summary>
+        internal static bool ParseBool(string? raw, bool fallback = false)
+            => string.IsNullOrWhiteSpace(raw) ? fallback : raw.Trim().ToLowerInvariant() is "1" or "true" or "yes" or "on";
 
         private static long Unix(DateTime utc) => new DateTimeOffset(DateTime.SpecifyKind(utc, DateTimeKind.Utc)).ToUnixTimeSeconds();
 
