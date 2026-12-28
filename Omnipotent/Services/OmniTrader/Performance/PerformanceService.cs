@@ -140,16 +140,31 @@ namespace Omnipotent.Services.OmniTrader.Performance
             this.valueRepo = valueRepo;
         }
 
-        public async Task<PerformanceReport> BuildAsync(DateTime? fromUtc = null, CancellationToken ct = default)
+        /// <summary>The three date bounds of one report, from an optional caller-supplied start.
+        /// Pure arithmetic, so it can be tested without a ledger: a `from` later than now collapses
+        /// the window to empty (from = to, span 0) instead of making the span negative, and the
+        /// baseline start is clamped at DateTime.MinValue instead of underflowing it. Without the
+        /// clamps a `from` of 0001-01-01 (DateTime.MinValue) or 9999-12-31 (DateTime.MaxValue) makes
+        /// `from - span` throw ArgumentOutOfRangeException and the route answers 500.</summary>
+        internal static (DateTime From, DateTime To, DateTime PreviousFrom) Window(DateTime? fromUtc, DateTime now)
         {
-            var from = fromUtc ?? DateTime.UtcNow.AddDays(-30);
-            var to = DateTime.UtcNow;
+            var from = fromUtc ?? now.AddDays(-30);
+            var to = now;
+            if (from > to) from = to;
 
             // The baseline is the immediately preceding window of the same length. Everything is read
             // once over both windows and split, so the comparison can never come from a different
             // snapshot of the ledger than the headline it is compared against.
             var span = to - from;
-            var previousFrom = from - span;
+            // from - span would go below DateTime.MinValue when the span is longer than the time
+            // between MinValue and from (a `from` before about 1014 CE, or exactly MinValue).
+            var previousFrom = span >= from - DateTime.MinValue ? DateTime.MinValue : from - span;
+            return (from, to, previousFrom);
+        }
+
+        public async Task<PerformanceReport> BuildAsync(DateTime? fromUtc = null, CancellationToken ct = default)
+        {
+            var (from, to, previousFrom) = Window(fromUtc ?? DateTime.UtcNow.AddDays(-30), DateTime.UtcNow);
 
             var ledgerRows = await ledgerRepo.ListAsync(previousFrom, limit: LedgerLimit, ct: ct);
             var orderRows = await orderRepo.ListCreatedSinceAsync(previousFrom, OrderLimit, ct);
