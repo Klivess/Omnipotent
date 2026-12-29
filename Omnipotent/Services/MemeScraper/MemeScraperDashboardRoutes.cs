@@ -337,9 +337,20 @@ namespace Omnipotent.Services.MemeScraper
                 await Error(request, problem!, HttpStatusCode.BadRequest);
                 return;
             }
-            bool? paused = body.Value<bool?>("paused");
-            int? interval = body.Value<int?>("intervalHours");
-            int? pages = body.Value<int?>("maxPagesPerScrape");
+            bool? paused;
+            int? interval;
+            int? pages;
+            try
+            {
+                paused = TolerantBool(body, "paused");
+                interval = TolerantInt(body, "intervalHours");
+                pages = TolerantInt(body, "maxPagesPerScrape");
+            }
+            catch (ArgumentException ex)
+            {
+                await Error(request, ex.Message, HttpStatusCode.BadRequest);
+                return;
+            }
             if (interval is < 1 or > 24 * 14)
             {
                 await Error(request, "The scrape interval must be between 1 and 336 hours.", HttpStatusCode.BadRequest);
@@ -550,6 +561,35 @@ namespace Omnipotent.Services.MemeScraper
             }
         }
 
+        // Tolerant reads of a SaveSettings body field: absent or null -> null (unchanged); a field
+        // that is present with the wrong JSON type is an ArgumentException naming the field, which
+        // SaveSettingsRoute answers as a 400 instead of letting Newtonsoft throw into the 500 catch.
+        private static bool? TolerantBool(JObject body, string name)
+        {
+            var token = body[name];
+            if (token == null || token.Type == JTokenType.Null) return null;
+            if (token.Type == JTokenType.Boolean) return token.Value<bool>();
+            if (token.Type == JTokenType.String && bool.TryParse(token.ToString(), out bool parsed)) return parsed;
+            throw new ArgumentException("'" + name + "' must be true or false.");
+        }
+
+        private static int? TolerantInt(JObject body, string name)
+        {
+            var token = body[name];
+            if (token == null || token.Type == JTokenType.Null) return null;
+            if (token.Type == JTokenType.Integer || token.Type == JTokenType.Float)
+            {
+                double d;
+                try { d = token.Value<double>(); }
+                catch { throw new ArgumentException("'" + name + "' must be a whole number."); }
+                if (double.IsNaN(d) || double.IsInfinity(d) || d < int.MinValue || d > int.MaxValue)
+                    throw new ArgumentException("'" + name + "' must be a whole number.");
+                return (int)d;
+            }
+            if (token.Type == JTokenType.String &&
+                int.TryParse(token.ToString(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int parsed)) return parsed;
+            throw new ArgumentException("'" + name + "' must be a whole number.");
+        }
         private static bool TryParseBody(UserRequest request, out JObject body, out string? problem)
         {
             body = new JObject();
