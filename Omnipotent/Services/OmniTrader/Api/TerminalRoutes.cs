@@ -486,7 +486,8 @@ namespace Omnipotent.Services.OmniTrader.Api
                 Live();
                 int rows = ParseInt(req.userParameters.Get("rows") ?? req.userParameters.Get("depth"), 20, 5, 50);
                 decimal? group = decimal.TryParse(req.userParameters.Get("group"), NumberStyles.Float, CultureInfo.InvariantCulture, out var g) && g > 0 ? g : null;
-                await JsonOrNotFound(req, await Hub.GetOrderBookAsync(s, rows, group));
+                try { await JsonOrNotFound(req, await Hub.GetOrderBookAsync(s, rows, group)); }
+                catch (Exception ex) when (UnknownSpotSymbolError(ex, s) is not null) { await Bad(req, UnknownSpotSymbolError(ex, s)!); }
             });
         }
 
@@ -579,6 +580,13 @@ namespace Omnipotent.Services.OmniTrader.Api
             string? s = req.userParameters.Get("symbol");
             return string.IsNullOrWhiteSpace(s) ? null : s.Trim().ToUpperInvariant();
         }
+
+        /// <summary>An unlisted Binance spot pair is the caller's bad input, not a gateway failure: DataHttp
+        /// throws HttpRequestException("binance-spot 400", StatusCode=BadRequest) and this route used to
+        /// echo it as a 500. Returns the 400 message for exactly that refusal and null for everything
+        /// else (a timeout, a ban, a rate limit, a 5xx) so those stay 500s.</summary>
+        internal static string? UnknownSpotSymbolError(Exception ex, string symbol)
+            => ex is HttpRequestException h && h.StatusCode == HttpStatusCode.BadRequest ? "unknown symbol: " + symbol : null;
 
         private static List<string> Csv(UserRequest req, string key)
             => (req.userParameters.Get(key) ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
