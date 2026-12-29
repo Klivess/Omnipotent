@@ -44,10 +44,23 @@ namespace Omnipotent.Services.KliveAPI.Caching
 
         // ── key construction ──
 
+        /// <summary>Percent-escapes one cache-key component (a query parameter NAME or one of its
+        /// VALUES) so the key's own separators - '&amp;', '=', ',' and '|' - can never be forged by a
+        /// query string. Uri.EscapeDataString is injective: unescaping recovers the original
+        /// component, so two different components can never produce the same escaped text.
+        /// Before this, a decoded value such as <c>x&amp;b=2</c> (sent as <c>?a=x%26b%3D2</c>) was
+        /// appended verbatim and produced the SAME key as the two-parameter query <c>?a=x&amp;b=2</c>.
+        /// Null and empty both render as the empty component, so the legacy rendering of a
+        /// valueless <c>?a</c> (HttpUtility puts "a" under the null key) is unchanged.</summary>
+        private static string EscapeKeyComponent(string? value)
+            => string.IsNullOrEmpty(value) ? string.Empty : Uri.EscapeDataString(value);
+
+
         /// <summary>
         /// Canonical cache key: <c>GET|{route}|{sorted-query}|{user}[|range]</c>. Route is
         /// lowercased (the route table is case-insensitive); query params are ordinal
-        /// sorted by name with values preserved verbatim; entries vary by user because
+        /// sorted by name with each key and value percent-escaped (see EscapeKeyComponent) so a
+        /// separator inside a key or value cannot forge a neighbour's key; entries vary by user because
         /// handlers routinely read <c>req.user</c>.
         ///
         /// <paramref name="rangeHeader"/> participates because a ranged GET is a request
@@ -73,9 +86,18 @@ namespace Omnipotent.Services.KliveAPI.Caching
                 {
                     if (!first) sb.Append('&');
                     first = false;
-                    sb.Append(k).Append('=');
+                    sb.Append(EscapeKeyComponent(k)).Append('=');
                     string[]? vals = query.GetValues(k.Length == 0 ? null : k);
-                    if (vals != null) sb.Append(string.Join(",", vals));
+                    if (vals != null)
+                    {
+                        bool firstValue = true;
+                        foreach (string? val in vals)
+                        {
+                            if (!firstValue) sb.Append(',');
+                            firstValue = false;
+                            sb.Append(EscapeKeyComponent(val));
+                        }
+                    }
                 }
             }
             sb.Append('|').Append(string.IsNullOrEmpty(userId) ? "anon" : userId);
