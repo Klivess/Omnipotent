@@ -114,6 +114,38 @@ namespace Omnipotent.Services.KliveCloud
             }
         }
 
+        /// <summary>Upper bound for a share link's lifetime, in hours: ten years. This is the ceiling
+        /// POST /KliveCloud/UpdateShareLink already enforces for the same expirationHours parameter.</summary>
+        internal const double MaxShareLinkExpirationHours = 24 * 3650;
+
+        /// <summary>Parses the <c>expirationHours</c> query value of POST /KliveCloud/CreateShareLink.
+        /// An ABSENT or blank value means "no expiry" and is accepted. Otherwise only a finite number
+        /// of hours in [0, MaxShareLinkExpirationHours] is accepted; hours == 0 means "never", exactly
+        /// as POST /KliveCloud/UpdateShareLink treats it. Everything else - a negative, an absurdly
+        /// large number, and the non-finite values NumberStyles.Float produces for "1e309", "Infinity"
+        /// and "NaN" - is rejected so the route answers the sibling's 400 InvalidExpiry. Before this,
+        /// "1e309" parsed to PositiveInfinity and DateTime.Now.AddHours threw ArgumentOutOfRangeException
+        /// straight into the route's catch-all, which answered HTTP 500 with the full ErrorInformation
+        /// (exception type, source, target site and stack trace) reflected to the caller.</summary>
+        internal static bool TryParseExpirationHours(string? raw, out double hours)
+        {
+            hours = 0;
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return true;
+            }
+            if (!double.TryParse(raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsed)
+                || double.IsNaN(parsed)
+                || double.IsInfinity(parsed)
+                || parsed < 0
+                || parsed > MaxShareLinkExpirationHours)
+            {
+                return false;
+            }
+            hours = parsed;
+            return true;
+        }
+
         private static bool TryParseSharePermissionMode(string? rawMode, out KliveCloud.SharePermissionMode mode)
         {
             mode = KliveCloud.SharePermissionMode.ReadOnly;
@@ -888,7 +920,17 @@ namespace Omnipotent.Services.KliveCloud
                     }
                     if (!await RequireLevel(req, item, CloudAccessLevel.Editor, all)) return;
 
-                    var access = new CloudAccess { Inherit = body.Value<bool?>("inherit") ?? true };
+                    bool inherit = true;
+                    if (body.TryGetValue("inherit", out JToken inheritToken) && inheritToken.Type != JTokenType.Null)
+                    {
+                        if (inheritToken.Type != JTokenType.Boolean)
+                        {
+                            await Error(req, "InvalidBody", HttpStatusCode.BadRequest, "inherit must be true or false.");
+                            return;
+                        }
+                        inherit = inheritToken.Value<bool>();
+                    }
+                    var access = new CloudAccess { Inherit = inherit };
                     string? everyone = body.Value<string?>("everyone");
                     if (!string.IsNullOrWhiteSpace(everyone))
                     {
@@ -1300,7 +1342,12 @@ namespace Omnipotent.Services.KliveCloud
                     }
 
                     DateTime? expirationDate = null;
-                    if (!string.IsNullOrEmpty(expirationHoursStr) && double.TryParse(expirationHoursStr, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double hours) && hours > 0)
+                    if (!TryParseExpirationHours(expirationHoursStr, out double hours))
+                    {
+                        await Error(req, "InvalidExpiry", HttpStatusCode.BadRequest, "expirationHours must be a number of hours, 0 or never.");
+                        return;
+                    }
+                    if (hours > 0)
                     {
                         expirationDate = DateTime.Now.AddHours(hours);
                     }
