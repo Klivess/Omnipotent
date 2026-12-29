@@ -61,6 +61,93 @@ namespace Omnipotent.Services.Demiurge
             catch { return null; }
         }
 
+        /// <summary>Reads one string field of a Demiurge body into <paramref name="value"/>.
+        /// Absent or null takes <paramref name="fallback"/> (what the old <c>(string?)body["x"] ?? "..."</c> did).
+        /// A token of any other JSON type is REJECTED naming the field, so the route answers its own 400
+        /// instead of throwing a conversion error into the 500 catch-all. No trimming here.</summary>
+        internal static bool BroadcastText(Newtonsoft.Json.Linq.JObject? body, string field, string fallback, out string value, out string? error)
+        {
+            value = fallback;
+            error = null;
+            if (body == null) return true;
+            var token = body[field];
+            if (token == null || token.Type == Newtonsoft.Json.Linq.JTokenType.Null) return true;
+            if (token.Type != Newtonsoft.Json.Linq.JTokenType.String)
+            {
+                error = "'" + field + "' must be a string.";
+                return false;
+            }
+            value = token.Value<string>() ?? "";
+            return true;
+        }
+
+        /// <summary>Reads one boolean field. Absent or null keeps <paramref name="fallback"/>; a boolean
+        /// token, or the string "true"/"false" (which <c>(bool?)</c> also accepted), is read; anything
+        /// else is rejected naming the field.</summary>
+        internal static bool BroadcastFlag(Newtonsoft.Json.Linq.JObject? body, string field, bool fallback, out bool value, out string? error)
+        {
+            value = fallback;
+            error = null;
+            if (body == null) return true;
+            var token = body[field];
+            if (token == null || token.Type == Newtonsoft.Json.Linq.JTokenType.Null) return true;
+            if (token.Type == Newtonsoft.Json.Linq.JTokenType.Boolean)
+            {
+                value = token.Value<bool>();
+                return true;
+            }
+            if (token.Type == Newtonsoft.Json.Linq.JTokenType.String &&
+                bool.TryParse(token.ToString(), out bool parsed))
+            {
+                value = parsed;
+                return true;
+            }
+            error = "'" + field + "' must be true or false.";
+            return false;
+        }
+
+        /// <summary>Reads one whole-number field into <paramref name="value"/>, truncating a float the way
+        /// <c>(int?)</c> did. Absent or null keeps <paramref name="fallback"/>; a wrong JSON type, a
+        /// non-numeric string, or anything outside Int32 is rejected naming the field.</summary>
+        internal static bool BroadcastInt32(Newtonsoft.Json.Linq.JObject? body, string field, int fallback, out int value, out string? error)
+        {
+            value = fallback;
+            error = null;
+            if (body == null) return true;
+            var token = body[field];
+            if (token == null || token.Type == Newtonsoft.Json.Linq.JTokenType.Null) return true;
+            double number;
+            try
+            {
+                if (token.Type == Newtonsoft.Json.Linq.JTokenType.Integer || token.Type == Newtonsoft.Json.Linq.JTokenType.Float)
+                {
+                    number = token.Value<double>();
+                }
+                else if (token.Type == Newtonsoft.Json.Linq.JTokenType.String &&
+                         double.TryParse(token.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsed))
+                {
+                    number = parsed;
+                }
+                else
+                {
+                    error = "'" + field + "' must be a whole number.";
+                    return false;
+                }
+            }
+            catch
+            {
+                error = "'" + field + "' must be a whole number.";
+                return false;
+            }
+            if (double.IsNaN(number) || double.IsInfinity(number) || number < int.MinValue || number > int.MaxValue)
+            {
+                error = "'" + field + "' must be a whole number.";
+                return false;
+            }
+            value = (int)number;
+            return true;
+        }
+
         public DemiurgeRoutes(Demiurge parent)
         {
             this.parent = parent;
@@ -788,20 +875,33 @@ namespace Omnipotent.Services.Demiurge
             {
                 try
                 {
-                    var body = JObject.Parse(req.userMessageContent ?? "{}");
-                    string text = ((string?)body["text"] ?? "").Trim();
+                    var body = ParseBody(req);
+                    string? badField = null;
+                    if (!BroadcastText(body, "text", "", out string rawText, out badField))
+                    {
+                        await req.ReturnResponse(badField ?? "the request body has a field of the wrong type", code: HttpStatusCode.BadRequest);
+                        return;
+                    }
+                    string text = rawText.Trim();
                     if (string.IsNullOrWhiteSpace(text))
                     {
                         await req.ReturnResponse("text required", code: HttpStatusCode.BadRequest);
                         return;
                     }
-                    string scope = ((string?)body["scope"] ?? "commander").Trim();
-                    bool remember = (bool?)body["remember"] ?? false;
-                    int priority = Math.Clamp((int?)body["priority"] ?? 100, -1000, 1000);
-                    var kind = ParseDirectiveKind((string?)body["kind"], StewardDirectiveKind.Task);
-                    var expected = ParseStringArray(body["expectedArtifactPaths"]);
+                    if (!BroadcastText(body, "scope", "commander", out string rawScope, out badField) ||
+                        !BroadcastFlag(body, "remember", false, out bool remember, out badField) ||
+                        !BroadcastInt32(body, "priority", 100, out int rawPriority, out badField) ||
+                        !BroadcastText(body, "kind", "", out string rawKind, out badField) ||
+                        !BroadcastFlag(body, "background", false, out bool background, out badField))
+                    {
+                        await req.ReturnResponse(badField ?? "the request body has a field of the wrong type", code: HttpStatusCode.BadRequest);
+                        return;
+                    }
+                    string scope = rawScope.Trim();
+                    int priority = Math.Clamp(rawPriority, -1000, 1000);
+                    var kind = ParseDirectiveKind(rawKind.Length == 0 ? null : rawKind, StewardDirectiveKind.Task);
+                    var expected = ParseStringArray(body?["expectedArtifactPaths"]);
                     string broadcastID = Guid.NewGuid().ToString("N");
-                    bool background = (bool?)body["background"] ?? false;
                     var run = parent.StartBroadcast(text, scope, kind, remember, priority, expected, broadcastID);
                     if (!background) await Task.WhenAny(run.Completion, Task.Delay(LifecycleWait));
                     var progress = run.Describe();
