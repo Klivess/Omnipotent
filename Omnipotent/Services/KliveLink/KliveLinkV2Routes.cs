@@ -778,8 +778,48 @@ public sealed class KliveLinkV2Routes
 
     private static readonly HttpClient AssetHttp = new() { Timeout = TimeSpan.FromMinutes(10) };
 
+    /// <summary>The public origin KliveLink publishes when nothing else is configured.</summary>
+    internal const string DefaultPublicBaseUrl = "https://klive.dev";
+
+    /// <summary>The base URL written into the served installer scripts. It is a decision the SERVER makes, never
+    /// the request Host header: a request carrying Host: evil.example used to receive a /k/linux script with
+    /// BASE_URL="https://evil.example", which points the bootstrap token fetch and agent download at that host.
+    /// A configured origin wins; otherwise a loopback authority (a local dev install) is kept as http;
+    /// every other authority falls back to DefaultPublicBaseUrl.</summary>
+    internal static string ResolveBaseUrl(string? configuredOrigin, string? requestAuthority)
+    {
+        string configured = NormalizeOrigin(configuredOrigin);
+        if (configured.Length > 0) return configured;
+        string authority = (requestAuthority ?? "").Trim().TrimEnd('/');
+        if (IsLoopbackAuthority(authority)) return "http://" + authority;
+        return DefaultPublicBaseUrl;
+    }
+
+    /// <summary>A bare scheme://host[:port] origin, or "" when the value is not usable.</summary>
+    internal static string NormalizeOrigin(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return "";
+        string trimmed = value.Trim().TrimEnd('/');
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out Uri? uri)) return "";
+        if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)) return "";
+        if (uri.UserInfo.Length > 0 || uri.AbsolutePath != "/" || uri.Query.Length > 0 || uri.Fragment.Length > 0) return "";
+        return uri.GetLeftPart(UriPartial.Authority);
+    }
+
+    /// <summary>True only for localhost / 127.0.0.1 (any port), used to keep local dev installs pointing at themselves.</summary>
+    private static bool IsLoopbackAuthority(string authority)
+    {
+        if (authority.Length == 0) return false;
+        if (authority.IndexOf('@') >= 0 || authority.IndexOf('/') >= 0 || authority.IndexOf('\\') >= 0) return false;
+        if (!Uri.TryCreate("http://" + authority, UriKind.Absolute, out Uri? uri)) return false;
+        if (!string.Equals(uri.Authority, authority, StringComparison.OrdinalIgnoreCase)) return false;
+        return uri.Host == "localhost" || uri.Host == "127.0.0.1";
+    }
+
     private static string BaseUrl(Omnipotent.Services.KliveAPI.KliveAPI.UserRequest req)
-        => req.req?.Url?.GetLeftPart(UriPartial.Authority) ?? "https://klive.dev";
+        => ResolveBaseUrl(Environment.GetEnvironmentVariable("KLIVELINK_PUBLIC_BASE_URL"),
+            req.req?.Url?.GetLeftPart(UriPartial.Authority));
 
     private static async Task ServeTextResource(Omnipotent.Services.KliveAPI.KliveAPI.UserRequest req,
         string resource, string contentType)
