@@ -1716,7 +1716,8 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>Compact machine-owned handoff block. Unlike the narrative digest, these facts,
         /// blockers, artifact identities and the exact resume action are never rewritten by an LLM.</summary>
-        public string DescribeForWake(string stewardID, DateTime? nowUtc = null)
+        /// <param name="everyFact">All verified facts, for an agent that asks; else the newest, which every wake carries.</param>
+        public string DescribeForWake(string stewardID, DateTime? nowUtc = null, bool everyFact = false)
         {
             DateTime now = Utc(nowUtc);
             var state = Get(stewardID);
@@ -1770,7 +1771,7 @@ namespace Omnipotent.Services.Demiurge
                     sb.AppendLine($"- {entry.Key}: {(entry.Value.Summary.Length <= 400 ? entry.Value.Summary : entry.Value.Summary[..400] + "… (the agent has the rest)")}");
             }
 
-            AppendStewardKnowledge(sb, state.Checkpoint, now);
+            AppendStewardKnowledge(sb, state.Checkpoint, now, everyFact);
 
             if (state.Checkpoint.CanonicalArtifacts.Count > 0)
             {
@@ -1803,14 +1804,14 @@ namespace Omnipotent.Services.Demiurge
         /// Verified facts, curated dead ends and the automatic attempt ledger — the three things that must
         /// reach every agent on every wake, because a fresh context has no other way to know them.
         /// </summary>
-        private static void AppendStewardKnowledge(System.Text.StringBuilder sb, StewardRuntimeCheckpoint checkpoint, DateTime now)
+        private static void AppendStewardKnowledge(System.Text.StringBuilder sb, StewardRuntimeCheckpoint checkpoint, DateTime now, bool everyFact = false)
         {
             var fresh = checkpoint.VerifiedFacts.Where(f => f.IsFreshAt(now)).OrderByDescending(f => f.VerifiedAt).ToList();
-            var facts = fresh.Take(SeededFacts).ToList();
+            var facts = fresh.Take(everyFact ? int.MaxValue : SeededFacts).ToList();
             if (facts.Count > 0)
             {
                 sb.AppendLine(fresh.Count > facts.Count
-                    ? $"verified facts (the {facts.Count} newest of {fresh.Count}, newest first; read the others with your checkpoint tool):"
+                    ? $"verified facts (the {facts.Count} newest of {fresh.Count}, newest first; op=get of your checkpoint tool shows them all):"
                     : "verified facts (fresh, newest first):");
                 foreach (var fact in facts)
                     sb.AppendLine($"- {fact.Key} = {fact.Value}; verified={fact.VerifiedAt:O}" +

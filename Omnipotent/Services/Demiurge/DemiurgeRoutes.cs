@@ -56,8 +56,12 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>The settings as they are, with how much the model behind them holds at most.</summary>
         private async Task<JObject> WithContextCeilingAsync(StewardSettings settings, string? stewardID)
         {
+            // How much a model holds is learned from its catalogue and its refusals, and no store says when that changed.
+            Services.KliveAPI.Caching.CacheDeps.MarkUncacheable("the context window of the model in use");
             var answer = JObject.FromObject(settings, JsonSerializer.Create(CamelCase));
             answer["contextLimitCeiling"] = await parent.ContextCeilingAsync(stewardID);
+            // Not a setting in the file, but one to him: a page with several Stewards would need another request for each.
+            if (stewardID != null && parent.Store.GetSteward(stewardID) is { } steward) answer[StewardDesktopAllocation.SettingKey] = steward.DesktopAllocation.ToString();
             return answer;
         }
 

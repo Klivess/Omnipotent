@@ -35,11 +35,14 @@ internal static class ToolCallArguments
     internal const string PlaceholderProperty = "_arguments_not_valid_json";
     private const int PlaceholderChars = 240;
 
+    /// <summary>"timeout=5" or "path: /tmp/x" ahead of the object: an argument that stands outside it.</summary>
+    private static readonly System.Text.RegularExpressions.Regex NamedValue = new(@"[\w-]+\s*(?:=|:(?!//))\s*[^\s`{]");
+
     /// <param name="finishReason">Why the reply ended; "length" means the output limit cut it off.</param>
     internal static Reading Read(string? raw, string? finishReason = null)
     {
         string text = (raw ?? "").Trim().TrimStart('\uFEFF').TrimStart();
-        if (text.Length == 0) return new Reading(ToolArgumentState.Valid, "{}", null);
+        if (text.Length == 0) return finishReason == "length" ? CutOff(text, finishReason) : new Reading(ToolArgumentState.Valid, "{}", null);
         if (text == "null") return new Reading(ToolArgumentState.Repaired, "{}", null);
 
         if (IsObject(text)) return new Reading(ToolArgumentState.Valid, raw!.Contains('\uFEFF') ? text : raw, null);
@@ -61,7 +64,7 @@ internal static class ToolCallArguments
         string body = text[start..end], before = text[..start].Trim(), after = text[end..].Trim();
         // Words before the object, and fences, closing tags or a spare bracket after it, carry no arguments.
         // Anything that could be another argument does: dropping it would run a different call.
-        bool surroundingsCarryNothing = before.IndexOfAny(['"', '}', '[']) < 0
+        bool surroundingsCarryNothing = before.IndexOfAny(['"', '}', '[']) < 0 && !NamedValue.IsMatch(before)
             && (after.Length == 0 || after[0] != ',' && after.IndexOfAny(['"', '{', ':']) < 0
                 || SameObject(body, after));
         if (surroundingsCarryNothing && AsObject(body) is { } extracted)

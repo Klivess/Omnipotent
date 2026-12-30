@@ -653,12 +653,17 @@ namespace Omnipotent.Services.Demiurge
             int emptyResponses = 0;
             bool endedAtWorkSlice = false;
             var handover = new StewardHandoverNote();
+            // What was put into the conversation since the model last answered. If it refuses the request that carries them,
+            // nobody has read them, and the conversation they are in goes.
+            var unreadFromKlives = new List<string>();
+            var unreadReports = new List<string>();
             int productiveActions = 0;
             int dispatchedToolCalls = 0;
             int toolCalls = 0, modelTurns = 0;
             int sliceToolCalls = 0, sliceModelTurns = 0, sliceTokenBudget = 0;
             long wakePromptTokens = 0, wakeCompletionTokens = 0; // per-wake cost attribution
             long liveContextTokens = 0; // current request context, NOT cumulative billed prompt tokens
+            long carriedContextTokens = 0; // of the conversation as the last wake left it
             double wakeCostUsd = 0; // real per-wake spend (OpenRouter usage.cost), falls back to estimate
             bool wakeCostEstimated = false;
             string? lastCommittedTool = null;
@@ -770,6 +775,7 @@ namespace Omnipotent.Services.Demiurge
                         model, toolDefs),
                     StewardPromptContinuity.MessageBudget(sliceTokenBudget, maxOutputTokens, toolDefs, contextPolicy),
                     caller: llmCaller);
+                if (promptStart.Continued) carriedContextTokens = llm.GetToolSessionContextTokens(sessionId);
                 parent.EventLog.Append(WakeEvt(stewardID, wakeID, StewardEventTypes.Status, "system",
                     $"Prompt continuity: {promptStart.Reason}; appended ~{promptStart.AppendedTokens:N0} tokens " +
                     $"(full brief ~{promptStart.FullBriefTokens:N0})."));
@@ -881,6 +887,7 @@ namespace Omnipotent.Services.Demiurge
                                 (instantRepliesOn
                                     ? "He has been sent an instant acknowledgement in your voice. Act on this now; call reply_to_klives with the substance — the answer, the result, or a question — as soon as you have it, this turn if you already can."
                                     : "He is waiting on an answer: call reply_to_klives THIS turn, then carry on working. Do not save your response for the end of the wake."));
+                            unreadFromKlives.Add("Klives, who waits for your answer (reply_to_klives): " + steer.Text);
                             klivesInvolved = true;
                             repliedToKlives = false; // a new message earns its own answer
                             interactiveTurns = KlivesInteractiveTurns;
@@ -898,10 +905,13 @@ namespace Omnipotent.Services.Demiurge
 
                     if (agentSteerQueue.TryGetValue(stewardID, out var aq))
                         while (aq.TryDequeue(out var report))
+                        {
+                            unreadReports.Add(report);
                             llm.AppendUserMessageToToolSession(sessionId,
                                 (report.StartsWith("[approval]", StringComparison.Ordinal) || report.StartsWith("[watchdog]", StringComparison.Ordinal)
                                     || report.StartsWith("[computer", StringComparison.Ordinal)
                                     ? "SYSTEM NOTICE" : "MESSAGE FROM A SUB-AGENT") + $" (mid-wake — take this into account now): {report}");
+                        }
 
                     var budgetLease = await parent.Budget.TryAcquireLlmTurnAsync(stewardID, cts.Token);
                     if (budgetLease == null)
@@ -977,6 +987,9 @@ namespace Omnipotent.Services.Demiurge
                         }
                         finalModel = model = resp.Model ?? model;
                         Demiurge.KeepRequestsSendable(llm, sessionId, resp.RequestBytes);
+                        unreadFromKlives.Clear();
+                        unreadReports.Clear();
+                        if (resp.ContextWasCompacted) handover.ConversationWasShortened();
                         handover.Hear(resp.Response);
 
                     // Meter this round's spend against the budget. OpenRouter reports the ACTUAL cost in
@@ -1406,7 +1419,7 @@ namespace Omnipotent.Services.Demiurge
                 outcome = StewardEventTypes.WakeDeferred;
                 outcomeText = $"Wake deferred before model dispatch: {ex.Message} Automatic retry after {retryAt:O}.";
             }
-            catch (RemoteLLMException ex) when (parent.RefusedAsTooLong(ex, liveContextTokens))
+            catch (RemoteLLMException ex) when (modelResponses > 0 && parent.RefusedAsTooLong(ex, liveContextTokens))
             {
                 // The model holds less than it was thought to. Ended like any full conversation: the work goes straight on.
                 endedAtWorkSlice = true;
@@ -1415,7 +1428,8 @@ namespace Omnipotent.Services.Demiurge
                 {
                     Kind = "work-slice",
                     Summary = StewardWorkSliceBoundary.ResumeSummary("the model refused the conversation as too long",
-                        Array.Empty<string?>(), lastCommittedTool, lastCommittedResult, null, handover),
+                        Array.Empty<string?>(), lastCommittedTool, lastCommittedResult, null, handover,
+                        unreadFromKlives.Concat(unreadReports).ToList()),
                     RecordedBy = "commander",
                     ToolName = "resume",
                 });
@@ -1430,10 +1444,21 @@ namespace Omnipotent.Services.Demiurge
                 DateTime retryAt = StewardWakeRecovery.AutomaticRetryAt(ex, flatFeeProvider);
                 // The model answered earlier in this wake, so it is this conversation the provider refuses. The
                 // next wake opens a new one from the durable state; nothing is gained by resting first.
-                if (modelResponses > 0 && refusedConversations.StartsAfresh(ex, stewardID, DateTime.UtcNow))
+                // One carried over from the last wake can be too long for the model of this one, from its first request on.
+                if (modelResponses > 0 ? refusedConversations.StartsAfresh(ex, stewardID, DateTime.UtcNow) : parent.RefusedAsTooLong(ex, carriedContextTokens))
                 {
                     retryAt = DateTime.UtcNow.AddSeconds(30);
                     await parent.DropConversationAsync(SessionOf(stewardID));
+                    // The queue offers its own messages again. What he wrote and what the agent noted is only in there.
+                    if (handover.Text != null || unreadFromKlives.Count > 0)
+                        parent.RuntimeState.SetResumeAction(stewardID, new StewardResumeAction
+                        {
+                            Kind = "work-slice",
+                            Summary = StewardWorkSliceBoundary.ResumeSummary("the provider refused the conversation",
+                                Array.Empty<string?>(), lastCommittedTool, lastCommittedResult, null, handover, unreadFromKlives),
+                            RecordedBy = "commander",
+                            ToolName = "resume",
+                        });
                 }
                 // A provider failure is telemetry, never an autonomous Steward veto. Keep the
                 // circuit finite so a restored provider or adjusted route can recover itself.
@@ -2133,9 +2158,8 @@ namespace Omnipotent.Services.Demiurge
                 },
                 Durable = kind != StewardWakeTriggerKind.Keepalive,
                 DiscardWhenInapplicable = kind == StewardWakeTriggerKind.Keepalive,
-                // Several alarms in a row are one: each says how things stand now.
                 CoalescingKey = kind == StewardWakeTriggerKind.Keepalive ? "keepalive"
-                    : text.StartsWith(RecoveryPrefix, StringComparison.Ordinal) ? "watchdog" : null,
+                    : text.StartsWith(RecoveryPrefix, StringComparison.Ordinal) ? StewardWatchdog.CoalescingKey(text) : null,
                 AllowedDispositions = new List<StewardExecutionDisposition>
                 {
                     StewardExecutionDisposition.Running,

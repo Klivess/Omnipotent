@@ -185,6 +185,9 @@ namespace Omnipotent.Services.Demiurge
             int rollover = Math.Max(1, (int)Math.Floor(contextWindow * 0.80));
             if (configuredWorkSliceTokenBudget > 0)
                 rollover = Math.Min(rollover, configuredWorkSliceTokenBudget);
+            // Renewing a conversation keeps what matters, after asking the agent; compaction clips what is old without a word.
+            // So where there is room for both, compaction comes after the point at which it is renewed.
+            compactionTrigger = Math.Max(compactionTrigger, (int)Math.Min(promptCapacity, rollover * 1.05));
 
             return new StewardContextWindowPolicy(
                 contextWindow,

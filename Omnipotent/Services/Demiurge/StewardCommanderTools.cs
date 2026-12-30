@@ -647,7 +647,7 @@ namespace Omnipotent.Services.Demiurge
                 case "get_checkpoint":
                 {
                     if (RuntimeState == null) return new CommanderToolResult("Typed checkpoint state is unavailable.");
-                    return new CommanderToolResult(RuntimeState.DescribeForWake(steward.StewardID));
+                    return new CommanderToolResult(RuntimeState.DescribeForWake(steward.StewardID, everyFact: true));
                 }
 
                 case "update_checkpoint":

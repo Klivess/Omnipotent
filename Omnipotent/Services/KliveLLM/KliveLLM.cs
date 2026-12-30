@@ -1614,6 +1614,19 @@ namespace Omnipotent.Services.KliveLLM
             return Math.Max(1, safeTotal - output - toolsAndEnvelope);
         }
 
+        /// <summary>Estimates are a third too high for most text, which over a window of a million tokens is some 250,000:
+        /// the conversation was cut down long before it was full. Once a large request has been counted by the provider,
+        /// a limit in real tokens is turned into what the estimate says at that size.</summary>
+        internal static int InEstimatedTokens(int realTokens, double measuredPerEstimated) =>
+            measuredPerEstimated <= 0 ? realTokens : (int)Math.Min(int.MaxValue, realTokens / Math.Clamp(measuredPerEstimated, 0.6, 1.3));
+
+        internal static double MeasuredPerEstimated(int promptTokens, IEnumerable<HFWrapper.HFMessage> sent, IReadOnlyList<HFWrapper.HFTool>? tools, double before)
+        {
+            if (promptTokens < 20_000) return before; // too small to say much
+            long estimated = (long)EstimateToolSessionTokens(sent) + EstimateToolDefinitionTokens(tools);
+            return estimated <= 0 ? before : (double)promptTokens / estimated;
+        }
+
         internal static int EstimateToolSessionTokens(IEnumerable<HFWrapper.HFMessage> messages)
         {
             int total = 0;
@@ -1871,14 +1884,14 @@ namespace Omnipotent.Services.KliveLLM
                         + EstimateToolDefinitionTokens(tools)
                         + 256;
                     fixedRequestExceedsWindow = fixedRequestTokens >= safeTotal;
-                    preflightMessageBudget = CalculateToolSessionMessageBudget(
+                    preflightMessageBudget = InEstimatedTokens(CalculateToolSessionMessageBudget(
                         contextWindowTokensOverride.Value,
                         Math.Max(0, maxTokensOverride ?? 0),
-                        tools);
+                        tools), session.measuredPerEstimated);
                     // A real provider window is a hard policy and therefore overrides an old
                     // compactAbove=0 "disable generic compaction" choice made by Demiurge.
                     compactAbove = compactAbove > 0
-                        ? Math.Min(compactAbove, preflightMessageBudget.Value)
+                        ? Math.Min(InEstimatedTokens(compactAbove, session.measuredPerEstimated), preflightMessageBudget.Value)
                         : preflightMessageBudget.Value;
                 }
                 // THE DEAD ZONE. A wake that goes quiet mid-flight — a long tool call, a timer
@@ -2101,6 +2114,7 @@ namespace Omnipotent.Services.KliveLLM
                     AnthropicBlocks = normalized.Adapted ? null : msg?.AnthropicBlocks,
                 });
                 session.lastPromptTokens = response.usage?.prompt_tokens ?? 0;
+                session.measuredPerEstimated = MeasuredPerEstimated(session.lastPromptTokens, snapshot, tools, session.measuredPerEstimated);
                 session.lastCompletionTokens = response.usage?.completion_tokens ?? 0;
                 session.lastUpdated = DateTime.UtcNow;
                 session.lastCacheMessageCount = snapshot.Count;
@@ -4617,6 +4631,8 @@ namespace Omnipotent.Services.KliveLLM
             public string sessionId;
             public DateTime lastUpdated;
             public int lastPromptTokens;
+            /// <summary>Real tokens for each estimated one, from the last large request; 0 before there was one.</summary>
+            internal double measuredPerEstimated;
             public int lastCompletionTokens;
             public ChatHistory chatHistory;
 

@@ -2633,20 +2633,22 @@ namespace Omnipotent.Services.Demiurge
                 // Nobody has said how much some models hold. A guess would cut them down to 32,000 tokens; the limit they
                 // lived with until now is the better one, until the model refuses something.
                 int window = UnknownModelWindow, maxOutput = requestedMaxOutputTokens;
+                bool sizeKnown = false;
                 string served = model;
                 try
                 {
                     var known = await llm.GetActiveModelContextAsync(ct: ct, caller: lane);
                     (served, maxOutput) = (known.Model, Math.Max(known.MaxOutputTokens, requestedMaxOutputTokens));
-                    if (known.Source != "default") window = known.ContextWindowTokens;
+                    if (known.Source != "default") (window, sizeKnown) = (known.ContextWindowTokens, true);
                 }
                 // Not knowing a model's size is no reason for a wake to fail.
                 catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
                 {
                     if (contextUnknown.TryAdd(model, ex.Message)) ServiceLog($"Demiurge: the context window of {model} could not be read, so {window:N0} tokens are assumed: {ex.Message}");
                 }
+                int holds = WithinRefused(model, WithinRefused(served, window));
                 return DemiurgeContextBudget.CreateContextWindowPolicy(
-                    ContextLimits(model, WithinRefused(model, WithinRefused(served, window)), maxOutput),
+                    ContextLimits(model, holds, maxOutput) with { AllRoutesResolved = sizeKnown || holds < window },
                     requestedMaxOutputTokens, configuredWorkSliceTokenBudget) with { OpenRouter = false };
             }
 
@@ -2674,7 +2676,7 @@ namespace Omnipotent.Services.Demiurge
                 var lane = KliveLLM.LlmConsumerCatalog.Callers.DemiurgeCommander;
                 var policy = await ResolveContextPolicyAsync((KliveLLM.KliveLLM)services[0], stewardID == null ? lane : lane.For(stewardID),
                     StewardSettings.Defaults.CommanderMaxOutputTokens, int.MaxValue, quick.Token).WaitAsync(quick.Token);
-                return policy?.WorkSliceTokenBudget;
+                return policy is { CatalogComplete: true } ? policy.WorkSliceTokenBudget : null; // else it is a guess
             }
             catch (Exception) { return null; }
         }
@@ -2722,6 +2724,9 @@ namespace Omnipotent.Services.Demiurge
             // A short conversation is not what was wrong, and a new one would not be shorter.
             if (liveContextTokens < 40_000) return false;
             if (ex.StatusCode == System.Net.HttpStatusCode.RequestEntityTooLarge) return true; // its megabytes, not its tokens: says nothing about the model
+            // "Too many tokens" is also how a provider says "too many a minute", and that is over in a moment.
+            if (ex.Kind is KliveLLM.RemoteLLMFailureKind.RateLimited or KliveLLM.RemoteLLMFailureKind.InsufficientProviderCredit
+                || ex.StatusCode == System.Net.HttpStatusCode.TooManyRequests) return false;
             if (!KliveLLM.ModelContextRegistry.LooksLikeContextOverflow(ex.Message)) return false;
             int holds = KliveLLM.ModelContextRegistry.ParseStatedLimit(ex.Message) is { } stated && stated >= 16_000
                 ? stated : (int)Math.Min(int.MaxValue, liveContextTokens);

@@ -490,6 +490,8 @@ namespace Omnipotent.Services.Demiurge
             string? finalReport = null;
             bool endedAtWorkSlice = false;
             var handover = new StewardHandoverNote();
+            // Put into the conversation since the model last answered: read by nobody if it refuses the request that carries them.
+            var unreadMessages = new List<string>();
             bool assignmentNeedsCommanderFollowup = false;
             bool reportedToCommander = false;
             // The worker reported a checkpoint but still owns the mission, so the wake ends while the
@@ -504,6 +506,7 @@ namespace Omnipotent.Services.Demiurge
             int sliceToolCalls = 0, sliceModelTurns = 0, sliceTokenBudget = 0;
             long wakePromptTokens = 0, wakeCompletionTokens = 0; // per-wake cost attribution
             long liveContextTokens = 0; // current request context, not cumulative billed usage
+            long carriedContextTokens = 0; // of the conversation as the last wake left it
             double wakeCostUsd = 0; // real per-wake spend (OpenRouter usage.cost), falls back to estimate
             bool wakeCostEstimated = false;
             string? lastCommittedTool = null;
@@ -595,6 +598,7 @@ namespace Omnipotent.Services.Demiurge
                         model, toolDefs),
                     StewardPromptContinuity.MessageBudget(sliceTokenBudget, maxOutputTokens, toolDefs, contextPolicy),
                     caller: llmCaller);
+                if (promptStart.Continued) carriedContextTokens = llm.GetToolSessionContextTokens(sessionId);
                 parent.EventLog.Append(Evt(stewardID, wakeID, agent.AgentID, StewardEventTypes.Status,
                     $"Prompt continuity: {promptStart.Reason}; appended ~{promptStart.AppendedTokens:N0} tokens " +
                     $"(full brief ~{promptStart.FullBriefTokens:N0})."));
@@ -652,7 +656,10 @@ namespace Omnipotent.Services.Demiurge
                     // only at a turn boundary so tool_call/tool_result pairing stays valid.
                     if (steerQueue.TryGetValue(steerKey, out var sq))
                         while (sq.TryDequeue(out var steer))
+                        {
+                            unreadMessages.Add(steer);
                             llm.AppendUserMessageToToolSession(sessionId, $"NEW MESSAGE (mid-wake — take this into account now): {steer}");
+                        }
 
                     var budgetLease = await parent.Budget.TryAcquireLlmTurnAsync(stewardID, cts.Token);
                     if (budgetLease == null)
@@ -715,6 +722,8 @@ namespace Omnipotent.Services.Demiurge
                         }
                         finalModel = model = resp.Model ?? model;
                         Demiurge.KeepRequestsSendable(llm, sessionId, resp.RequestBytes);
+                        unreadMessages.Clear();
+                        if (resp.ContextWasCompacted) handover.ConversationWasShortened();
                         handover.Hear(resp.Response);
 
                     if (resp.PromptTokens > 0 || resp.CompletionTokens > 0)
@@ -1152,7 +1161,7 @@ namespace Omnipotent.Services.Demiurge
                 outcome = StewardEventTypes.WakeDeferred;
                 outcomeText = $"Agent {agent.AgentID} wake deferred before model dispatch: {ex.Message} Automatic retry after {retryAt:O}.";
             }
-            catch (RemoteLLMException ex) when (parent.RefusedAsTooLong(ex, liveContextTokens))
+            catch (RemoteLLMException ex) when (modelResponses > 0 && parent.RefusedAsTooLong(ex, liveContextTokens))
             {
                 // The model holds less than it was thought to. Ended like any full conversation: the work goes straight on.
                 endedAtWorkSlice = true;
@@ -1161,7 +1170,7 @@ namespace Omnipotent.Services.Demiurge
                 {
                     Kind = "work-slice",
                     Summary = StewardWorkSliceBoundary.ResumeSummary("the model refused the conversation as too long",
-                        Array.Empty<string?>(), lastCommittedTool, lastCommittedResult, null, handover),
+                        Array.Empty<string?>(), lastCommittedTool, lastCommittedResult, null, handover, unreadMessages),
                     RecordedBy = agent.AgentID,
                     ToolName = "resume",
                 });
@@ -1174,10 +1183,24 @@ namespace Omnipotent.Services.Demiurge
                 DateTime retryAt = StewardWakeRecovery.AutomaticRetryAt(ex, flatFeeProvider);
                 // The model answered earlier in this wake, so it is this conversation the provider refuses. The
                 // next wake opens a new one from the durable state; nothing is gained by resting first.
-                if (modelResponses > 0 && refusedConversations.StartsAfresh(ex, stewardID + "/" + agent.AgentID, DateTime.UtcNow))
+                // One carried over from the last wake can be too long for the model of this one, from its first request on.
+                if (modelResponses > 0 ? refusedConversations.StartsAfresh(ex, stewardID + "/" + agent.AgentID, DateTime.UtcNow)
+                    : parent.RefusedAsTooLong(ex, carriedContextTokens))
                 {
                     retryAt = DateTime.UtcNow.AddSeconds(30);
                     await parent.DropConversationAsync($"demiurge-agent-{stewardID}-{agent.AgentID}");
+                    // The queue offers its own messages again. The rest, and what the agent noted, is only in there.
+                    var own = activeWakes.TryGetValue(Key(stewardID, agent.AgentID), out var wake) && wake.WakeID == wakeID
+                        ? unreadMessages.Where(text => !wake.SteeredByQueue.Any(offered => StewardCommanderRunner.SameStimulus(text, offered))).ToList() : unreadMessages;
+                    if (handover.Text != null || own.Count > 0)
+                        parent.RuntimeState.SetAgentResumeAction(stewardID, agent.AgentID, new StewardResumeAction
+                        {
+                            Kind = "work-slice",
+                            Summary = StewardWorkSliceBoundary.ResumeSummary("the provider refused the conversation",
+                                Array.Empty<string?>(), lastCommittedTool, lastCommittedResult, null, handover, own),
+                            RecordedBy = agent.AgentID,
+                            ToolName = "resume",
+                        });
                 }
                 var failure = StewardProviderFailure.ToExecutionFailure(ex, wakeID);
                 // Provider labels describe the failed attempt, not permission to permanently
@@ -1442,7 +1465,7 @@ THE STEWARD'S GOAL (context, not your whole job): {steward.Goal}";
                 {
                     sb.BeginSection("resume","── EXACT RESUME ACTION (durable checkpoint) ──");
                     sb.AppendLine(DemiurgeContextBudget.TruncateToTokens(
-                        StewardPromptHygiene.ScrubState(resume.Summary), 1800)); // what it wrote down for itself is in there
+                        StewardPromptHygiene.ScrubState(resume.Summary), 4000)); // what it wrote down for itself is in there, and messages nobody has read yet
                 }
             }
             catch { }

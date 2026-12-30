@@ -29,6 +29,15 @@
         private static readonly TimeSpan TickInterval = TimeSpan.FromMinutes(2);
         /// <summary>How an alarm that restarts the Commander begins, in its inbox and in its brief.</summary>
         internal const string AlarmPrefix = "[watchdog recovery]";
+        private const string AboutWorker = " About worker ";
+
+        /// <summary>Several alarms in a row about the same agent are one, the newest: each says how things stand now.</summary>
+        internal static string CoalescingKey(string alarm)
+        {
+            const string about = AlarmPrefix + AboutWorker;
+            int end = alarm.StartsWith(about, StringComparison.Ordinal) ? alarm.IndexOf(':', about.Length) : -1;
+            return end < 0 ? "watchdog" : "watchdog:" + alarm[about.Length..end];
+        }
         private static readonly TimeSpan ForceWakePacing = TimeSpan.FromMinutes(15); // min gap between self-heals
         private static readonly TimeSpan HealWindow = TimeSpan.FromHours(3);         // window for "it keeps happening"
         private const int HealsBeforeEscalation = 3;                                 // heals in window before pinging Klives
@@ -380,7 +389,7 @@
                 // Only the diagnosed worker was cancelled. Its healthy commander keeps its
                 // conversation and in-flight actions, and receives the recovery report in place.
                 if (!parent.CommanderRunner.NudgeActiveWake(current, recoveryAdvice))
-                    parent.CommanderRunner.Wake(current, $"{AlarmPrefix} {recoveryAdvice}");
+                    parent.CommanderRunner.Wake(current, $"{AlarmPrefix}{AboutWorker}{wedgedAgentID}: {recoveryAdvice}");
             }
             else
                 parent.CommanderRunner.ForceWake(current, recoveryAdvice);

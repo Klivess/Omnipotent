@@ -68,7 +68,8 @@ public static class StewardWorkSliceBoundary
         $"call{(completedCalls == 1 ? "" : "s")}) was executed and every result was committed before rollover.";
 
     public static string ResumeSummary(string reason, IEnumerable<string?> toolNames,
-        string? lastToolName = null, string? lastResult = null, string? modelStatus = null, StewardHandoverNote? handover = null)
+        string? lastToolName = null, string? lastResult = null, string? modelStatus = null, StewardHandoverNote? handover = null,
+        IReadOnlyCollection<string>? unread = null)
     {
         string batch = string.Join(", ", toolNames.Where(x => !string.IsNullOrWhiteSpace(x)).Distinct());
         var parts = new List<string>
@@ -77,10 +78,14 @@ public static class StewardWorkSliceBoundary
             (batch.Length == 0 ? "" : $" ({batch})") +
             " and continue the active assignment now from current external state."
         };
-        if (handover?.Text is { } note) parts.Add("What you wrote down for yourself a moment ago:\n" + Clip(note, 4000) + "\n");
-        else if (!string.IsNullOrWhiteSpace(modelStatus)
+        if (handover?.Text is { } note) parts.Add("What you wrote down for yourself when that conversation was nearly full:\n" + Clip(note, StewardHandoverNote.Kept) + "\n");
+        // It went on working after the note, so what it said last is news.
+        if (!string.IsNullOrWhiteSpace(modelStatus) && !modelStatus.Contains(StewardHandoverNote.Marker, StringComparison.OrdinalIgnoreCase)
             && !StewardPromptHygiene.ContainsContextBookkeeping(modelStatus))
             parts.Add("Agent's last stated status/plan: " + Clip(modelStatus, 1200));
+        if (unread is { Count: > 0 })
+            parts.Add("These arrived just before that conversation ended, and you have not read or answered them yet:\n"
+                + string.Join("\n", unread.Select(message => "- " + Clip(message, 4000))) + "\n");
         if (!string.IsNullOrWhiteSpace(lastResult))
             parts.Add($"Latest committed result{(string.IsNullOrWhiteSpace(lastToolName) ? "" : " from " + lastToolName)}: " +
                 Clip(lastResult, 1600));
@@ -97,7 +102,9 @@ public static class StewardWorkSliceBoundary
 /// </summary>
 public sealed class StewardHandoverNote
 {
-    private const string Marker = "HANDOVER:";
+    internal const string Marker = "HANDOVER:";
+    /// <summary>In characters, and the agent is told: a note cut short without a word is worse than a shorter one.</summary>
+    internal const int Kept = 6000;
     private bool asked;
 
     public string? Text { get; private set; }
@@ -110,8 +117,15 @@ public sealed class StewardHandoverNote
         return "NOTE TO SELF NEEDED: this conversation is nearly full. A new one takes over by itself, and your work goes straight on in it, " +
             "but it knows only your brief and what you write down now. In your next message write " + Marker + " followed by what is finished, " +
             "what you were in the middle of, the exact next action, and every detail you would otherwise have to look up again " +
-            "(addresses, file paths, names of buttons, which account, numbers found). It is carried over word for word. " +
+            $"(addresses, file paths, names of buttons, which account, numbers found). Up to {Kept:N0} characters of it are carried over word for word. " +
             "Then keep working in the same message; do not stop, report or wrap up because of this.";
+    }
+
+    /// <summary>The conversation was shortened after all and goes on, maybe for hours: a note from before that is old by its end.</summary>
+    public void ConversationWasShortened()
+    {
+        asked = false;
+        Text = null;
     }
 
     /// <summary>Reads an answer of the model after it was asked. What it says last counts.</summary>

@@ -18,13 +18,11 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         internal static bool TryReadSpec(StimulusHookRecord hook, out DateTime firstRunUtc, out TimeSpan period)
         {
             JObject spec;
-            try { spec = JObject.Parse(string.IsNullOrWhiteSpace(hook.SourceSpecJson) ? "{}" : hook.SourceSpecJson); }
-            catch { spec = new JObject(); }
+            spec = StimulusAdapterManager.ParseSpec(hook.SourceSpecJson);
             int seconds = Math.Clamp(spec["intervalSeconds"]?.Value<int?>() ?? 3600, 5, 365 * 24 * 60 * 60);
             period = TimeSpan.FromSeconds(seconds);
             firstRunUtc = hook.CreatedAt.ToUniversalTime().AddSeconds(seconds);
             if (spec["firstRunUtc"] is not JToken first) return true;
-            if (first.Type == JTokenType.Date) { firstRunUtc = first.Value<DateTime>().ToUniversalTime(); return true; }
             if (first.Type != JTokenType.String || !DateTimeOffset.TryParse(first.Value<string>(), CultureInfo.InvariantCulture,
                     DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsed)) return false;
             firstRunUtc = parsed.UtcDateTime;

@@ -14,7 +14,7 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>Tools whose answer is what stands on the screen. A clipboard is not one: what lies in it is as a rule a
         /// password on its way somewhere, and nothing around it says so.</summary>
-        private static bool ReadsScreen(string toolName) => toolName is "computer_browser_inspect" or "computer_browser_action" or "computer_cdp"
+        private static bool ReadsScreen(string toolName) => toolName is "computer_browser_inspect" or "computer_browser_action"
             or "computer_read_screen" or "computer_window_state";
 
         /// <summary>The text for the history, or null to keep the result as it is.</summary>

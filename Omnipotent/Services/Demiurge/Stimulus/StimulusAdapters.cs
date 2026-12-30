@@ -731,7 +731,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
             return bus.IngestAsync(hook, payload, artifactIDs);
         }
 
-        private static JObject ParseSpec(string json)
+        internal static JObject ParseSpec(string json)
         {
             try
             {
