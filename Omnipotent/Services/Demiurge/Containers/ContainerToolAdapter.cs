@@ -212,6 +212,8 @@ namespace Omnipotent.Services.Demiurge.Containers
             public List<ComputerFrame> Frames { get; init; } = new();
             public int Width { get; init; }
             public int Height { get; init; }
+            /// <summary>The output before <see cref="Text"/> was cut to size, for a caller that can save it.</summary>
+            public string? WholeText { get; init; }
             public static ContainerToolResult Ok(string text, byte[]? jpeg = null) => new(true, text, jpeg);
             public static ContainerToolResult Fail(string text, ContainerToolFailureKind kind = ContainerToolFailureKind.Semantic) =>
                 new(false, text) { FailureKind = kind };
@@ -2345,8 +2347,11 @@ namespace Omnipotent.Services.Demiurge.Containers
             // NOT resolved here: arbitrary shell stdout could echo them back to the model. Secrets
             // remain confined to computer_type's one-way keystroke substitution path, and any value
             // typed through it that a page or file later echoes into this output is masked.
-            return new ContainerToolResult(result.Success, Scrub(result.Format()))
+            string whole = Scrub(result.Format(int.MaxValue));
+            string shown = Scrub(result.Format());
+            return new ContainerToolResult(result.Success, shown)
             {
+                WholeText = whole.Length > shown.Length ? whole : null,
                 // A user command's non-zero exit is not evidence that the desktop, VNC, or image
                 // is broken. Timeouts/transport exceptions are surfaced by the outer adapter.
                 FailureKind = result.Success ? ContainerToolFailureKind.None : ContainerToolFailureKind.Semantic,

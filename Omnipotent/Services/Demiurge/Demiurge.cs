@@ -495,6 +495,8 @@ namespace Omnipotent.Services.Demiurge
                 catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: artifact retention sweep failed"); }
                 try { Files.CleanupExpiredUploads(); }
                 catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: expired shared-file upload cleanup failed"); }
+                try { foreach (var steward in Store.ListStewards()) StewardToolOutput.Sweep(steward.StewardID, DateTime.UtcNow); }
+                catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: cleanup of saved tool output failed"); }
                 try { await ReapContainersAsync(); }
                 catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: container reap failed"); }
             }, null, TimeSpan.FromMinutes(10), TimeSpan.FromHours(1));
@@ -3149,7 +3151,8 @@ namespace Omnipotent.Services.Demiurge
             {
                 try
                 {
-                    string fetched = await rag.WebFetchAsync(url);
+                    // More than fits: the tool shows its start and end and keeps the whole page in a file.
+                    string fetched = await rag.WebFetchAsync(url, WebFetchMaxTokens);
                     if (!StewardWebResearch.LooksBlocked(fetched))
                         return StewardWebResearch.DecodeObfuscatedEmails(fetched);
                     failure = StewardWebResearch.Summarize(fetched);
@@ -3164,6 +3167,8 @@ namespace Omnipotent.Services.Demiurge
             return $"Web fetch failed: {failure} The desktop-browser fallback was also unavailable. "
                 + "Open the URL yourself with computer_navigate and read it with computer_browser_inspect mode=dom.";
         }
+
+        private const int WebFetchMaxTokens = 250_000;
 
         /// <summary>Navigates the acting agent's desktop browser to a URL and returns its DOM text.</summary>
         private async Task<string?> FetchThroughDesktopBrowserAsync(
@@ -3543,6 +3548,13 @@ namespace Omnipotent.Services.Demiurge
                     await SettleAsync(false, ContainerToolAdapter.ContainerToolFailureKind.Cancelled, null);
                     throw;
                 }
+                if (result.WholeText != null)
+                    result = result with
+                    {
+                        Text = (await StewardToolOutput.FitAsync(steward.StewardID,
+                            StewardAgentRuntime.Segment(steward.DesktopAllocation, actingAgentID), toolName, result.WholeText,
+                            DemiurgeContextBudget.TerminalResultBudget, ct)).ToString(),
+                    };
                 string? money = await SettleAsync(result.Success, result.FailureKind, result.Text);
                 if (earlier != null) result = result with { Text = result.Text + "\nEarlier press: " + earlier };
                 if (money != null) result = result with { Text = result.Text + "\n" + money };

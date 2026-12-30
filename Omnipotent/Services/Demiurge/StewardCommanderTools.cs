@@ -230,7 +230,8 @@ namespace Omnipotent.Services.Demiurge
         /// hold the agent's wake. What arrived before the limit is returned, marked as cut.
         /// </summary>
         internal static async Task<CommanderToolResult> SendBoundedAsync(
-            HttpClient client, HttpRequestMessage msg, TimeSpan budget, CancellationToken ct)
+            HttpClient client, HttpRequestMessage msg, TimeSpan budget, CancellationToken ct,
+            Func<string, Task<FittedOutput>>? fit = null)
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
             deadline.CancelAfter(budget);
@@ -243,9 +244,10 @@ namespace Omnipotent.Services.Demiurge
             using (resp)
             {
                 var (text, cut) = await ReadBoundedTextAsync(resp.Content, HttpResponseMaxBytes, budget, deadline.Token, ct);
+                var shown = fit != null ? await fit(text)
+                    : new FittedOutput(DemiurgeContextBudget.TruncateToTokens(text, DemiurgeContextBudget.ToolResultBudget), null);
                 return new CommanderToolResult($"HTTP {(int)resp.StatusCode} {resp.StatusCode}{cut}\n" +
-                    FenceUntrusted("http response",
-                        DemiurgeContextBudget.TruncateToTokens(text, DemiurgeContextBudget.ToolResultBudget)))
+                    FenceUntrusted("http response", shown.Text) + (shown.Note == null ? "" : "\n" + shown.Note))
                 { Succeeded = resp.IsSuccessStatusCode };
             }
         }
@@ -1711,7 +1713,8 @@ namespace Omnipotent.Services.Demiurge
                     if (WebFetchAsync == null) return new CommanderToolResult("Knowledge service unavailable.");
                     string url = (string?)a["url"] ?? "";
                     if (string.IsNullOrWhiteSpace(url)) return new CommanderToolResult("Provide a 'url'.");
-                    return new CommanderToolResult(FenceWebResult("web page", await WebFetchAsync(url)));
+                    var page = await FitAsync(tool, await WebFetchAsync(url), ct);
+                    return new CommanderToolResult(FenceWebResult("web page", page.Text) + (page.Note == null ? "" : "\n" + page.Note));
                 }
 
                 // ── KliveMail: first-class inbox tools (in-process; NO HTTP call, NO auth header,
@@ -2049,7 +2052,7 @@ namespace Omnipotent.Services.Demiurge
                         using var msg = new HttpRequestMessage(new HttpMethod(method), uri);
                         if (body != null && method != "GET") msg.Content = new StringContent(body, Encoding.UTF8,
                             (string?)a["contentType"] ?? "application/json");
-                        return await SendBoundedAsync(publicHttp, msg, HttpRequestBudget, ct);
+                        return await SendBoundedAsync(publicHttp, msg, HttpRequestBudget, ct, text => FitAsync(tool, text, ct));
                     }
                     catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                     catch (Exception ex) when (FindPrivateTargetRefusal(ex) is { } refused) { return FailedResult(refused.Message); }
@@ -2062,6 +2065,7 @@ namespace Omnipotent.Services.Demiurge
                     if (path.Length == 0) return new CommanderToolResult("Provide 'path'.");
                     int startLine = Math.Max(1, (int?)a["startLine"] ?? 1);
                     int maxLines = Math.Clamp((int?)a["maxLines"] ?? 400, 1, 4000);
+                    path = StewardAgentRuntime.ToVolumePath(RuntimeSegment, path);
                     if (ResolveVolumePath(path).path is { } onDisk
                         && IsBrowserProfilePath(Path.GetRelativePath(VolumeRoot(), onDisk)))
                         return FailedResult(BrowserProfileRefusal);
@@ -2071,16 +2075,14 @@ namespace Omnipotent.Services.Demiurge
                         if (error != null) return new CommanderToolResult(error);
                         if (!File.Exists(physical)) return new CommanderToolResult($"No file at {path}.");
                         string fallbackText = await File.ReadAllTextAsync(physical!, ct);
-                        return new CommanderToolResult(DemiurgeContextBudget.TruncateToTokens(
-                            SliceTextLines(fallbackText, startLine, maxLines), DemiurgeContextBudget.ToolResultBudget));
+                        return new CommanderToolResult(SliceTextLines(fallbackText, startLine, maxLines));
                     }
                     try
                     {
                         if (IsBrowserProfilePath(Files.NormalizeStewardPath(steward.StewardID, path, allowManagedMetadata: true)))
                             return FailedResult(BrowserProfileRefusal);
                         string text = await Files.ReadTextAsync(steward.StewardID, path, 2 * 1024 * 1024, ct);
-                        return new CommanderToolResult(DemiurgeContextBudget.TruncateToTokens(
-                            SliceTextLines(text, startLine, maxLines), DemiurgeContextBudget.ToolResultBudget));
+                        return new CommanderToolResult(SliceTextLines(text, startLine, maxLines));
                     }
                     catch (Exception ex) { return FileToolError(ex); }
                 }
@@ -2349,8 +2351,8 @@ namespace Omnipotent.Services.Demiurge
                         var d = await HostShell.RunPowerShellDetachedAsync(ps, workingDir: workingDirectory, ct: ct);
                         return new CommanderToolResult(d.Format());
                     }
-                    var r = await HostShell.RunPowerShellAsync(ps, TimeSpan.FromSeconds(Math.Clamp(secs, 1, 900)), workingDir: workingDirectory, ct: ct);
-                    return MaskHostResult(new CommanderToolResult(DemiurgeContextBudget.TruncateToTokens(r.Format(), DemiurgeContextBudget.ToolResultBudget)) { Succeeded = r.Success });
+                    var r = await HostShell.RunPowerShellAsync(ps, TimeSpan.FromSeconds(Math.Clamp(secs, 1, 900)), workingDir: workingDirectory, ct: ct, keptChars: HostOutputKeptChars);
+                    return new CommanderToolResult((await FitAsync(tool, MaskHostText(r.Format(int.MaxValue)), ct)).ToString()) { Succeeded = r.Success };
                 }
 
                 case "run_bash":
@@ -2366,8 +2368,8 @@ namespace Omnipotent.Services.Demiurge
                         var d = await HostShell.RunBashDetachedAsync(bash, workingDir: workingDirectory, ct: ct);
                         return new CommanderToolResult(d.Format());
                     }
-                    var r = await HostShell.RunBashAsync(bash, TimeSpan.FromSeconds(Math.Clamp(secs, 1, 900)), workingDir: workingDirectory, ct: ct);
-                    return MaskHostResult(new CommanderToolResult(DemiurgeContextBudget.TruncateToTokens(r.Format(), DemiurgeContextBudget.ToolResultBudget)) { Succeeded = r.Success });
+                    var r = await HostShell.RunBashAsync(bash, TimeSpan.FromSeconds(Math.Clamp(secs, 1, 900)), workingDir: workingDirectory, ct: ct, keptChars: HostOutputKeptChars);
+                    return new CommanderToolResult((await FitAsync(tool, MaskHostText(r.Format(int.MaxValue)), ct)).ToString()) { Succeeded = r.Success };
                 }
 
                 // ── stimulus hook CRUD (§5.1 — Commander side) ──
@@ -3447,7 +3449,7 @@ namespace Omnipotent.Services.Demiurge
                         "Rewrite it to finish sooner: honour CancellationToken, never wait on a task that may not finish, " +
                         "and split long work across several calls." +
                         (string.IsNullOrWhiteSpace(partial) ? "" : "\nOutput before the limit:\n" +
-                            DemiurgeContextBudget.TruncateToTokens(partial, DemiurgeContextBudget.ToolResultBudget)))
+                            await FitAsync("execute_csharp", MaskHostText(partial), ct)))
                     { Succeeded = false };
                 }
 
@@ -3462,7 +3464,7 @@ namespace Omnipotent.Services.Demiurge
                 string combined = string.Join("\n", new[] { output, ret }.Where(s => !string.IsNullOrWhiteSpace(s)));
                 return new CommanderToolResult(string.IsNullOrWhiteSpace(combined)
                     ? "Script ran with no output. Use Output(...) to report results."
-                    : DemiurgeContextBudget.TruncateToTokens(combined, DemiurgeContextBudget.ToolResultBudget));
+                    : (await FitAsync("execute_csharp", MaskHostText(combined), ct)).ToString());
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
@@ -3612,21 +3614,31 @@ namespace Omnipotent.Services.Demiurge
             return (path, null);
         }
 
-        private static string SliceTextLines(string text, int startLine, int maxLines)
+        /// <summary>The asked lines, as many as fit one result, with where to go on.</summary>
+        internal static string SliceTextLines(string text, int startLine, int maxLines)
         {
             string normalized = (text ?? "").Replace("\r\n", "\n").Replace('\r', '\n');
             string[] lines = normalized.Split('\n');
             int start = Math.Clamp(startLine - 1, 0, lines.Length);
-            int count = Math.Min(Math.Max(0, maxLines), lines.Length - start);
+            int asked = Math.Min(Math.Max(0, maxLines), lines.Length - start);
+            // Room for the line that says what is shown.
+            int room = DemiurgeContextBudget.ToolResultBudget * 4 - 120, count = 0;
+            for (; count < asked && room - lines[start + count].Length - 1 >= 0; count++) room -= lines[start + count].Length + 1;
             string body = string.Join("\n", lines.Skip(start).Take(count));
             if (start == 0 && count == lines.Length) return body;
+            if (count == 0 && asked > 0)
+                return $"[line {start + 1} of {lines.Length}, which is {lines[start].Length:N0} characters long; only its start fits. "
+                    + "computer_terminal can cut out another part of it.]\n"
+                    + DemiurgeContextBudget.TruncateToTokens(lines[start], DemiurgeContextBudget.ToolResultBudget - 60);
             string shown = count == 0 ? "no lines" : $"lines {start + 1}-{start + count}";
-            return $"[{shown} of {lines.Length}]\n{body}";
+            string more = count < asked ? $"; go on with startLine={start + count + 1}" : "";
+            return $"[{shown} of {lines.Length}{more}]\n{body}";
         }
 
         private async Task<CommanderToolResult> GrepStewardAsync(string pattern, string requestedPath, int maxResults,
             bool fixedString, bool caseSensitive, CancellationToken ct)
         {
+            requestedPath = StewardAgentRuntime.ToVolumePath(RuntimeSegment, requestedPath ?? "");
             var (physical, error) = ResolveVolumePath(string.IsNullOrWhiteSpace(requestedPath) ? "." : requestedPath);
             if (error != null) return new CommanderToolResult(error) { Succeeded = false };
             if (!File.Exists(physical) && !Directory.Exists(physical))
@@ -3945,19 +3957,22 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>Host shell and script output with stored secrets and credential-looking values masked,
         /// for the model and for the durable event log alike.</summary>
-        private CommanderToolResult MaskHostResult(CommanderToolResult result)
+        private CommanderToolResult MaskHostResult(CommanderToolResult result) => result with
         {
-            string Mask(string text)
-            {
-                try { return (KliveAgentService != null ? KliveAgentService.SecretGuard.MaskText(text) : KliveAgentSecretMasker.Mask(text)) ?? text; }
-                catch { return text; }
-            }
-            return result with
-            {
-                ResultText = Mask(result.ResultText),
-                AuditText = result.AuditText == null ? null : Mask(result.AuditText),
-            };
-        }
+            ResultText = MaskHostText(result.ResultText),
+            AuditText = result.AuditText == null ? null : MaskHostText(result.AuditText),
+        };
+
+        private string MaskHostText(string text) => StewardToolOutput.MaskInParts(text, KliveAgentService is { } agent ? part => agent.SecretGuard.MaskText(part) : null);
+
+        /// <summary>What a host script may print before the middle of it is dropped.</summary>
+        private const int HostOutputKeptChars = 1024 * 1024;
+
+        private string RuntimeSegment => StewardAgentRuntime.Segment(steward.DesktopAllocation, actingAgentID);
+
+        /// <summary>A result's text in the model's size, the whole of it saved when it is longer. Mask first.</summary>
+        private Task<FittedOutput> FitAsync(string tool, string text, CancellationToken ct) =>
+            StewardToolOutput.FitAsync(steward.StewardID, RuntimeSegment, tool, text, DemiurgeContextBudget.ToolResultBudget, ct);
 
         /// <summary>Stands in for the live KliveMail store in tests.</summary>
         internal Omnipotent.Services.KliveMail.Persistence.KliveMailRepository? MailRepository { get; set; }

@@ -35,17 +35,22 @@ namespace Omnipotent.Data_Handling
 
         private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(120);
 
+        /// <summary>Characters kept from the start of each stream; the last 64K are kept besides. A caller
+        /// that saves long output to a file asks for more.</summary>
+        private const int DefaultKeptChars = 64 * 1024;
+
         /// <summary>
         /// Runs a PowerShell script. Prefers PowerShell 7 (pwsh) and falls back to Windows
         /// PowerShell (powershell.exe). Runs with -NoProfile -NonInteractive and ExecutionPolicy
         /// Bypass so an unsigned throwaway script isn't blocked.
         /// </summary>
-        public static Task<ShellResult> RunPowerShellAsync(string script, TimeSpan? timeout = null, string? workingDir = null, CancellationToken ct = default)
+        public static Task<ShellResult> RunPowerShellAsync(string script, TimeSpan? timeout = null, string? workingDir = null, CancellationToken ct = default,
+            int keptChars = DefaultKeptChars)
         {
             string exe = ResolveOnPath("pwsh.exe") ?? ResolveOnPath("pwsh") ?? "powershell.exe";
             return RunWithScriptFileAsync(exe,
                 file => $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{file}\"",
-                ".ps1", WrapPowerShell(script), timeout, workingDir, "powershell", ct);
+                ".ps1", WrapPowerShell(script), timeout, workingDir, "powershell", ct, keptChars);
         }
 
         /// <summary>PowerShell itself exits zero after many failed native commands. Capture the
@@ -66,7 +71,8 @@ namespace Omnipotent.Data_Handling
         /// Runs a Bash script. Resolves bash from PATH (WSL/Git Bash on Windows). Returns a clear
         /// error result if no bash is installed rather than throwing.
         /// </summary>
-        public static async Task<ShellResult> RunBashAsync(string script, TimeSpan? timeout = null, string? workingDir = null, CancellationToken ct = default)
+        public static async Task<ShellResult> RunBashAsync(string script, TimeSpan? timeout = null, string? workingDir = null, CancellationToken ct = default,
+            int keptChars = DefaultKeptChars)
         {
             string? bash = ResolveOnPath("bash.exe") ?? ResolveOnPath("bash");
             if (bash == null)
@@ -77,7 +83,7 @@ namespace Omnipotent.Data_Handling
             try
             {
                 return await RunProcessAsync(bash, "--noprofile --norc -s", timeout ?? DefaultTimeout,
-                    workingDir, "bash", ct, script.Replace("\r\n", "\n"));
+                    workingDir, "bash", ct, script.Replace("\r\n", "\n"), keptChars);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
@@ -88,13 +94,13 @@ namespace Omnipotent.Data_Handling
 
         private static async Task<ShellResult> RunWithScriptFileAsync(
             string exe, Func<string, string> argsFor, string ext, string script,
-            TimeSpan? timeout, string? workingDir, string label, CancellationToken ct)
+            TimeSpan? timeout, string? workingDir, string label, CancellationToken ct, int keptChars)
         {
             string tempFile = Path.Combine(Path.GetTempPath(), "omni-shell-" + Guid.NewGuid().ToString("N") + ext);
             try
             {
                 await File.WriteAllTextAsync(tempFile, script, ct);
-                return await RunProcessAsync(exe, argsFor(tempFile), timeout ?? DefaultTimeout, workingDir, label, ct);
+                return await RunProcessAsync(exe, argsFor(tempFile), timeout ?? DefaultTimeout, workingDir, label, ct, keptChars: keptChars);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
@@ -108,7 +114,7 @@ namespace Omnipotent.Data_Handling
         }
 
         private static async Task<ShellResult> RunProcessAsync(string exe, string arguments, TimeSpan timeout, string? workingDir, string label, CancellationToken ct,
-            string? standardInput = null)
+            string? standardInput = null, int keptChars = DefaultKeptChars)
         {
             var psi = new ProcessStartInfo
             {
@@ -127,8 +133,8 @@ namespace Omnipotent.Data_Handling
             // Output is kept as a bounded head and tail, never whole: a script printing gigabytes
             // (a huge Get-Content, an endless loop) used to grow inside the shared process until
             // the timeout, which can run to 15 minutes.
-            var stdout = new BoundedCapture();
-            var stderr = new BoundedCapture();
+            var stdout = new BoundedCapture(keptChars);
+            var stderr = new BoundedCapture(keptChars);
 
             if (!proc.Start())
                 return new ShellResult(-1, "", $"Failed to start {exe}.", false, label);
@@ -195,12 +201,11 @@ namespace Omnipotent.Data_Handling
         }
 
         /// <summary>
-        /// Keeps the first and last 64K characters of a stream plus a count of what was dropped
+        /// Keeps the first characters of a stream and its last 64K, plus a count of what was dropped
         /// between them. Callers cap the text far lower than this before an agent sees it.
         /// </summary>
-        private sealed class BoundedCapture
+        private sealed class BoundedCapture(int headChars)
         {
-            private const int HeadChars = 64 * 1024;
             private const int TailChars = 64 * 1024;
             private readonly object gate = new();
             private readonly StringBuilder head = new();
@@ -215,7 +220,7 @@ namespace Omnipotent.Data_Handling
                 lock (gate)
                 {
                     total += data.Length;
-                    int toHead = Math.Min(HeadChars - head.Length, data.Length);
+                    int toHead = Math.Min(headChars - head.Length, data.Length);
                     if (toHead > 0)
                     {
                         head.Append(data[..toHead]);
