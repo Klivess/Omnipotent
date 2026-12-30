@@ -132,7 +132,14 @@ LABELLED = """<!doctype html><title>Labelled</title><label>Name <input id=name a
 <label id=lt for=town>Town</label><input id=town aria-label=Town><label>Plan <select id=plan aria-label=Plan><option>Free<option>Paid</select></label>
 <label>Terms <input type=checkbox id=terms aria-label=Terms></label><script>town.onkeydown=e=>{town.dataset.key=e.key}</script>"""
 
+WORDS = """<!doctype html><title>Words</title><style>nav{display:none}</style><nav><a href=#menu onclick="hit='hidden menu'">Sign in</a></nav>
+<div class=page><h1>Welcome</h1><p>Read this before you <b>start</b>.</p><div class=bar><a href=#in onclick="hit='link'">Sign in</a>
+<button onclick="hit='save'"><span>Save</span><kbd>Ctrl S</kbd></button><div onclick="hit='card'"><div><span>Open card</span></div></div>
+<ul role=listbox><li role=option onclick="hit='second'">Second <i>row</i></li></ul></div><div id=host></div><p>Plain words</p>
+<div style="height:500px" onclick="hit='middle of the page'"></div></div><script>var hit='';
+host.attachShadow({mode:'open'}).innerHTML='<section><button><em>Inside</em></button></section>';
+host.shadowRoot.querySelector('button').onclick=()=>hit='inside'</script>"""
 ALL = {
     "/signup": SIGNUP, "/lists": LISTS, "/trouble": TROUBLE, "/alerts": ALERTS, "/framed": FRAMED, "/blank": BLANK,
-    "/late": LATE, "/restless": RESTLESS, "/polling": POLLING, "/draft": DRAFT, "/guarded": GUARDED, "/private": PRIVATE, "/labelled": LABELLED, "/downloads": DOWNLOADS,
+    "/late": LATE, "/restless": RESTLESS, "/polling": POLLING, "/draft": DRAFT, "/guarded": GUARDED, "/private": PRIVATE, "/labelled": LABELLED, "/words": WORDS, "/downloads": DOWNLOADS,
 }

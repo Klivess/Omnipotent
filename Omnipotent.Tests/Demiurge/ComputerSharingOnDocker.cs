@@ -110,6 +110,91 @@ namespace Omnipotent.Tests.Demiurge
             finally { await CleanUp(manager, steward, dir); }
         }
 
+        private const string FormPage = """
+            mkdir -p /agent-runtime/site && cd /agent-runtime/site && head -c 300000 /dev/urandom > report.bin
+            cat > sign.html <<'H'
+            <title>Sign up</title><h1>Sign up</h1><form onsubmit="return false">
+            <label>First name <input name=first></label><label for=e>Email</label><input id=e type=email>
+            <label>Country <select name=country><option value="">Choose</option><option value=fr>France</option><option value=uk>United Kingdom</option></select></label>
+            <div role=combobox tabindex=0 aria-label="Topic" aria-haspopup=listbox aria-expanded=false id=topic>Pick one</div>
+            <ul role=listbox id=list hidden><li role=option>Music</li><li role=option>Cooking</li><li role=option>Travel</li></ul>
+            <label><input type=checkbox name=terms> I agree</label>
+            <fieldset><legend>Plan</legend><label><input type=radio name=plan value=free> Free</label><label><input type=radio name=plan value=pro> Pro</label></fieldset>
+            <label>About <textarea name=about></textarea></label><label>Born <input type=date name=born></label></form>
+            <a href=report.bin download>Download report</a>
+            <script>const t=document.getElementById('topic'),l=document.getElementById('list');
+            t.onclick=()=>setTimeout(()=>{l.hidden=!l.hidden;t.setAttribute('aria-expanded',!l.hidden)},150);
+            l.onclick=e=>{t.textContent=e.target.textContent;l.hidden=true;t.setAttribute('aria-expanded',false)}</script>
+            H
+            (setsid nohup python3 -m http.server 8123 --bind 127.0.0.1 >/tmp/site.log 2>&1 &)
+            for i in $(seq 40); do curl -s -o /dev/null http://127.0.0.1:8123/sign.html && break; sleep 0.5; done
+            curl -sS -o /dev/null -w 'HTTP %{http_code}' http://127.0.0.1:8123/sign.html
+            """;
+
+        [Fact]
+        public async Task FormsDownloadsBackgroundCommandsAndPdfsWorkInARealComputer()
+        {
+            if (Off) return;
+            string dir = Directory.CreateTempSubdirectory("sharing-docker").FullName;
+            var manager = Manager(dir, ComputerSlots.Usual, MemoryFor(2));
+            var steward = new Steward { StewardID = "tools-" + Guid.NewGuid().ToString("N")[..8], Name = "Tools test" };
+            using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(6));
+            var ended = new TaskCompletionSource<string>();
+            var jobs = new StewardBackgroundJobs(Path.Combine(dir, "jobs"), job => { ended.TrySetResult(job.Report ?? ""); return Task.CompletedTask; }, Say);
+            var wrong = new List<string>();
+            void Check(bool right, string what) { Say((right ? "OK    " : "WRONG ") + what); if (!right) wrong.Add(what); }
+            Task<string> Browser(object args) => Run(manager, steward, "a", "computer_browser_action", args, limit.Token, mustWork: false);
+            Task<string> Shell(string command) => Run(manager, steward, "a", "computer_terminal", new { command = command.ReplaceLineEndings("\n") }, limit.Token, mustWork: false);
+            try
+            {
+                Assert.Null(await manager.TryBootstrapAsync(Image, limit.Token));
+                Check((await Shell(FormPage)).Contains("HTTP 200"), "the page is served");
+
+                // A command left running, while the browser is used.
+                var record = manager.Registry.ForSteward(steward.StewardID).Single();
+                string segment = StewardAgentRuntime.Segment(steward.DesktopAllocation, "a");
+                var (job, launch) = jobs.PrepareInComputer(steward.StewardID, "a", segment, record.ContainerID, "for i in $(seq 12); do echo step $i; sleep 1; done; exit 3", null, 300);
+                var since = Stopwatch.StartNew();
+                string launched = await Shell(launch);
+                Check(launched.Contains(StewardBackgroundJobs.StartedMarker) && since.Elapsed < TimeSpan.FromSeconds(9), $"a background command answers at once ({since.Elapsed.TotalSeconds:0.0} s)");
+                jobs.StartedInComputer(job);
+                Check(ComputerBackgroundJobs.IsRunning(record.ContainerID), "its computer counts as at work");
+
+                await Run(manager, steward, "a", "computer_navigate", new { url = "http://127.0.0.1:8123/sign.html", newTab = true }, limit.Token);
+                string filled = await Browser(new { op = "fill_form", fields = new object[]
+                {
+                    new { label = "First name", value = "Ann" }, new { label = "Email", value = "ann@example.com" }, new { label = "Country", value = "United Kingdom" },
+                    new { label = "Topic", value = "Cooking" }, new { label = "I agree", @checked = true }, new { label = "Pro", @checked = true },
+                    new { label = "About", value = "Two\nlines" }, new { label = "Born", value = "1990-05-17" }, new { label = "Shoe size", value = "43" },
+                } });
+                Say("fill_form: " + filled);
+                string values = await Run(manager, steward, "a", "computer_cdp", new { action = "evaluate", expression = "Promise.resolve([...document.querySelectorAll('input,select,textarea')].map(x=>x.type=='checkbox'||x.type=='radio'?x.checked:x.value).concat(document.getElementById('topic').textContent).join('|'))" }, limit.Token, mustWork: false);
+                Say("values: " + values);
+                foreach (string expected in new[] { "Ann", "ann@example.com", "uk", "Cooking", "1990-05-17", "Two" }) Check(values.Contains(expected), "the form holds " + expected);
+                Check(values.Contains("|uk|true|false|true|"), "the box and the right plan are ticked");
+                Check(filled.Contains("Shoe size"), "the field that does not exist is named");
+
+                string saved = await Browser(new { op = "download", text = "Download report" });
+                Say("download: " + saved);
+                Check(saved.Contains("/project/downloads/"), "a download says where it is");
+                Check((await Shell("find /project/downloads -type f -size +290k | wc -l")).Contains("\n1"), "the file is there, whole");
+
+                await Shell("mkdir -p /agent-runtime/print/x; echo '<h1>Hello PDF</h1>' > /agent-runtime/print/x/page.html");
+                string tabsBefore = await Run(manager, steward, "a", "computer_browser_inspect", new { mode = "tabs" }, limit.Token);
+                string printed = await Shell(StewardDocumentPrinter.PrintCommand("/agent-runtime/print/x", "file:///agent-runtime/print/x/page.html"));
+                Check(printed.Contains(StewardDocumentPrinter.ReadyMarker), "a page is printed: " + printed);
+                Check((await Shell("head -c 5 /agent-runtime/print/x/out.pdf")).Contains("%PDF-"), "it is a PDF");
+                Check(tabsBefore == await Run(manager, steward, "a", "computer_browser_inspect", new { mode = "tabs" }, limit.Token), "the visible browser was left alone");
+
+                var done = await ended.Task.WaitAsync(TimeSpan.FromSeconds(60), limit.Token);
+                Say("job report: " + done);
+                Check(done.Contains("step 12") && done.Contains("3"), "the end of the command comes with its output and exit code");
+                Check(!ComputerBackgroundJobs.IsRunning(record.ContainerID), "its computer is free again");
+                Assert.True(wrong.Count == 0, string.Join("; ", wrong));
+            }
+            finally { jobs.Dispose(); await CleanUp(manager, steward, dir); }
+        }
+
         /// <summary>Five agents and two computers. Each works in periods: a few actions with thinking in between, then an
         /// end, and again. A period is longer than a turn, so computers change hands inside one as well. None may lose its
         /// computer there unless it was told first.</summary>

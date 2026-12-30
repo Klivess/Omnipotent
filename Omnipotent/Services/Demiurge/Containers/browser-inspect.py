@@ -987,18 +987,25 @@ const __clip = (value, max) => {
   return value.length <= max ? value : value.slice(0, max) + '…';
 };
 const __rootFor = el => el && el.getRootNode ? el.getRootNode() : document;
+const __labelText = label => {
+  // Not the options of a list inside it: "Country", and not "Country France United Kingdom".
+  if (!label.querySelector('select,textarea,[role=listbox]')) return label.innerText || label.textContent || '';
+  const words = label.cloneNode(true);
+  for (const inner of words.querySelectorAll('select,textarea,[role=listbox],script,style')) inner.remove();
+  return words.textContent || '';
+};
 const __label = el => {
   try {
-    const direct = el.labels ? Array.from(el.labels).map(x => x.innerText || x.textContent || '').join(' ') : '';
+    const direct = el.labels ? Array.from(el.labels).map(__labelText).join(' ') : '';
     if (direct.trim()) return __clip(direct, 240);
     const parent = el.closest && el.closest('label');
-    if (parent) return __clip(parent.innerText || parent.textContent || '', 240);
+    if (parent) return __clip(__labelText(parent), 240);
     const id = el.getAttribute && el.getAttribute('id');
     const root = __rootFor(el);
     if (id && root && root.querySelector) {
       const escaped = globalThis.CSS && CSS.escape ? CSS.escape(id) : id.replace(/["\\]/g, '\\$&');
       const found = root.querySelector('label[for="' + escaped + '"]');
-      if (found) return __clip(found.innerText || found.textContent || '', 240);
+      if (found) return __clip(__labelText(found), 240);
     }
   } catch (_) {}
   return '';
@@ -1173,8 +1180,47 @@ const __resolvePath = path => {
   }
   return current;
 };
+const __above = found => {
+  // The element around this one and the way to it. -1 in a way stands for entering a shadow root.
+  const root = found.el.getRootNode && found.el.getRootNode();
+  const el = found.el.parentElement || (root && root.host) || null;
+  if (!el) return null;
+  const path = found.path.slice(0, -1);
+  return {el, path: found.el.parentElement ? path : path.slice(0, -1)};
+};
+const __control = el => {
+  const tag = el.tagName.toLowerCase();
+  return ['button','input','select','textarea','summary','option','label'].includes(tag) || (tag === 'a' && el.hasAttribute('href')) ||
+    ['button','link','menuitem','menuitemcheckbox','menuitemradio','option','tab','checkbox','radio','switch','treeitem',
+     'textbox','combobox','searchbox'].includes(el.getAttribute('role') || '') || __editable(el);
+};
+// Words are in everything around them too, the whole page first of all. What is meant is the innermost element that has
+// them, or the button, link or field it is a part of. Shown ones come before hidden copies.
+const __meantByWords = (found, query) => {
+  const around = new Set();
+  for (const one of found)
+    for (let at = __above(one); at && !around.has(at.el); at = __above(at)) around.add(at.el);
+  found = found.filter(one => !around.has(one.el));
+  if (!query.css && !query.tag && !query.role && !query.testId) {
+    const seen = new Set();
+    found = found.map(one => {
+      const words = __text(one.el);
+      let same = null;
+      for (let at = one, depth = 0; at && depth < 12; at = __above(at), depth++) {
+        if (__control(at.el)) return at;
+        if (!same && (at.el.hasAttribute('onclick') || at.el.tabIndex >= 0) && __text(at.el) === words) same = at;
+      }
+      return same || one;
+    }).filter(one => !seen.has(one.el) && seen.add(one.el));
+  }
+  if (found.length < 2 || found.length > 400) return found;
+  const shown = new Set(found.filter(one => __visibility(one.el).rendered));
+  return found.filter(one => shown.has(one)).concat(found.filter(one => !shown.has(one)));
+};
 const __collect = (query, limit, onlyMatches) => {
   const items = []; let total = 0; let visited = 0;
+  const byWords = onlyMatches && !!(query && (query.name || query.text));
+  let found = [];
   const walk = (root, path, depth) => {
     if (!root || depth > 100 || visited > 50000) return;
     const children = Array.from(root.children || []);
@@ -1183,14 +1229,22 @@ const __collect = (query, limit, onlyMatches) => {
       const el = children[index], next = path.concat(index);
       // An unfiltered scan only needs the candidate test; matching is skipped entirely.
       if (onlyMatches ? __match(el, query || {}) : __candidate(el)) {
-        total++;
-        if (items.length < limit) items.push(__meta(el, next));
+        if (byWords) found.push({el, path: next});
+        else {
+          total++;
+          if (items.length < limit) items.push(__meta(el, next));
+        }
       }
       if (el.shadowRoot) walk(el.shadowRoot, next.concat(-1), depth + 1);
       walk(el, next, depth + 1);
     }
   };
   walk(document, [], 0);
+  if (byWords) {
+    found = __meantByWords(found, query);
+    total = found.length;
+    for (const one of found.slice(0, limit)) items.push(__meta(one.el, one.path));
+  }
   return {items, total, truncated: total > items.length, cssError: __cssError};
 };
 """

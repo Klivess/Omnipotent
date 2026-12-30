@@ -170,6 +170,20 @@ class Helper(unittest.TestCase):
     def field(self, result, index):
         return next(entry for entry in result["fields"] if entry["index"] == index)
 
+    # ── which element is meant ──
+    def test_words_mean_the_control_that_has_them_not_the_page_around_it(self):
+        self.open("/words")
+        for locator, hit in (({"text": "Sign in"}, "link"), ({"name": "Sign in"}, "link"), ({"text": "Save"}, "save"), ({"name": "Save"}, "save"),
+                             ({"text": "Save", "exact": True}, "save"), ({"text": "Open card"}, "card"), ({"text": "row"}, "second"),
+                             ({"text": "Inside"}, "inside"), ({"role": "link", "name": "Sign in"}, "link"), ({"css": "button", "text": "Save"}, "save")):
+            self.js("hit=''")
+            result = self.act("click", occurrence=0, **locator)
+            self.assertTrue(result["ok"], (locator, result))
+            self.assertEqual(self.value("hit"), hit, (locator, result["control"]))
+        self.assertEqual(self.act("click", text="Plain words")["control"]["tag"], "p")
+        self.assertEqual(self.act("click", text="No such words", occurrence=0)["error"]["code"], "not-found")
+        self.assertTrue(self.act("wait", condition="text", waitFor="Welcome", timeoutMs=3000)["ok"])
+
     # ── a whole form ──
     def test_form_every_kind_of_field(self):
         self.open("/signup")
@@ -285,7 +299,8 @@ class Helper(unittest.TestCase):
         controls = self.run_helper("controls", None, 80, -1)["controls"]
         label = next(item for item in controls if item["tag"] == "label" and "Town" in (item["name"], item["text"]))
         self.assertTrue(self.act("fill", ref=label["ref"], value="Leeds")["ok"])
-        self.assertTrue(self.act("select", label="Plan", value="Paid")["ok"])
+        self.assertEqual(next(item for item in controls if item["tag"] == "select")["label"], "Plan")
+        self.assertTrue(self.act("select", label="Plan", value="Paid", exact=True)["ok"])
         self.assertTrue(self.act("check", label="Terms")["ok"])
         self.assertEqual(self.value("[town.value,plan.value,terms.checked].join()"), "Leeds,Paid,true")
         focused = self.act("focus", label="Name", occurrence=0)
