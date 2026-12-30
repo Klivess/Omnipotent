@@ -460,7 +460,7 @@ public sealed class KliveAgentComputer
         bool cdp = toolName == "computer_cdp";
         if (toolName == "computer_type") return new TypingTarget(FrontWindow: true);
         if (!(cdp && Lower("action") == "type")
-            && !(toolName == "computer_browser_action" && Lower("op") is "fill" or "type" or "select")) return null;
+            && !(toolName == "computer_browser_action" && Lower("op") is "fill" or "type" or "select" or "fill_form")) return null;
 
         string? tab = null;
         string target = cdp ? (Str(a, "target") ?? "").Trim() : "";
@@ -468,10 +468,13 @@ public sealed class KliveAgentComputer
             return new TypingTarget(Unknown: $"the browser target '{Trim(target, 80)}', which names no tab");
         if (target.Length > 0 && target != "page") tab = target;
 
-        if (!string.IsNullOrWhiteSpace(Str(a, "ref")))
+        // A form's refs are in its fields. They name one tab or the place cannot be told.
+        bool form = !cdp && Lower("op") == "fill_form";
+        if (form ? FieldRefs(a).Count > 0 : !string.IsNullOrWhiteSpace(Str(a, "ref")))
         {
             string expanded = BrowserRefAliases.ExpandArguments(desktop ?? "", argsJson, out string? unknown);
-            string? refTab = unknown == null ? RefTab(Str(ParseArgs(expanded), "ref")) : null;
+            var refTabs = (form ? FieldRefs(ParseArgs(expanded)) : new List<string?> { Str(ParseArgs(expanded), "ref") }).Select(RefTab).Distinct().ToList();
+            string? refTab = unknown == null && refTabs.Count == 1 ? refTabs[0] : null;
             if (refTab == null) return new TypingTarget(Unknown: "a control ref that is no longer known (inspect mode=controls again and use a fresh one)");
             if (tab != null && tab != refTab) return new TypingTarget(Unknown: "a control in a different tab from the target named");
             tab = refTab;
@@ -480,6 +483,11 @@ public sealed class KliveAgentComputer
         int index = !a.TryGetProperty("tabIndex", out _) ? -1 : Int(a, "tabIndex", cdp ? 0 : -1);
         return new TypingTarget(TabIndex: Math.Clamp(index, -1, 200));
     }
+
+    private static List<string?> FieldRefs(JsonElement args) =>
+        args.ValueKind == JsonValueKind.Object && args.TryGetProperty("fields", out var fields) && fields.ValueKind == JsonValueKind.Array
+            ? fields.EnumerateArray().Where(f => f.ValueKind == JsonValueKind.Object).Select(f => Str(f, "ref")).Where(r => !string.IsNullOrWhiteSpace(r)).ToList()
+            : new List<string?>();
 
     /// <summary>The tab id inside a full control ref (kref1_ and base64url JSON), or null.</summary>
     internal static string? RefTab(string? fullRef)

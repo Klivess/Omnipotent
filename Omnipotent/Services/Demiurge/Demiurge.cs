@@ -3906,8 +3906,8 @@ namespace Omnipotent.Services.Demiurge
                 return new CommanderToolResult(notes.Length == 0 ? result.Text : notes + "\n" + result.Text)
                 {
                     Succeeded = result.Success,
-                    AuditText = result.Success ? StewardReadHistory.For(toolName, result.Text, SecretGuard,
-                        () => Vault.ListNames(steward.StewardID).Select(name => Vault.GetDecrypted(steward.StewardID, name) ?? "")) : null,
+                    AuditText = result.AuditText ?? (result.Success ? StewardReadHistory.For(toolName, result.Text, SecretGuard,
+                        () => Vault.ListNames(steward.StewardID).Select(name => Vault.GetDecrypted(steward.StewardID, name) ?? "")) : null),
                     Jpeg = result.Jpeg,
                     Frames = result.Frames,
                     FrameWidth = result.Width,

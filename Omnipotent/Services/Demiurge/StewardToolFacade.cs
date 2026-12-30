@@ -486,6 +486,7 @@ public static class StewardToolFacade
         new[] { "path", "file", "filePath" },
         new[] { "message", "note", "summary" },
         new[] { "condition", "waitFor" },
+        new[] { "css", "selector" },
         new[] { "name", "title" },
     };
 

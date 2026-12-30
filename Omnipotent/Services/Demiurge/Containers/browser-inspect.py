@@ -11,6 +11,7 @@ import base64
 import hashlib
 import json
 import math
+import mimetypes
 import os
 import re
 import subprocess
@@ -26,6 +27,9 @@ CDP_ROOT = os.environ.get("KLIVE_CDP_ROOT", "http://127.0.0.1:9222")
 # visibilityState probe is primary and this file is the fallback when every tab reports hidden
 # (window minimised/unmapped) — which is exactly when defaulting to index 0 picked a stale page.
 ACTIVE_TAB_FILE = os.environ.get("KLIVE_ACTIVE_TAB_FILE", "/tmp/klive-active-tab")
+# What one helper call leaves for the next: requests still in flight, documents an operation of ours
+# has typed into, and downloads that are still running. Each call is its own process.
+BROWSER_STATE_FILE = os.environ.get("KLIVE_BROWSER_STATE_FILE", "/tmp/klive-browser-state.json")
 BLANK_URLS = ("", "about:blank", "about:newtab", "chrome://newtab/", "chrome://new-tab-page/")
 ACTION_MODES = ("navigate", "closetabs", "upload", "dialog", "control", "action",
                 "preflight", "receipt", "cdp")
@@ -46,6 +50,21 @@ def http_json(path, method="GET", timeout=5):
         return {"raw": body}
 
 
+class PageCrashed(RuntimeError):
+    pass
+
+
+class DialogOpened(RuntimeError):
+    pass
+
+
+CRASHED_MESSAGE = ("The page has crashed: its process ended, so nothing in it can be read or used. "
+                   "Use op=reload, or computer_navigate, to open it again.")
+# Commands the page's own process answers. The rest are answered by the browser, also for a dead page.
+PAGE_PROCESS_COMMAND = re.compile(
+    r"^(Runtime|DOM|Network|Accessibility|Input)\.|^Page\.(enable|getFrameTree|createIsolatedWorld|captureScreenshot)$")
+
+
 class Session(object):
     """One CDP websocket that survives several commands. DOM node ids are per-session, so the
     upload path cannot use a connect-per-command helper."""
@@ -58,8 +77,22 @@ class Session(object):
         # for its response. A navigation that raises "Leave site?" only completes once that dialog
         # is answered, and only the session that saw it open can answer it.
         self.on_event = None
+        # A NetworkWatch, while something wants to know which requests are in flight.
+        self.network = None
+        self.crashed = False
+        # Set by an operation that must stop, not hang, when the page opens an alert or confirm.
+        self.stop_on_dialog = False
 
     def _keep(self, message):
+        method = message.get("method") or ""
+        if self.network is not None and method.startswith("Network."):
+            # Never into the event tail: a busy page would push the dialog events out of it.
+            self.network.take(method, message.get("params") or {})
+            return
+        if method == "Inspector.targetCrashed":
+            self.crashed = True
+        elif method == "Inspector.targetReloadedAfterCrash":
+            self.crashed = False
         # Retain a bounded event tail. Structured control uses this to report JavaScript dialogs
         # and lifecycle changes that would otherwise be silently discarded while waiting for a
         # command response. Existing one-shot callers keep the same contract.
@@ -90,6 +123,11 @@ class Session(object):
             if message.get("id") != request_id:
                 if message.get("method"):
                     self._keep(message)
+                    if self.crashed and PAGE_PROCESS_COMMAND.match(method):
+                        raise PageCrashed(CRASHED_MESSAGE)
+                    if self.stop_on_dialog and message["method"] == "Page.javascriptDialogOpening":
+                        raise DialogOpened("The page opened a JavaScript dialog: %s" % bounded_text(
+                            (message.get("params") or {}).get("message") or "", 300))
                 continue
             if "error" in message:
                 raise RuntimeError(message["error"].get("message", "CDP error"))
@@ -186,6 +224,42 @@ def remember_active(tab_id):
             handle.write(tab_id or "")
     except Exception:
         pass
+
+
+def load_browser_state():
+    try:
+        with open(BROWSER_STATE_FILE, "r", encoding="utf-8") as handle:
+            state = json.load(handle)
+        return state if isinstance(state, dict) else {}
+    except Exception:
+        return {}
+
+
+def change_browser_state(section, change):
+    """Applies change(section dict) and stores the result. Losing it costs accuracy, never the operation."""
+    try:
+        state = load_browser_state()
+        part = state.get(section) if isinstance(state.get(section), dict) else {}
+        change(part)
+        state[section] = part
+        scratch = "%s.%d" % (BROWSER_STATE_FILE, os.getpid())
+        with open(scratch, "w", encoding="utf-8") as handle:
+            json.dump(state, handle)
+        os.replace(scratch, BROWSER_STATE_FILE)
+    except Exception:
+        pass
+
+
+def mark_edited(session, tab):
+    """Remembers that an operation of ours changed a form in this document. Text entered over the
+    debugger does not count as user activity to the page, so prune_tabs could not tell otherwise."""
+    try:
+        origin = session.evaluate("performance.timeOrigin", timeout=3)
+    except Exception:
+        return
+    if tab.get("id") and isinstance(origin, (int, float)):
+        change_browser_state("edited", lambda part: (
+            [part.pop(key) for key in list(part)[:-40]], part.update({tab["id"]: origin})))
 
 
 def is_visible(tab):
@@ -380,22 +454,144 @@ def wait_ready(session, budget_seconds=15):
     return state
 
 
+# Runs in the page itself: React keeps its own record on each input it controls, and only the page's
+# world shows it. Labels are reported, never what the fields hold.
+UNSAVED_INPUT_JS = r"""
+((edited) => {
+  const touched = edited || !!(navigator.userActivation && navigator.userActivation.hasBeenActive);
+  const found = [], add = text => { if (found.length < 6 && !found.includes(text)) found.push(text); };
+  const nameOf = el => {
+    const label = el.labels && el.labels[0] ? el.labels[0].innerText : '';
+    return '"' + String(label || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') ||
+      el.id || el.tagName.toLowerCase()).replace(/\s+/g, ' ').trim().slice(0, 60) + '"';
+  };
+  const text = ['', 'text', 'email', 'tel', 'url', 'password', 'number', 'date', 'time', 'datetime-local', 'month', 'week', 'color', 'range'];
+  const machine = /captcha|csrf|xsrf|token|nonce|honeypot/i;
+  let visited = 0;
+  const visit = root => {
+    for (const el of root.querySelectorAll('*')) {
+      if (++visited > 60000) return;
+      if (el.shadowRoot) visit(el.shadowRoot);
+      const tag = el.tagName, type = (el.getAttribute('type') || '').toLowerCase();
+      if (tag === 'IFRAME') { try { if (el.contentDocument) visit(el.contentDocument); } catch (_) {} continue; }
+      if (tag === 'INPUT' && type === 'file') { if (el.files && el.files.length) add('a chosen file in ' + nameOf(el)); continue; }
+      if (!touched) continue;
+      const search = type === 'search' || el.getAttribute('role') === 'searchbox' || !!(el.closest && el.closest('[role=search]'));
+      if (search || machine.test((el.getAttribute('name') || '') + ' ' + el.id)) continue;
+      const inForm = edited || !!(el.form && el.form.querySelector('[type=submit],button:not([type=button])'));
+      if (tag === 'TEXTAREA' || (tag === 'INPUT' && text.includes(type || 'text'))) {
+        // A framework that controls the field writes what was typed into the default as well.
+        if (el.value !== el.defaultValue || (el._valueTracker && el.value.trim() && !el.readOnly && !el.disabled)) add(nameOf(el));
+      } else if (tag === 'INPUT' && (type === 'checkbox' || type === 'radio')) {
+        if (inForm && el.checked !== el.defaultChecked) add(nameOf(el));
+      } else if (tag === 'SELECT') {
+        const preset = Array.from(el.options).some(x => x.defaultSelected);
+        if (inForm && (preset ? Array.from(el.options).some(x => x.selected !== x.defaultSelected)
+            : el.multiple ? el.selectedIndex >= 0 : el.selectedIndex > 0)) add(nameOf(el));
+      } else if (el.isContentEditable && !(el.parentElement && el.parentElement.isContentEditable)) {
+        if ((el.innerText || '').replace(/[\s\u200b\ufeff]/g, '')) add('written text in ' + nameOf(el));
+      }
+    }
+  };
+  visit(document);
+  return {found, origin: performance.timeOrigin};
+})"""
+
+
+def running_downloads():
+    """Recorded downloads whose file is still growing, as (guid, record)."""
+    active = []
+    for guid, record in (load_browser_state().get("downloads") or {}).items():
+        try:
+            if time.time() - os.path.getmtime(os.path.join(record["partial"], guid + ".crdownload")) < 120:
+                active.append((guid, record))
+        except Exception:
+            continue
+    return active
+
+
+def reason_to_keep(tab, session):
+    """Why closing this tab by itself would lose something, or None. Not knowing is a reason too."""
+    if any(record.get("tabId") == tab.get("id") for _, record in running_downloads()):
+        return "a download is running"
+    origin = (load_browser_state().get("edited") or {}).get(tab.get("id"))
+    try:
+        # The record only counts for the document that was edited, not for what the tab shows since.
+        edited = origin is not None and session.evaluate("performance.timeOrigin", timeout=3) == origin
+        found = list((session.evaluate(UNSAVED_INPUT_JS + "(%s)" % json.dumps(edited), timeout=8) or {}).get("found") or [])
+    except PageCrashed:
+        return None
+    except Exception:
+        return "it is not answering, so it could not be checked for unsaved input"
+    for target in list_targets():
+        if target.get("type") == "iframe" and target.get("parentId") == tab.get("id") and target.get("webSocketDebuggerUrl"):
+            try:
+                value = cdp(target["webSocketDebuggerUrl"], "Runtime.evaluate",
+                            {"expression": UNSAVED_INPUT_JS + "(%s)" % json.dumps(edited), "returnByValue": True}, timeout=5)
+                found.extend(((value.get("result") or {}).get("value") or {}).get("found") or [])
+            except Exception:
+                continue
+    return "unsaved input: " + ", ".join(found[:6]) if found else None
+
+
+def close_unattended(tab):
+    """Closes a tab nobody asked to close. (closed, why it was kept)."""
+    if is_blank(tab.get("url")):
+        http_json("/json/close/" + urllib.parse.quote(tab.get("id") or "", safe=""))
+        return True, None
+    session = session_for(tab)
+    try:
+        session.send("Inspector.enable")
+        try:
+            session.call("Page.enable", timeout=4)
+        except PageCrashed:
+            pass
+        except Exception:
+            return False, "it is not answering, so it could not be checked for unsaved input"
+        reason = reason_to_keep(tab, session)
+        if reason:
+            return False, reason
+        # Page.close lets the page object. A page that asks "Leave site?" is holding something.
+        session.send("Page.close")
+        deadline = time.time() + 4
+        while time.time() < deadline:
+            asked = session.wait_event(lambda e: e.get("method") == "Page.javascriptDialogOpening", 0.2)
+            if asked:
+                session.call("Page.handleJavaScriptDialog", {"accept": False}, timeout=5)
+                return False, "the page asks before it is left (unsaved changes)"
+            if not any(other.get("id") == tab.get("id") for other in list_tabs()):
+                return True, None
+        return False, "it did not close"
+    finally:
+        session.close()
+
+
 def prune_tabs(max_tabs, active_id, keep_urls=()):
     """Blank tabs, then duplicates, then least-recently-active tabs over the cap. /json/list is
-    ordered most-recently-active first, so the tail is the coldest. The active tab and the last
-    remaining tab are never closed."""
+    ordered most-recently-active first, so the tail is the coldest. The active tab, the last
+    remaining tab and a tab holding unsaved input or a running download are never closed.
+    Returns (closed, survivors, kept): kept names the tabs that would have been closed, and why not."""
     survivors = list_tabs()
     closed = []
+    kept = []
+    refused = set()
 
     def drop(tab):
-        if len(survivors) <= 1 or tab.get("id") == active_id or (tab.get("url") or "") in keep_urls:
+        if len(survivors) <= 1 or tab.get("id") == active_id or (tab.get("url") or "") in keep_urls \
+                or tab.get("id") in refused:
             return False
+        described = {"title": (tab.get("title") or "")[:120], "url": (tab.get("url") or "")[:300]}
         try:
-            http_json("/json/close/" + urllib.parse.quote(tab.get("id") or "", safe=""))
+            done, reason = close_unattended(tab)
         except Exception:
+            done, reason = False, None
+        if not done:
+            refused.add(tab.get("id"))
+            if reason:
+                kept.append(dict(described, reason=reason))
             return False
         survivors.remove(tab)
-        closed.append({"title": (tab.get("title") or "")[:120], "url": (tab.get("url") or "")[:300]})
+        closed.append(described)
         return True
 
     for tab in list(survivors):
@@ -412,7 +608,7 @@ def prune_tabs(max_tabs, active_id, keep_urls=()):
         if len(survivors) <= max_tabs:
             break
         drop(tab)
-    return closed, survivors
+    return closed, survivors, kept
 
 
 def do_navigate(payload):
@@ -436,7 +632,12 @@ def do_navigate(payload):
         target_id = tabs[index].get("id") or ""
         session = session_for(tabs[index])
         try:
-            session.call("Page.enable")
+            session.send("Inspector.enable")
+            try:
+                session.call("Page.enable")
+            except PageCrashed:
+                pass  # opening a page is how a crashed tab comes back
+            watch = NetworkWatch.start(session)
             # Leaving a page with a half-filled form raises "Leave site?" (beforeunload). Navigating
             # away is exactly what was asked for, so confirm it. Left unanswered, the navigation
             # hangs, and because no later session can see a dialog opened before it attached,
@@ -450,35 +651,37 @@ def do_navigate(payload):
             except Exception:
                 pass
             ready = wait_ready(session)
+            if watch:
+                watch.leave_for_next_call(tabs[index])
         finally:
             session.close()
         reused = True
     remember_active(target_id)
 
     max_tabs = int(payload.get("maxTabs") or 0)
-    closed = []
+    closed, kept = [], []
     tabs = list_tabs()
     if max_tabs > 0:
-        closed, tabs = prune_tabs(max_tabs, target_id, keep_urls=tuple(payload.get("keepUrls") or ()))
+        closed, tabs, kept = prune_tabs(max_tabs, target_id, keep_urls=tuple(payload.get("keepUrls") or ()))
     current = next((tab for tab in tabs if tab.get("id") == target_id), None) or (tabs[0] if tabs else {})
     return {"navigated": url, "reusedTab": reused, "readyState": ready,
             "url": current.get("url"), "title": current.get("title"),
             "tabIndex": next((i for i, tab in enumerate(tabs) if tab.get("id") == target_id), 0),
-            "tabCount": len(tabs), "closedTabs": closed,
+            "tabCount": len(tabs), "closedTabs": closed, "keptTabs": kept,
             "nativeDialog": detect_native_dialog()}
 
 
 def do_closetabs(payload):
     tabs = list_tabs()
     if not tabs:
-        return {"tabCount": 0, "closedTabs": []}
+        return {"tabCount": 0, "closedTabs": [], "keptTabs": []}
     index = resolve_index(tabs, payload.get("keepIndex"))
     active_id = tabs[index].get("id") or ""
     remember_active(active_id)
-    closed, survivors = prune_tabs(max(1, int(payload.get("maxTabs") or 6)), active_id,
+    closed, survivors, kept = prune_tabs(max(1, int(payload.get("maxTabs") or 6)), active_id,
                                    keep_urls=tuple(payload.get("keepUrls") or ()))
     return {"keptTab": {"title": tabs[index].get("title"), "url": tabs[index].get("url")},
-            "closedTabs": closed, "tabCount": len(survivors)}
+            "closedTabs": closed, "keptTabs": kept, "tabCount": len(survivors)}
 
 
 # ── file-input upload ────────────────────────────────────────────────────────────────────────
@@ -596,6 +799,7 @@ def do_upload(payload):
             raise RuntimeError("The selected file input does not accept multiple files; attach one path.")
         session.call("DOM.setFileInputFiles", {"files": paths, "nodeId": chosen["nodeId"]}, timeout=90)
         state = describe_input(session, chosen["nodeId"])
+        mark_edited(session, tabs[index])
         return {"attached": state.get("count", 0), "files": state.get("names", []),
                 "input": {"name": state.get("name") or chosen["name"], "accept": state.get("accept"),
                           "multiple": state.get("multiple"), "disabled": state.get("disabled")},
@@ -1037,6 +1241,53 @@ def javascript_dialog_from_events(session):
     return {"open": False}
 
 
+# Whether a loaded page shows anything at all. A big document is taken to; reading its text is not free.
+PAGE_EMPTY_JS = (
+    "(()=>{const b=document.body;if(!b)return true;if(b.getElementsByTagName('*').length>400)return false;"
+    "if((b.innerText||'').trim())return false;"
+    "return !Array.from(b.querySelectorAll('img,video,canvas,svg,iframe,frame,embed,object,input,button,select,textarea'))"
+    ".some(x=>{const r=x.getBoundingClientRect();return r.width>2&&r.height>2;});})()")
+
+
+def page_condition(state, session):
+    """Why there is nothing to work with on this page, in a sentence, or None when it looks normal."""
+    dialog = state.get("javascriptDialog") or {}
+    if getattr(session, "crashed", False):
+        return CRASHED_MESSAGE
+    if dialog.get("open"):
+        return "A JavaScript %s is open and holds the page until it is answered: %s" % (
+            dialog.get("type") or "dialog", bounded_text(dialog.get("message") or "", 200))
+    if state.get("inspectionError"):
+        return ("The page is not answering: it is busy running its own scripts, or a JavaScript dialog opened "
+                "earlier is holding it. Wait and look again; if it stays so, use op=reload.")
+    url = state.get("url") or ""
+    if url.startswith("chrome-error:"):
+        return "The browser is showing its own error page: the address could not be opened."
+    if is_blank(url):
+        return "This tab is blank (about:blank): no page has been opened in it."
+    if state.get("readyState") in ("loading", "interactive"):
+        return "The page is still loading (%s). Use op=wait condition=settled, then look again." % state["readyState"]
+    if state.get("empty"):
+        return ("The page has loaded but shows nothing: no text, picture or control. Its scripts may still be building it "
+                "(op=wait condition=settled), or it failed to start (op=reload).")
+    return None
+
+
+def has_crashed(tab):
+    """Asked first where a reading would otherwise wait out its whole time on a dead page."""
+    session = session_for(tab)
+    try:
+        session.send("Inspector.enable")
+        session.call("Page.enable", timeout=3)
+    except PageCrashed:
+        return True
+    except Exception:
+        pass
+    finally:
+        session.close()
+    return False
+
+
 def read_page_state(session, tab, index, tabs):
     state = {
         "title": bounded_text(tab.get("title") or "", 300),
@@ -1046,7 +1297,7 @@ def read_page_state(session, tab, index, tabs):
     try:
         value = session.evaluate(
             "(() => ({title:document.title,url:location.href,readyState:document.readyState,"
-            "visibility:document.visibilityState,activeElement:(()=>{const x=document.activeElement;"
+            "visibility:document.visibilityState,empty:" + PAGE_EMPTY_JS + ",activeElement:(()=>{const x=document.activeElement;"
             "if(!x)return null;const t=(x.tagName||'').toLowerCase();const ty=(x.getAttribute&&x.getAttribute('type')||'').toLowerCase();"
             "return {tag:t,type:ty,role:x.getAttribute&&x.getAttribute('role')||'',"
             "name:x.getAttribute&&x.getAttribute('name')||'',id:x.id||'',"
@@ -1059,6 +1310,7 @@ def read_page_state(session, tab, index, tabs):
                 "readyState": value.get("readyState") or "unknown",
                 "visibility": value.get("visibility") or "unknown",
                 "activeElement": value.get("activeElement"),
+                "empty": value.get("empty") is True,
             })
     except Exception as ex:
         state["inspectionError"] = bounded_text(ex, 300)
@@ -1066,6 +1318,7 @@ def read_page_state(session, tab, index, tabs):
     state["nativeDialog"] = detect_native_dialog()
     state["tab"] = tab_descriptor(tab, index, active_index(tabs) if tabs else 0)
     state["tabCount"] = len(tabs)
+    state["pageCondition"] = page_condition(state, session)
     return state
 
 
@@ -1163,6 +1416,7 @@ def inspect_controls(tab, index, tabs, limit):
     session = session_for(tab)
     worlds = []
     try:
+        session.send("Inspector.enable")
         worlds, warnings = isolated_worlds(session, tab)
         controls = []
         total = 0
@@ -1192,7 +1446,11 @@ def inspect_controls(tab, index, tabs, limit):
             "truncated": truncated, "frames": frame_results[:MAX_FRAMES],
             "warnings": warnings[:20], "javascriptDialog": state.get("javascriptDialog"),
             "nativeDialog": state.get("nativeDialog"), "tabIndex": index, "tabCount": len(tabs),
+            **({"pageCondition": state["pageCondition"]} if state.get("pageCondition") else {}),
         }
+    except PageCrashed:
+        return {"title": tab.get("title"), "url": safe_url(tab.get("url") or ""), "controls": [], "controlCount": 0,
+                "returned": 0, "pageCondition": CRASHED_MESSAGE, "tabIndex": index, "tabCount": len(tabs)}
     finally:
         close_owned_worlds(worlds)
         session.close()
@@ -1269,11 +1527,13 @@ def select_control(tab, worlds, payload, decoded_ref=None):
         # A bare "not found" costs a re-inspect round trip every time, and agents answer it by
         # guessing another locator against the same unseen page. Return what IS on the page so the
         # very next call can target a real control.
+        nearby = nearby_controls(tab, worlds, locator)
         return None, None, error_result(
             "not-found",
-            "No element matched the structured locator. The page's closest visible controls are "
-            "listed in 'nearby' — target one of those by its ref instead of guessing another locator.",
-            locator=locator, nearby=nearby_controls(tab, worlds, locator))
+            "No element matched the structured locator%s" % (
+                ". If one of the closest controls on the page is the one meant, target it by its ref instead of "
+                "guessing another locator." if nearby else ", and the page shows no control at all."),
+            locator=locator, nearby=nearby)
     candidates = [item for _, item in matches[:8]]
     if not occurrence_supplied and total > 1:
         return None, None, error_result(
@@ -1467,7 +1727,7 @@ FILL_SELECT_ALL_JS = """
 """
 
 FILL_READBACK_JS = """
-  return {actual:String(el.isContentEditable?el.textContent:el.value||''),
+  return {actual:String(el.isContentEditable?el.innerText:el.value||''),
           type:(el.getAttribute('type')||'').toLowerCase(),
           focused:document.activeElement===el};
 """
@@ -1484,14 +1744,59 @@ def describe_text(text, secret):
     return text[:200]
 
 
+# What each browser-drawn field takes, whatever the page shows it as.
+ENTRY_FORMATS = {
+    "date": "YYYY-MM-DD", "time": "HH:MM, 24 hour", "datetime-local": "YYYY-MM-DDTHH:MM", "month": "YYYY-MM",
+    "week": "YYYY-Www", "color": "#rrggbb", "number": "plain digits, no separators or units",
+    "range": "a number within its limits",
+}
+LOCATOR_KEYS = ("name", "role", "tag", "css", "label", "placeholder", "testId")
+
+
+def split_entry(payload):
+    """Separates what to write from what to find: (payload with the content in `value`, error).
+    `text` also finds elements, so it is the content only when `value` is missing or empty and
+    something else names the field. A field is never blanked because its content came as `text`."""
+    value, text = payload.get("value"), payload.get("text")
+    named = bool(payload.get("ref")) or any(str(payload.get(key) or "").strip() for key in LOCATOR_KEYS)
+    if value is not None and not (value == "" and text and named):
+        return payload, None
+    if text and named:
+        payload = dict(payload)
+        payload["value"] = payload.pop("text")
+        return payload, None
+    if text:
+        return payload, error_result(
+            "missing-target", "Only text was given, so there is no field to put it in. Name the field with "
+            "ref, label or name, and pass its content as value.")
+    return payload, error_result(
+        "missing-value", "Nothing was given to enter. Pass the content as value; value:\"\" empties the field on purpose.")
+
+
+def loose_text(text):
+    """Rich text editors keep their own line breaks and filler characters."""
+    return re.sub(r"[\s\u200b\ufeff]+", " ", text or "").strip()
+
+
+def same_entry(actual, text, editable=False, secret=False):
+    """"exact", "reformatted" when only spacing, case or phone and date separators differ, or None."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if actual == text or (editable and loose_text(actual) == loose_text(text)):
+        return "exact"
+    plain = [re.sub(r"[\s()/+-]", "", part).casefold() for part in (actual, text)]
+    return "reformatted" if plain[0] and plain[0] == plain[1] and not secret else None
+
+
 def fill_and_verify(session, world, text, payload):
+    if selected_eval(world, "return {editable:!!el.isContentEditable};").get("editable"):
+        return fill_editor(session, world, text, payload)
     applied = selected_eval(world, FILL_APPLY_JS % json.dumps(text, ensure_ascii=False))
     if applied.get("error") or applied.get("missing"):
         return applied
     field_type = str(applied.get("type") or "")
     actual = applied.get("actual") if isinstance(applied.get("actual"), str) else ""
     mechanism = "value-setter"
-    if actual != text:
+    if not same_entry(actual, text, secret=payload.get("strict", entry_is_secret(payload, field_type))):
         # Controlled React/Vue inputs reject the assignment and restore their own state. Real
         # CDP text input is indistinguishable from a human typing and survives that.
         selected_eval(world, FILL_SELECT_ALL_JS)
@@ -1507,17 +1812,52 @@ def fill_and_verify(session, world, text, payload):
             field_type = str(readback["type"])
         mechanism = "insert-text"
     secret = entry_is_secret(payload, field_type)
-    verified = actual == text
+    match = same_entry(actual, text, secret=payload.get("strict", secret))
+    verified = match is not None
     data = {"filled": verified, "verified": verified, "mechanism": mechanism,
             "expectedLength": len(text), "actualLength": len(actual)}
+    if match == "reformatted":
+        data["reformatted"] = True
     if not secret:
         data["actual"] = actual[:200]
-    if not verified:
+    if not verified and field_type in ENTRY_FORMATS:
+        data["error"] = ("This is a %s field and it did not take the value as given. It takes %s." %
+                         (field_type, ENTRY_FORMATS[field_type]))
+    elif not verified:
         data["error"] = (
             "The field did not keep the value after two entry mechanisms (expected %d characters, "
             "field holds %d). The page is rewriting or masking input: check for an input mask, a "
             "maxlength, an overlay stealing focus, or a widget that wants clicks instead of typing. "
             "Do NOT submit this form as if it were filled." % (len(text), len(actual)))
+    return data
+
+
+def fill_editor(session, world, text, payload):
+    """A rich text editor keeps its own copy of the text and only learns of real input: text put into
+    its element by script shows on the page and is missing from what gets submitted."""
+    selected_eval(world, FILL_SELECT_ALL_JS)
+    if text:
+        insert_text(session, text)
+    else:
+        selected_eval(world, "document.execCommand('delete');return {cleared:true};")
+    time.sleep(0.08)
+    actual = str(selected_eval(world, FILL_READBACK_JS).get("actual") or "")
+    mechanism = "insert-text"
+    if not same_entry(actual, text, editable=True):
+        applied = selected_eval(world, FILL_APPLY_JS % json.dumps(text, ensure_ascii=False))
+        if applied.get("error") or applied.get("missing"):
+            return applied
+        time.sleep(0.08)
+        actual = str(selected_eval(world, FILL_READBACK_JS).get("actual") or "")
+        mechanism = "text-content"
+    verified = same_entry(actual, text, editable=True) is not None
+    data = {"filled": verified, "verified": verified, "mechanism": mechanism,
+            "expectedLength": len(text), "actualLength": len(actual)}
+    if not payload.get("secret"):
+        data["actual"] = actual[:200]
+    if not verified:
+        data["error"] = ("The editor did not keep the text (it holds %d characters, %d were entered). Click into it "
+                         "and use op=type, and do not submit it as if it were filled." % (len(actual), len(text)))
     return data
 
 
@@ -1529,7 +1869,7 @@ def type_and_verify(session, world, text, payload):
         "if(el.disabled||el.readOnly)return {error:'The field is disabled or read-only.'};"
         "el.focus({preventScroll:true});let sel=null;"
         "try{if(typeof el.selectionStart==='number')sel=[el.selectionStart,el.selectionEnd];}catch(_){}"
-        "return {focused:document.activeElement===el,before:String(el.isContentEditable?el.textContent:el.value||''),"
+        "return {focused:document.activeElement===el,before:String(el.isContentEditable?el.innerText:el.value||''),"
         "sel,type:(el.getAttribute('type')||'').toLowerCase()};")
     if focused.get("error") or focused.get("missing"):
         return focused
@@ -1552,6 +1892,131 @@ def type_and_verify(session, world, text, payload):
             "Focus was probably stolen by an overlay or the field rejects keystrokes. Re-inspect, "
             "dismiss anything covering the field, and prefer op=fill." % (len(actual), len(text)))
     return data
+
+
+def select_native(world, payload):
+    option_index = payload.get("optionIndex")
+    option_text = payload.get("optionText")
+    option_value = payload.get("optionValue")
+    public_value = payload.get("value") if "value" in payload else None
+    public_values = payload.get("values") if isinstance(payload.get("values"), list) else []
+    if "option" in payload:
+        if isinstance(payload["option"], int):
+            option_index = payload["option"]
+        elif option_text is None:
+            option_text = payload["option"]
+    request = json.dumps({
+        "index": option_index, "text": option_text,
+        "value": option_value if option_value is not None else public_value,
+        "values": [str(value) for value in public_values[:100]],
+        "exact": payload.get("exact") is True,
+    }, ensure_ascii=False)
+    chosen = selected_eval(world, r"""
+  const wanted=%s, options=Array.from(el.options||[]);
+  const norm=x=>String(x==null?'':x).replace(/\s+/g,' ').trim().toLowerCase();
+  const offered=()=>options.slice(0,60).map(x=>String(x.textContent||x.label||'').trim().slice(0,80)).filter(Boolean);
+  const findOne=needle=>{
+    const raw=String(needle==null?'':needle), normal=norm(raw);
+    const byValue=options.filter(x=>String(x.value)===raw);
+    if(byValue.length===1)return byValue[0];
+    // A label equal to the needle wins over labels that merely contain it ("Male" vs "Female").
+    const label=x=>norm(x.textContent||x.label||'');
+    const byExact=options.filter(x=>label(x)===normal);
+    if(byExact.length>1)return {ambiguous:true,count:byExact.length};
+    if(byExact.length===1||wanted.exact)return byExact[0]||null;
+    const byText=options.filter(x=>label(x).includes(normal));
+    if(byText.length>1)return {ambiguous:true,count:byText.length};
+    return byText[0]||null;
+  };
+  let chosen=[];
+  if(Array.isArray(wanted.values)&&wanted.values.length){
+    if(!el.multiple&&wanted.values.length>1)return {error:'This list takes one choice, and several were given.'};
+    for(const requested of wanted.values){
+      const match=findOne(requested);
+      if(match&&match.ambiguous)return {error:'An option label is ambiguous: give the full label, or use optionIndex.',matchCount:match.count};
+      if(!match)return {error:'No option matched '+JSON.stringify(String(requested).slice(0,120))+'.',options:offered()};
+      if(match.disabled)return {error:'A matched select option is disabled.'};
+      chosen.push(match);
+    }
+    for(const option of options)option.selected=chosen.includes(option);
+  } else {
+    let match=null;
+    if(wanted.index!==null&&wanted.index!==undefined)match=options[Number(wanted.index)]||null;
+    else if(wanted.value!==null&&wanted.value!==undefined)match=findOne(wanted.value);
+    else if(wanted.text!==null&&wanted.text!==undefined)match=findOne(wanted.text);
+    if(match&&match.ambiguous)return {error:'The option label is ambiguous: give the full label, or use optionIndex.',matchCount:match.count};
+    if(!match)return {error:'No option matched by value or visible label.',options:offered()};
+    if(match.disabled)return {error:'The matched select option is disabled.'};
+    chosen=[match]; el.selectedIndex=match.index;
+  }
+  el.focus({preventScroll:true});
+  el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));
+  return {selected:true,selectedIndices:chosen.map(x=>x.index),
+    selectedTexts:chosen.map(x=>String(x.textContent||x.label||'').trim().slice(0,180))};
+    """ % request)
+    if chosen.get("error") or not chosen.get("selected"):
+        return chosen
+    # A page that controls the list can put its own choice back a moment later.
+    time.sleep(0.08)
+    held = selected_eval(world, "return {selectedTexts:Array.from(el.selectedOptions||[])"
+                                ".map(x=>String(x.textContent||x.label||'').trim().slice(0,180))};")
+    if isinstance(held.get("selectedTexts"), list) and held["selectedTexts"] != chosen.get("selectedTexts"):
+        chosen.update(selectedTexts=held["selectedTexts"], selected=False, verified=False,
+                      error="The page changed the selection back; the list now shows: %s." %
+                            (", ".join(held["selectedTexts"]) or "nothing"))
+    return chosen
+
+
+def set_checked(session, world, wanted_state):
+    wanted = "true" if wanted_state else "false"
+    read_checked = r"""
+      const tag=el.tagName.toLowerCase(), type=(el.getAttribute('type')||'').toLowerCase();
+      if(tag==='input'&&(type==='checkbox'||type==='radio'))return {checked:!!el.checked};
+      const aria=el.getAttribute('aria-checked');
+      return aria===null?{}:{checked:aria==='true'};
+    """
+    action_data = selected_eval(world, r"""
+      const wanted=%s, tag=el.tagName.toLowerCase(), type=(el.getAttribute('type')||'').toLowerCase();
+      if(tag==='input'&&(type==='checkbox'||type==='radio')){
+        if(type==='radio'&&!wanted)return {error:'A radio button cannot be unchecked directly; check another radio in its group.'};
+        const before=!!el.checked;
+        if(before!==wanted)el.click();
+        return {before,checked:!!el.checked};
+      }
+      const aria=el.getAttribute('aria-checked');
+      if(aria===null)return {error:'The target is not a checkbox/radio/switch.'};
+      const before=aria==='true';
+      if(before!==wanted)el.click();
+      return {before,checked:el.getAttribute('aria-checked')==='true'};
+    """ % wanted)
+    if "before" in action_data and action_data.get("checked") is not wanted_state:
+        # Frameworks often apply the toggle a tick later; then some custom switches only
+        # react to real pointer input. Re-read, try one real click, and never claim a
+        # state the control does not show.
+        for _ in range(5):
+            time.sleep(0.2)
+            state = selected_eval(world, read_checked)
+            if state.get("checked") is wanted_state:
+                break
+        if state.get("checked") is not wanted_state:
+            geometry = selected_geometry(session, world)
+            if geometry and not geometry.get("intercepted"):
+                click_geometry(session, geometry)
+                time.sleep(0.25)
+                state = selected_eval(world, read_checked)
+        if "checked" in state:
+            action_data["checked"] = state["checked"]
+        if action_data.get("checked") is not wanted_state:
+            action_data["verified"] = False
+            action_data["error"] = (
+                "The page replaced the control after the click, so its state could not be "
+                "confirmed. Inspect it again." if state.get("missing") else
+                "The control still reads %s after clicking it; the page did not apply the "
+                "change. Inspect it again, or click its visible label." %
+                ("checked" if action_data.get("checked") else "unchecked"))
+    if "before" in action_data:
+        action_data["changed"] = action_data.get("checked") != action_data.pop("before")
+    return action_data
 
 
 KEY_DATA = {
@@ -1644,6 +2109,1032 @@ def hover_geometry(session, geometry):
     }, timeout=10)
 
 
+# ── custom dropdowns ─────────────────────────────────────────────────────────────────────────
+# A dropdown drawn by the page is a control that shows a list on click and takes one of its rows. The
+# list can be anywhere in the document, appear late, hold only the rows in view, or need typing first.
+# What is common to all of them is what a person does: open it, find the row by its text, click it, and
+# look whether the control now shows it.
+DROPDOWN_LIBRARY = r"""
+const __shown = el => {
+  try { if (el.checkVisibility && !el.checkVisibility({checkOpacity: true, checkVisibilityCSS: true})) return false; } catch (_) {}
+  const r = el.getBoundingClientRect(); return r.width > 1 && r.height > 1;
+};
+const __all = root => {
+  const out = [];
+  const visit = scope => { for (const el of scope.querySelectorAll('*')) { if (out.length > 40000) return; out.push(el); if (el.shadowRoot) visit(el.shadowRoot); } };
+  visit(root); if (root.shadowRoot) visit(root.shadowRoot);
+  return out;
+};
+const __inside = (outer, node) => {
+  for (let x = node; x; x = x.parentElement || (x.getRootNode && x.getRootNode().host) || null) if (x === outer) return true;
+  return false;
+};
+const __ownText = el => Array.from(el.childNodes).some(x => x.nodeType === 3 && x.data.trim());
+const __typable = el => (el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' &&
+  ['', 'text', 'search', 'tel', 'email', 'url', 'number'].includes((el.getAttribute('type') || '').toLowerCase()))) && !el.readOnly && !el.disabled;
+// The text box of a dropdown: the control itself, or the one inside it.
+const __box = el => __typable(el) ? el : Array.from(el.querySelectorAll ? el.querySelectorAll('input,textarea') : []).find(__typable) || null;
+const __popupRole = /^(listbox|menu|tree|grid)$/;
+const __rowRole = /^(option|menuitem|menuitemradio|menuitemcheckbox|treeitem)$/;
+// What the control shows as chosen. Many draw the choice beside an empty text box, so the closest
+// surroundings that hold no other field are read too, without the open list.
+const __display = el => {
+  const own = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ? el.value : '';
+  let wrap = el;
+  for (let up = el.parentElement, i = 0; up && i < 4; i++, up = up.parentElement) {
+    if (up === document.body || up.tagName === 'FORM' || up.tagName === 'FIELDSET' || (up.innerText || '').length > 400) break;
+    if (Array.from(up.querySelectorAll('input:not([type=hidden]),textarea,select,button,[role=combobox],[aria-haspopup]'))
+        .some(x => x !== el && !__inside(el, x) && !__inside(x, el) && __shown(x) && (x.tagName !== 'BUTTON' || (x.innerText || '').trim()))) break;
+    wrap = up;
+  }
+  const lines = [], popup = globalThis.__klivePopup;
+  const visit = node => {
+    for (const child of node.childNodes) {
+      if (child.nodeType === 3) { if (child.data.trim()) lines.push(__clip(child.data, 200)); }
+      else if (child.nodeType === 1) {
+        if (/^(SCRIPT|STYLE|LABEL)$/.test(child.tagName) || __popupRole.test(child.getAttribute('role') || '') ||
+            (popup && popup.includes(child)) || !__shown(child)) continue;
+        visit(child);
+      }
+    }
+  };
+  visit(wrap);
+  return {value: __clip(own, 200), lines: lines.slice(0, 20)};
+};
+const __rowText = el => __clip(el.innerText || el.textContent || el.getAttribute('aria-label') || el.getAttribute('title') || '', 200);
+const __rowOn = el => ['aria-selected', 'aria-checked'].some(x => el.getAttribute(x) === 'true') ||
+  /^(checked|selected|on)$/.test(el.getAttribute('data-state') || '');
+const __rows = trigger => {
+  const before = globalThis.__kliveBefore, popups = new Set();
+  const owners = [trigger, ...(trigger.querySelectorAll ? trigger.querySelectorAll('[aria-controls],[aria-owns]') : [])];
+  for (let up = trigger.parentElement, i = 0; up && i < 3; i++, up = up.parentElement) if (up.hasAttribute('aria-owns') || up.hasAttribute('aria-controls')) owners.push(up);
+  for (const owner of owners) for (const attribute of ['aria-controls', 'aria-owns']) for (const id of (owner.getAttribute(attribute) || '').split(/\s+/).filter(Boolean)) {
+    const root = owner.getRootNode(), found = (root.getElementById ? root.getElementById(id) : null) || document.getElementById(id);
+    if (found && __shown(found) && !__inside(found, trigger)) popups.add(found);
+  }
+  if (__popupRole.test(__role(trigger)) && trigger.tagName !== 'INPUT') popups.add(trigger);
+  const everything = __all(document);
+  if (!popups.size) for (const el of everything)
+    if (__popupRole.test(el.getAttribute('role') || '') && !(before && before.has(el)) && !__inside(el, trigger) && __shown(el)) popups.add(el);
+  let rows = [];
+  for (const popup of popups) {
+    const all = __all(popup);
+    let found = all.filter(el => __rowRole.test(el.getAttribute('role') || '') && __shown(el));
+    if (!found.length) found = all.filter(el => el.tagName === 'LI' && __shown(el));
+    if (!found.length) found = all.filter(el => __ownText(el) && __shown(el));
+    rows.push(...found);
+  }
+  // No list that says what it is: then the list is whatever has come up since the control was opened.
+  if (!rows.length && before) {
+    const fresh = everything.filter(el => !before.has(el) && !__inside(trigger, el) && __shown(el));
+    rows = fresh.filter(el => __rowRole.test(el.getAttribute('role') || ''));
+    if (!rows.length) rows = fresh.filter(el => el.tagName === 'LI' && __rowText(el));
+    if (!rows.length) rows = fresh.filter(el => __ownText(el) && !/^(LABEL|STYLE|SCRIPT)$/.test(el.tagName));
+  }
+  globalThis.__klivePopup = popups.size ? Array.from(popups) : rows.slice(0, 400);
+  return rows.filter(el => __rowText(el)).slice(0, 1000);
+};
+const __pick = (rows, wanted, exact) => {
+  const want = __norm(wanted), text = rows.map(el => __norm(__rowText(el)));
+  const first = rows.map(el => __norm((el.innerText || '').split('\n')[0]));
+  const at = test => rows.map((_, i) => i).filter(test);
+  const tiers = [
+    at(i => text[i] === want || first[i] === want),
+    at(i => ['data-value', 'value', 'data-key'].some(x => rows[i].getAttribute(x) != null && __norm(rows[i].getAttribute(x)) === want)),
+  ];
+  if (!exact) tiers.push(
+    at(i => (text[i] + ' ').startsWith(want) && !/[\p{L}\p{N}]/u.test(text[i].charAt(want.length))),
+    at(i => (' ' + text[i] + ' ').includes(' ' + want + ' ')),
+    want.length > 2 ? at(i => text[i].includes(want)) : []);
+  for (const hits of tiers) {
+    // The same row twice (a wrapper and what it wraps) is one hit: the inner one takes the click.
+    const distinct = hits.filter(i => !hits.some(j => j !== i && __inside(rows[i], rows[j])));
+    if (distinct.length === 1) return {row: rows[distinct[0]]};
+    if (distinct.length > 1) return {ambiguous: distinct.slice(0, 12).map(i => __rowText(rows[i]))};
+  }
+  return {};
+};
+"""
+
+
+def dropdown_eval(world, body, *arguments):
+    """Runs body with `trigger` as the dropdown and args as the given values."""
+    value = world["session"].evaluate_in_context(
+        "(() => {\n" + CONTROL_LIBRARY + DROPDOWN_LIBRARY +
+        "\nconst trigger = globalThis.__kliveTrigger, args = " + json.dumps(list(arguments), ensure_ascii=False) +
+        ";\nif (!trigger || !trigger.isConnected) return {missing: true};\n" + body + "\n})()",
+        world.get("contextId"), timeout=15, return_by_value=True).get("value")
+    return value if isinstance(value, dict) else {}
+
+
+DROPDOWN_BEGIN_JS = r"""
+  const tag = trigger.tagName.toLowerCase(), popup = (trigger.getAttribute('aria-haspopup') || 'false').toLowerCase();
+  const says = popup !== 'false' || trigger.hasAttribute('aria-expanded') || /^(combobox|listbox)$/.test(__role(trigger));
+  if (__disabled(trigger)) return {error: 'The dropdown is disabled. An earlier field probably has to be filled first.'};
+  if (!says && tag === 'a' && trigger.hasAttribute('href') && !/^(#|javascript:)/i.test(trigger.getAttribute('href')))
+    return {error: 'This is a link, not a dropdown: use op=click to follow it.'};
+  if (!says && (tag === 'button' || tag === 'input') && trigger.type === 'submit' && trigger.form)
+    return {error: 'This button submits its form and says nothing about opening a list, so it was not pressed here. If it is a dropdown, use op=click on it and then on the option.'};
+  globalThis.__klivePopup = null;
+  const inline = __role(trigger) === 'listbox', open = inline || trigger.getAttribute('aria-expanded') === 'true' ||
+    !!(trigger.querySelector && trigger.querySelector('[aria-expanded="true"]'));
+  globalThis.__kliveBefore = open ? null : new WeakSet(__all(document).filter(__shown));
+  const display = __display(trigger);
+  return {open, inline, typable: !!__box(trigger), display, name: __name(trigger)};
+"""
+
+DROPDOWN_LOOK_JS = r"""
+  const rows = __rows(trigger), found = args[0] == null ? {} : __pick(rows, args[0], args[1]);
+  globalThis.__kliveRow = found.row || null;
+  const popups = globalThis.__klivePopup || [];
+  let search = null;
+  for (const popup of popups) { search = popup.querySelector && Array.from(popup.querySelectorAll('input')).find(x => __typable(x) && __shown(x)); if (search) break; }
+  const active = document.activeElement;
+  if (!search && active && active !== trigger && !__inside(trigger, active) && __typable(active) &&
+      globalThis.__kliveBefore && !globalThis.__kliveBefore.has(active)) search = active;
+  globalThis.__kliveSearch = search;
+  const row = found.row;
+  return {count: rows.length, rows: rows.slice(0, 200).map(__rowText), ambiguous: found.ambiguous || null, search: !!search,
+    match: row ? {text: __rowText(row), first: __clip((row.innerText || '').split('\n')[0], 200), role: __role(row), on: __rowOn(row),
+      disabled: __disabled(row), selectable: /^(option|menuitemradio|menuitemcheckbox|treeitem)$/.test(row.getAttribute('role') || '')} : null,
+    waiting: rows.length < 3 && rows.some(x => /^(loading|searching|please wait)/i.test(__rowText(x)))};
+"""
+
+# Long lists keep only the rows in view in the document, so they are read a screenful at a time.
+DROPDOWN_SCROLL_JS = r"""
+  const rows = __rows(trigger);
+  let box = rows[0] || (globalThis.__klivePopup || [])[0];
+  while (box && box !== document.body && !(box.scrollHeight > box.clientHeight + 4 && /(auto|scroll|overlay)/.test(getComputedStyle(box).overflowY))) box = box.parentElement;
+  if (!box || box === document.body) return {moved: false};
+  const from = box.scrollTop;
+  box.scrollTop = args[0] === 'top' ? 0 : from + Math.max(40, box.clientHeight * 0.85);
+  return {moved: Math.abs(box.scrollTop - from) > 1};
+"""
+
+DROPDOWN_STATE_JS = r"""
+  const row = globalThis.__kliveRow;
+  return {display: __display(trigger), rowShown: !!(row && row.isConnected && __shown(row)), rowOn: !!(row && row.isConnected && __rowOn(row)),
+    open: trigger.getAttribute('aria-expanded') === 'true' || (globalThis.__klivePopup || []).some(x => x !== trigger && x.isConnected && __shown(x))};
+"""
+
+# Choosing a row is also how a menu buys something, and that is decided where clicks are, not here.
+COMMITTING_ROW = re.compile(
+    r"\b(buy|purchase|pay|place (the |your |my )?order|order now|check ?out|subscribe|donate|send money|withdraw)\b", re.I)
+
+
+def custom_choices(payload):
+    values = payload.get("values") if isinstance(payload.get("values"), list) else []
+    if values:
+        return [str(value) for value in values[:40]]
+    for key in ("optionText", "optionValue", "option", "value"):
+        value = payload.get(key)
+        if value is not None and str(value).strip():
+            return [str(value)]
+    return []
+
+
+def on_node(world, name, action):
+    """Runs action with one of the stashed nodes as the selected element, then puts the selection back."""
+    selected_eval(world, "globalThis.__kliveBack=el;globalThis.__kliveSelected=globalThis.%s||el;return {};" % name)
+    try:
+        return action()
+    finally:
+        world["session"].evaluate_in_context(
+            "globalThis.__kliveSelected=globalThis.__kliveBack||globalThis.__kliveSelected;1", world.get("contextId"), timeout=8)
+
+
+def real_click(session, world):
+    """A mouse click on the selected element, once it stands still, or a script click when it is covered
+    or has no place on the screen. An opening list slides into position."""
+    selected_eval(world, "el.scrollIntoView({block:'nearest',inline:'nearest',behavior:'auto'});return {};")
+    geometry = selected_geometry(session, world)
+    for _ in range(8):
+        time.sleep(0.04)
+        settled = selected_geometry(session, world)
+        if (settled or {}).get("viewport") == (geometry or {}).get("viewport"):
+            break
+        geometry = settled
+    if geometry and not geometry.get("intercepted"):
+        click_geometry(session, geometry)
+        return "mouse"
+    selected_eval(world, "el.click();return {};")
+    return "script"
+
+
+def shows(display, text):
+    """Whether the control shows this choice: as its value, or as a line of its own beside it."""
+    want = loose_text(text).casefold()
+    held = [loose_text(display.get("value")).casefold()] + [loose_text(line).casefold() for line in display.get("lines") or []]
+    return bool(want) and any(want == line for line in held)
+
+
+def display_text(display, chosen=None):
+    """What the control reads, for people. Its surroundings hold its label too, so a choice that is
+    there on its own is given on its own."""
+    if chosen and shows(display, chosen):
+        return chosen
+    return display.get("value") or bounded_text(" ".join(display.get("lines") or []), 200)
+
+
+def choose_custom(session, world, choices, exact, deadline):
+    if not choices:
+        return {"error": "select needs the option to choose: pass its visible text as value (or values for several)."}
+    # The element that was found may be a zero-width text box inside the control; what is clicked is the
+    # closest part of it that can be seen.
+    selected_eval(world, r"""
+      globalThis.__kliveTrigger=el;
+      let part=el;
+      for(let i=0;part&&i<4;i++){const r=part.getBoundingClientRect(),s=getComputedStyle(part);
+        if(r.width>8&&r.height>8&&s.visibility!=='hidden'&&Number(s.opacity||1)>0)break;part=part.parentElement;}
+      globalThis.__kliveClickable=part||el;return {};""")
+    result = {}
+    chosen = []
+    for wanted in choices:
+        result = choose_one(session, world, wanted, exact, deadline)
+        if result.get("error") or result.get("missing"):
+            if chosen:
+                result["alreadyChosen"] = chosen
+            return result
+        chosen.append(result.get("option") or wanted)
+    if len(chosen) > 1:
+        result["option"] = chosen
+    return result
+
+
+def close_dropdown(session, world, typed):
+    """Leaves no open list over the rest of the page. Escape would also close a dialog around it."""
+    try:
+        state = dropdown_eval(world, DROPDOWN_STATE_JS)
+        if state.get("open"):
+            if typed:
+                dropdown_eval(world, "const box=__box(trigger);if(box)box.blur();if(document.activeElement)document.activeElement.blur();return {};")
+            else:
+                on_node(world, "__kliveClickable", lambda: real_click(session, world))
+            time.sleep(0.1)
+    except (PageCrashed, DialogOpened):
+        raise
+    except Exception:
+        pass
+
+
+def choose_one(session, world, wanted, exact, deadline):
+    begin = dropdown_eval(world, DROPDOWN_BEGIN_JS)
+    if begin.get("error") or begin.get("missing"):
+        return begin
+    before = begin.get("display") or {}
+    if not begin.get("inline") and shows(before, wanted):
+        return {"selected": True, "option": wanted, "shows": display_text(before, wanted), "alreadyChosen": True}
+
+    def look(want=wanted):
+        return dropdown_eval(world, DROPDOWN_LOOK_JS, want, exact)
+
+    def look_until(seconds):
+        until = min(deadline, time.time() + seconds)
+        while True:
+            seen = look()
+            if seen.get("match") or seen.get("missing") or (seen.get("count") and not seen.get("waiting")) or time.time() >= until:
+                return seen
+            time.sleep(0.1)
+
+    if begin.get("open"):
+        seen = look_until(1.0)
+    else:
+        on_node(world, "__kliveClickable", lambda: real_click(session, world))
+        seen = look_until(1.2)
+        if not seen.get("count") and not seen.get("missing"):
+            dropdown_eval(world, "(__box(trigger)||trigger).focus({preventScroll:true});return {};")
+            dispatch_key(session, "ArrowDown")
+            seen = look_until(0.8)
+    offered = list(seen.get("rows") or [])
+    typed = False
+    if not seen.get("match") and (begin.get("typable") or seen.get("search")):
+        # The rows arrive after typing, or the list is too long to look through.
+        dropdown_eval(world, r"""
+          const box=globalThis.__kliveSearch||__box(trigger);if(!box)return {};
+          box.focus({preventScroll:true});try{box.setSelectionRange(0,box.value.length);}catch(_){if(box.select)box.select();}return {};""")
+        insert_text(session, wanted)
+        typed = True
+        until = min(deadline, time.time() + 5.0)
+        quiet_since = time.time()
+        while time.time() < until:
+            time.sleep(0.12)
+            now = look()
+            if now.get("rows") != seen.get("rows"):
+                quiet_since = time.time()
+            seen = now
+            offered = list(seen.get("rows") or []) or offered
+            if seen.get("match") or seen.get("missing"):
+                break
+            # Rows that came and stayed are the answer; none at all may still be on the way.
+            if not seen.get("waiting") and time.time() - quiet_since > (1.0 if seen.get("count") else 2.5):
+                break
+    elif not seen.get("match") and seen.get("count"):
+        dropdown_eval(world, DROPDOWN_SCROLL_JS, "top")
+        while time.time() < deadline:
+            time.sleep(0.06)
+            seen = look()
+            offered.extend(row for row in seen.get("rows") or [] if row not in offered)
+            if seen.get("match") or seen.get("ambiguous") or not dropdown_eval(world, DROPDOWN_SCROLL_JS, "down").get("moved"):
+                break
+    match = seen.get("match")
+    if not match:
+        kept = ""
+        if typed and begin.get("typable"):
+            dropdown_eval(world, "const box=__box(trigger);if(box)box.blur();return {};")
+            time.sleep(0.25)
+            kept = str((dropdown_eval(world, DROPDOWN_STATE_JS).get("display") or {}).get("value") or "")
+        if kept and same_entry(kept, wanted):
+            # Leaving the field kept the text, so it takes free text and the list only suggests.
+            note = "This field takes typed text, and kept it. " + (
+                "None of its suggestions was exactly that: %s." % "; ".join(offered[:8]) if offered else "It offered no suggestions.")
+            return {"selected": True, "option": wanted, "shows": kept, "typed": True, "note": note}
+        close_dropdown(session, world, typed)
+        if seen.get("ambiguous"):
+            return {"error": "'%s' fits several options: give the full text of one." % bounded_text(wanted, 120),
+                    "options": seen["ambiguous"]}
+        if not offered:
+            return {"error": "Opening the control showed no list of options. Look at it with mode=controls; it may need op=click, "
+                             "or open a picker of its own."}
+        return {"error": "No option reads '%s'." % bounded_text(wanted, 120), "options": offered[:60], "optionCount": len(offered)}
+    if match.get("disabled"):
+        close_dropdown(session, world, typed)
+        return {"error": "The option '%s' is there but disabled." % match["text"]}
+    if not match.get("selectable") and COMMITTING_ROW.search(match["text"]):
+        close_dropdown(session, world, typed)
+        return {"error": "'%s' looks like it acts rather than sets a value, so it was not chosen here. Open the menu and use "
+                         "op=click on it." % match["text"]}
+    text = match.get("first") or match["text"]
+    if match.get("on") and match.get("selectable"):
+        # Clicking a row that is already on would switch it off.
+        if not begin.get("inline"):
+            close_dropdown(session, world, typed)
+        return {"selected": True, "option": text, "shows": display_text(before, text) or text, "alreadyChosen": True}
+    for _ in range(3):
+        # Bringing a row into view can make the list draw it anew, so it is looked up again after that.
+        dropdown_eval(world, "const row=globalThis.__kliveRow;if(row)row.scrollIntoView({block:'nearest',inline:'nearest',behavior:'auto'});return {};")
+        time.sleep(0.06)
+        if look(match["text"]).get("match"):
+            break
+    on_node(world, "__kliveRow", lambda: real_click(session, world))
+    state, by_script = {}, False
+    until = min(max(deadline, time.time() + 1.5), time.time() + 2.5)
+    clicked_at = time.time()
+    while True:
+        time.sleep(0.1)
+        state = dropdown_eval(world, DROPDOWN_STATE_JS)
+        display = state.get("display") or {}
+        if state.get("missing"):
+            return {"missing": True}
+        if shows(display, text) or shows(display, match["text"]) or state.get("rowOn"):
+            break
+        changed = display != before
+        if changed and not state.get("open"):
+            break
+        if time.time() >= until:
+            close_dropdown(session, world, typed)
+            if changed and loose_text(text).casefold() in loose_text(display_text(display)).casefold():
+                break
+            return {"error": "The option '%s' was clicked, but the control does not show it: it reads '%s'." %
+                             (text, display_text(display)), "verified": False}
+        if not by_script and time.time() - clicked_at > 1.0 and state.get("rowShown") and not changed:
+            by_script = True
+            on_node(world, "__kliveRow", lambda: selected_eval(world, "el.click();return {};"))
+    if state.get("open") and not begin.get("inline"):
+        close_dropdown(session, world, typed)
+        state = dropdown_eval(world, DROPDOWN_STATE_JS)
+    return {"selected": True, "option": text, "shows": display_text(state.get("display") or {}, text) or text}
+
+
+# ── a whole form in one call ─────────────────────────────────────────────────────────────────
+MAX_FORM_FIELDS = 60
+FORM_LIBRARY = r"""
+// Which kind of field an element is, or '' when it is none.
+const __kind = el => {
+  const tag = el.tagName.toLowerCase(), type = (el.getAttribute('type') || '').toLowerCase(), role = __role(el);
+  const popup = (el.getAttribute('aria-haspopup') || 'false').toLowerCase();
+  if (tag === 'select') return 'select';
+  if (tag === 'input' || tag === 'textarea') {
+    if (type === 'checkbox' || type === 'radio' || type === 'file') return type;
+    if (type === 'hidden') return '';
+    if (['button', 'submit', 'reset', 'image'].includes(type)) return popup !== 'false' || el.hasAttribute('aria-expanded') ? 'dropdown' : '';
+    if (role === 'combobox' || popup === 'listbox' || /^(list|both)$/.test(el.getAttribute('aria-autocomplete') || '')) return el.readOnly ? 'dropdown' : 'combobox';
+    return el.readOnly && /^(menu|true|tree)$/.test(popup) ? 'dropdown' : 'text';
+  }
+  if (el.isContentEditable) return el.parentElement && el.parentElement.isContentEditable ? '' : 'editor';
+  if (role === 'checkbox' || role === 'switch') return 'checkbox';
+  if (role === 'radio' || role === 'radiogroup') return role;
+  if (role === 'combobox' || role === 'listbox') return el.querySelector('input:not([type=hidden]),textarea') ? '' : 'dropdown';
+  if (popup === 'listbox' || (/^(menu|true|tree)$/.test(popup) && (tag === 'button' || role === 'button'))) return 'dropdown';
+  return '';
+};
+const __bare = value => __norm(value).replace(/\((required|optional)\)/g, '').replace(/[\s*:]+$/, '').replace(/^[\s*]+/, '');
+const __elements = () => {
+  const out = [];
+  const visit = scope => { for (const el of scope.querySelectorAll('*')) { if (out.length > 60000) return; out.push(el); if (el.shadowRoot) visit(el.shadowRoot); } };
+  visit(document); return out;
+};
+const __near = el => {
+  // A field with no label of its own is named by the text beside it, as long as nothing else shares it.
+  for (let up = el.parentElement, i = 0; up && i < 4; i++, up = up.parentElement) {
+    if (Array.from(up.querySelectorAll('input:not([type=hidden]),textarea,select,[contenteditable],[role=combobox]')).some(x => x !== el && !x.contains(el) && !el.contains(x))) return '';
+    const copy = Array.from(up.childNodes).filter(x => x !== el && !(x.nodeType === 1 && (x.contains(el) || /^(SCRIPT|STYLE|OPTION)$/.test(x.tagName))));
+    const text = __clip(copy.map(x => x.nodeType === 3 ? x.data : x.nodeType === 1 ? (x.innerText || '') : '').join(' '), 160);
+    if (text) return text;
+  }
+  return '';
+};
+// The label an element refers to, without its own content: many drawn dropdowns name themselves too.
+const __labelled = el => (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)
+  .map(id => (el.getRootNode().getElementById ? el.getRootNode().getElementById(id) : null) || document.getElementById(id))
+  .filter(x => x && x !== el && !el.contains(x)).map(x => __clip(x.innerText || x.textContent, 200)).join(' ');
+const __title = el => __label(el) || el.getAttribute('aria-label') || __labelled(el) || __near(el) ||
+  el.getAttribute('placeholder') || el.getAttribute('title') || __name(el);
+const __pathOf = el => {
+  const path = [];
+  for (let x = el; x && x.parentNode && x.parentNode.children; ) {
+    const parent = x.parentNode;
+    path.unshift(Array.prototype.indexOf.call(parent.children, x));
+    if (parent.host) { path.unshift(-1); x = parent.host; } else x = parent === document ? null : parent;
+  }
+  return path;
+};
+const __siblingsOf = el => {
+  if (el.tagName !== 'INPUT') { const box = el.closest('[role=radiogroup]'); return box ? Array.from(box.querySelectorAll('[role=radio]')) : [el]; }
+  const name = el.getAttribute('name');
+  return name ? Array.from(el.getRootNode().querySelectorAll('input[type=radio]')).filter(x => x.getAttribute('name') === name && x.form === el.form) : [el];
+};
+const __groupName = radios => {
+  let up = radios[0].parentElement;
+  while (up && !radios.every(x => up.contains(x))) up = up.parentElement;
+  for (let i = 0; up && i < 4; i++, up = up.parentElement) {
+    if (up.getAttribute('role') === 'radiogroup' || up.getAttribute('role') === 'group' || up.tagName === 'FIELDSET') {
+      const legend = up.querySelector('legend');
+      const by = (up.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean).map(id => document.getElementById(id)).filter(Boolean).map(x => x.innerText).join(' ');
+      return __clip(up.getAttribute('aria-label') || by || (legend && legend.innerText) || '', 200);
+    }
+    const before = up.previousElementSibling;
+    if (before && !before.querySelector('input,select,textarea') && (before.innerText || '').trim()) return __clip(before.innerText, 200);
+  }
+  return '';
+};
+// Fields whose content is never repeated in a result, by what the page calls them: a password shown in
+// clear is a plain text field. `exact` ones must also hold the value to the letter.
+const __calls = el => [el.getAttribute('autocomplete'), el.getAttribute('name'), el.id, el.getAttribute('placeholder'), __title(el)]
+  .map(x => String(x || '').replace(/([a-z])([A-Z])/g, '$1 $2')).join(' ').replace(/[_-]+/g, ' ').toLowerCase();
+const __isPassword = el => (el.getAttribute('type') || '').toLowerCase() === 'password' ||
+  /pass ?(word|code|phrase|wd)|\bpwd\b|\bsecret\b|\b(api|access|private|recovery) ?key\b|\btoken\b/.test(__calls(el));
+const __sensitive = el => ['text', 'editor', 'combobox'].includes(__kind(el)) && (__isPassword(el) ||
+  /one time|\b(otp|pin|cvv|cvc|csc)\d?\b|(security|verification|confirmation|login|sms|auth\w*|2fa) ?code|\bcode sent\b|card ?num|\bcc (number|exp)|\b(iban|ssn)\b|account number|sort code/
+    .test(__calls(el)));
+const __describe = (el, kind) => ({kind, tag: el.tagName.toLowerCase(), type: (el.getAttribute('type') || '').toLowerCase(),
+  label: __clip(kind === 'radiogroup' ? __groupName(__siblingsOf(el)) || __name(el) : __title(el), 160),
+  id: __clip(el.id, 120), htmlName: __clip(el.getAttribute('name') || '', 120), sensitive: __sensitive(el),
+  exact: __isPassword(el), disabled: __disabled(el),
+  readonly: !!el.readOnly && kind !== 'dropdown', shown: __visibility(el).rendered});
+// From what was pointed at to the field itself: a label's control, the one field inside a wrapper, or
+// the control around a piece of it.
+const __fieldAt = el => {
+  if (__kind(el)) return el;
+  if (el.tagName === 'LABEL' && el.control) return el.control;
+  const inside = Array.from(el.querySelectorAll('*')).filter(x => __kind(x));
+  if (inside.length === 1 || (inside.length > 1 && inside[0].type === 'radio' && inside.every(x => x.type === 'radio' && x.name === inside[0].name))) return inside[0];
+  const shown = inside.filter(x => __visibility(x).rendered);
+  if (shown.length === 1) return shown[0];
+  for (let up = el.parentElement, i = 0; up && i < 4; i++, up = up.parentElement) if (__kind(up)) return up;
+  return el;
+};
+const __slots = () => globalThis.__kliveForm || (globalThis.__kliveForm = []);
+"""
+
+
+def form_eval(world, body, *arguments):
+    value = world["session"].evaluate_in_context(
+        "(() => {\n" + CONTROL_LIBRARY + FORM_LIBRARY + "\nconst args = " +
+        json.dumps(list(arguments), ensure_ascii=False) + ";\n" + body + "\n})()",
+        world.get("contextId"), timeout=15, return_by_value=True).get("value")
+    return value if isinstance(value, dict) else {}
+
+
+# Scores every field of a document against every name asked for, in one pass. The words an agent uses
+# come from what it read on the page, so labels count most and html names least.
+FORM_FIND_JS = r"""
+  const [queries] = args, fields = [], groups = new Set();
+  for (const el of __elements()) {
+    const kind = __kind(el);
+    if (!kind) continue;
+    const shown = __visibility(el).rendered;
+    // Text boxes nobody can see are traps for robots; a hidden tick box or list usually has a drawn stand-in.
+    if (!shown && ['text', 'combobox', 'editor'].includes(kind)) {
+      const r = el.getBoundingClientRect(), wide = el.closest('[role=combobox]') || (kind === 'combobox' && el.parentElement);
+      if (!wide || !__visibility(wide).rendered || r.bottom < -500) continue;
+    }
+    fields.push({el, kind, shown});
+    if (kind === 'radio') {
+      const all = __siblingsOf(el);
+      if (!groups.has(all[0]) && all[0] === el) { groups.add(el); if (all.length > 1) fields.push({el, kind: 'radiogroup', shown}); }
+    }
+  }
+  for (const field of fields) {
+    const el = field.el;
+    field.label = __bare(field.kind === 'radiogroup' ? __groupName(__siblingsOf(el)) : __label(el));
+    field.name = field.kind === 'radiogroup' ? '' : __bare(el.getAttribute('aria-label') || __labelled(el) || (field.kind === 'dropdown' ? __near(el) : '') || __name(el));
+    field.hint = __bare(el.getAttribute('placeholder') || '');
+    field.html = [__norm(el.getAttribute('name') || ''), __norm(el.id || '')].filter(Boolean);
+    field.near = field.label || field.kind === 'radiogroup' ? '' : __bare(__near(el));
+  }
+  // Whole words only: "State" is not a loose way to say "United States".
+  const holds = (text, wanted) => {
+    for (let at = text.indexOf(wanted); at >= 0; at = text.indexOf(wanted, at + 1))
+      if (!/[\p{L}\p{N}]/u.test(text.charAt(at - 1)) && !/[\p{L}\p{N}]/u.test(text.charAt(at + wanted.length))) return true;
+    return false;
+  };
+  const score = (field, q) => {
+    const wanted = __bare(q.label || q.name || q.text || '');
+    if (!wanted) return 1;
+    const plain = wanted.replace(/[^\p{L}\p{N}]/gu, ''), html = field.html.map(x => x.replace(/[^\p{L}\p{N}]/gu, ''));
+    if (field.label === wanted) return 100;
+    if (field.name === wanted) return 95;
+    if (field.near === wanted) return 90;
+    if (field.hint === wanted) return 85;
+    if (html.includes(plain)) return 80;
+    if (q.exact) return 0;
+    if (holds(field.label, wanted)) return 60;
+    if (holds(field.name, wanted)) return 55;
+    if (holds(field.near, wanted)) return 50;
+    if (holds(field.hint, wanted)) return 45;
+    if (plain.length > 3 && html.some(x => x.includes(plain))) return 40;
+    return 0;
+  };
+  const found = globalThis.__kliveFound = [];
+  const results = queries.map(q => {
+    const structural = {css: q.css, role: q.role, tag: q.tag, testId: q.testId, placeholder: q.placeholder};
+    const only = Object.values(structural).some(Boolean);
+    let hits;
+    if (q.css || q.testId) {
+      hits = __elements().filter(el => __match(el, structural)).map(el => __fieldAt(el)).filter((el, i, all) => all.indexOf(el) === i)
+        .map(el => ({field: fields.find(f => f.el === el && f.kind !== 'radiogroup') || {el, kind: __kind(el) || 'dropdown', shown: __visibility(el).rendered, label: '', name: __bare(__name(el)), hint: '', html: [], near: ''}}));
+    } else hits = fields.filter(field => !only || __match(field.el, structural)).map(field => ({field}));
+    // A selector already says which element is meant; the name then only chooses between several.
+    for (const hit of hits) hit.score = Math.max(score(hit.field, q), q.css || q.testId ? 1 : 0);
+    hits = hits.filter(hit => hit.score > 0);
+    for (const hit of hits) hit.score += (hit.field.shown ? 3 : 0) - (hit.field.kind === 'dropdown' && hit.field.el.getAttribute('aria-haspopup') === 'menu' ? 8 : 0);
+    hits.sort((a, b) => b.score - a.score);
+    return {total: hits.length, best: hits.slice(0, 40).map(hit => {
+      let at = found.indexOf(hit.field.el);
+      if (at < 0) at = found.push(hit.field.el) - 1;
+      return Object.assign(__describe(hit.field.el, hit.field.kind), {score: hit.score, at, slot: __slots().indexOf(hit.field.el)});
+    })};
+  });
+  return {error: __cssError, results, closest: fields.filter(x => x.shown).slice(0, 60).map(x => __describe(x.el, x.kind).label).filter(Boolean)};
+"""
+
+FORM_READ_JS = r"""
+  return {fields: args[0].map(at => {
+    const el = __slots()[at];
+    if (!el || !el.isConnected) return {missing: true};
+    const kind = __kind(el), box = el.closest && el.closest('form');
+    let value = '', on = null;
+    if (kind === 'text' || kind === 'combobox') value = String(el.value || '');
+    else if (kind === 'editor') value = String(el.innerText || '');
+    else if (kind === 'checkbox') on = typeof el.checked === 'boolean' ? el.checked : el.getAttribute('aria-checked') === 'true';
+    else if (kind === 'radio' || kind === 'radiogroup') {
+      const radios = kind === 'radiogroup' ? Array.from(el.querySelectorAll('[role=radio],input[type=radio]')) : __siblingsOf(el);
+      const chosen = radios.find(x => x.checked === true || x.getAttribute('aria-checked') === 'true');
+      value = chosen ? __label(chosen) || __name(chosen) || chosen.value || '' : ''; on = chosen === el;
+    } else if (kind === 'select') value = Array.from(el.selectedOptions || []).map(x => (x.textContent || '').replace(/\s+/g, ' ').trim()).join(', ');
+    let problem = '';
+    if (!__sensitive(el)) {
+      if (value && el.validity && !el.validity.valid && !el.validity.valueMissing) problem = el.validationMessage || '';
+      const by = el.getAttribute('aria-invalid') === 'true' ? (el.getAttribute('aria-errormessage') || el.getAttribute('aria-describedby') || '') : '';
+      const said = by.split(/\s+/).filter(Boolean).map(id => el.getRootNode().getElementById && el.getRootNode().getElementById(id)).filter(Boolean).map(x => x.innerText || '').join(' ');
+      problem = problem || said;
+    }
+    return {value, on, kind, problem: __clip(problem, 200)};
+  })};
+"""
+
+# What a submit would still complain about, in the forms that were just filled.
+FORM_LEFT_JS = r"""
+  const forms = new Set(__slots().filter(x => x && x.isConnected).map(x => x.form || x.closest('form')).filter(Boolean)), left = [];
+  for (const form of forms) for (const el of form.elements) {
+    if (el.disabled || !(el.required || el.getAttribute('aria-required') === 'true') || __slots().includes(el)) continue;
+    const empty = el.type === 'checkbox' ? !el.checked : el.type === 'radio' ? !__siblingsOf(el).some(x => x.checked) : !String(el.value || '').trim();
+    const label = __describe(el, __kind(el) || 'text').label || el.name;
+    if (empty && (__kind(el) !== 'text' || __visibility(el).rendered) && label && !left.includes(label)) left.push(label);
+  }
+  return {left: left.slice(0, 12)};
+"""
+
+
+EXACT_NAME = 80
+
+
+def form_fields(payload):
+    """The fields as asked for, checked. (fields, error)."""
+    raw = payload.get("fields")
+    if not isinstance(raw, list) or not raw:
+        return None, error_result("missing-fields", "fill_form needs fields: a list of {label or ref or name or css, value or checked}.")
+    if len(raw) > MAX_FORM_FIELDS:
+        return None, error_result("too-many-fields", "fill_form takes up to %d fields in one call; %d were given." %
+                                  (MAX_FORM_FIELDS, len(raw)))
+    fields = []
+    tabs = set()
+    for index, given in enumerate(raw):
+        given = given if isinstance(given, dict) else {}
+        spec = {"index": index, "secret": bool(given.get("secret")), "exact": given.get("exact") is True, "problem": None}
+        spec["values"] = [str(value) for value in given["values"]] if isinstance(given.get("values"), list) and given["values"] else None
+        content, error = split_entry(given)
+        value = content.get("value")
+        spec["checked"] = given["checked"] if isinstance(given.get("checked"), bool) else (value if isinstance(value, bool) else None)
+        spec["value"] = None if value is None or isinstance(value, bool) else str(value)
+        spec["query"] = {key: str(content[key]).strip() for key in LOCATOR_KEYS + ("text",)
+                         if content.get(key) is not None and str(content[key]).strip()}
+        if spec["exact"]:
+            spec["query"]["exact"] = True
+        spec["occurrence"] = given.get("occurrence") if isinstance(given.get("occurrence"), int) else None
+        spec["ref"] = None
+        if given.get("ref"):
+            try:
+                spec["ref"] = decode_ref(given["ref"])
+                tabs.add(spec["ref"].get("tab"))
+            except ValueError as ex:
+                spec["problem"] = str(ex)
+        elif not spec["query"]:
+            spec["problem"] = "Nothing names this field: give ref, label, name, placeholder or css."
+        if spec["problem"] is None and spec["value"] is None and spec["values"] is None and spec["checked"] is None:
+            spec["problem"] = "Nothing was given to put in this field: pass value (value:\"\" empties it) or checked."
+        fields.append(spec)
+    if len(tabs) > 1:
+        return None, error_result("mixed-tabs", "The fields' refs are from %d different tabs. One fill_form call works in one tab." % len(tabs))
+    return fields, None
+
+
+def asked_text(spec):
+    if spec["values"]:
+        return ", ".join(spec["values"])
+    if spec["value"] is not None:
+        return spec["value"]
+    return "" if spec["checked"] is None else "checked" if spec["checked"] else "unchecked"
+
+
+def adopt_field(world, spec, at):
+    """Keeps the found element in the form's own list, so that it stays the same element from here on."""
+    found = form_eval(world, "__slots()[args[0]]=globalThis.__kliveFound[args[1]];return {ok:true};", spec["index"], at)
+    if found.get("ok"):
+        spec["world"] = world
+
+
+def find_fields(tab, worlds, specs, closest=None):
+    """Finds the element behind each spec that has none yet. Sets spec['world'] and spec['about'], or
+    spec['problem']."""
+    named = []
+    for spec in specs:
+        spec["problem"] = None
+        if not spec["ref"]:
+            named.append(spec)
+            continue
+        ref = spec["ref"]
+        world = next((item for item in worlds if item.get("id") == ref.get("frame")), None)
+        if world is None:
+            spec["problem"] = "The ref's frame is gone; inspect the page again."
+            continue
+        if challenge_provider(world.get("url")):
+            spec["problem"] = "This field belongs to a human-verification widget; form filling does not touch those."
+            continue
+        world_found, item, error = select_control(tab, worlds, {}, ref)
+        if error:
+            if spec.get("about") and spec["about"].get("label"):
+                # It was there when the call began and the page has drawn it again since.
+                spec["again"] = dict(spec, ref=None, query={"label": spec["about"]["label"], "exact": True})
+                find_fields(tab, worlds, [spec["again"]])
+                if spec["again"].get("world") is not None and not spec["again"]["problem"]:
+                    spec.update(world=spec["again"]["world"], about=spec["again"]["about"])
+                    continue
+            spec["problem"] = error["error"]["message"]
+            continue
+        about = form_eval(world_found, "const el=__fieldAt(globalThis.__kliveSelected);globalThis.__kliveFound=[el];"
+                                       "return __describe(el,__kind(el)||'dropdown');")
+        adopt_field(world_found, spec, 0)
+        spec["about"] = about
+    if not named:
+        return
+    hits = [[] for _ in named]
+    names = []
+    for world in worlds:
+        if challenge_provider(world.get("url")):
+            continue
+        try:
+            answer = form_eval(world, FORM_FIND_JS, [spec["query"] for spec in named])
+        except (PageCrashed, DialogOpened):
+            raise
+        except Exception:
+            continue
+        if answer.get("error"):
+            for spec in named:
+                if spec["query"].get("css"):
+                    spec["problem"] = "The CSS selector is invalid: " + bounded_text(answer["error"], 200)
+        names.extend(answer.get("closest") or [])
+        # The found list belongs to this pass, so what might be chosen is kept before the next one.
+        for position, result in enumerate(answer.get("results") or []):
+            hits[position].extend((world, about) for about in result.get("best") or [])
+    claimed = {(id(pairs[0][0]), pairs[0][1]["at"]) for pairs in
+               (sorted(item, key=lambda pair: -pair[1]["score"]) for item in hits) if pairs and pairs[0][1]["score"] >= EXACT_NAME}
+    for position, spec in enumerate(named):
+        if spec["problem"]:
+            continue
+        found = [(world, about) for world, about in sorted(hits[position], key=lambda pair: -pair[1]["score"])
+                 if about["score"] >= EXACT_NAME or spec["query"].get("css") or spec["query"].get("testId")
+                 or ((id(world), about["at"]) not in claimed and about.get("slot") in (-1, spec["index"]))]
+        if spec["occurrence"] is not None:
+            found = found[spec["occurrence"]:spec["occurrence"] + 1] if spec["occurrence"] >= 0 else []
+        if not found:
+            spec["problem"] = "No field on the page is called that."
+            spec["closest"] = names[:15]
+            continue
+        top = [pair for pair in found if pair[1]["score"] == found[0][1]["score"]]
+        if len(top) > 1 and spec["occurrence"] is None and wants_group(spec):
+            top = [pair for pair in top if pair[1]["kind"] == "radiogroup"] or top
+        if len(top) > 1 and spec["occurrence"] is None:
+            spec["problem"] = "%d fields fit that name equally well. Use a ref, or occurrence (0 is the first)." % len(top)
+            spec["closest"] = ["%s (%s)" % (pair[1]["label"], pair[1]["kind"]) for pair in top[:8]]
+            continue
+        adopt_field(top[0][0], spec, top[0][1]["at"])
+        spec["about"] = top[0][1]
+
+
+def find_one_field(tab, worlds, payload):
+    """The field a name means, for the operations on one field. Labels are elements too, and come before
+    what they label, so looking for any element of that name finds the label. (world, item) or (None, None)."""
+    query = {key: str(payload[key]).strip() for key in LOCATOR_KEYS + ("text",)
+             if payload.get(key) is not None and str(payload[key]).strip()}
+    if payload.get("exact") is True:
+        query["exact"] = True
+    hits = []
+    for world in worlds:
+        try:
+            answer = form_eval(world, "globalThis.__kliveForm=[];" + FORM_FIND_JS, [query])
+        except (PageCrashed, DialogOpened):
+            raise
+        except Exception:
+            continue
+        for result in answer.get("results") or []:
+            hits.extend((world, about) for about in result.get("best") or [])
+    hits.sort(key=lambda pair: -pair[1]["score"])
+    if not hits:
+        return None, None
+    best = [pair for pair in hits if pair[1]["score"] == hits[0][1]["score"]]
+    occurrence = max(0, int(payload.get("occurrence") or 0))
+    for pairs in (best, hits):
+        if occurrence < len(pairs):
+            return point_at(tab, pairs[occurrence][0], "globalThis.__kliveFound[%d]" % pairs[occurrence][1]["at"])
+    return None, None
+
+
+def point_at(tab, world, node):
+    """Makes a node the selected element. (world, item) or (None, None)."""
+    path = form_eval(world, "const el=%s;return {path:el&&el.isConnected?__pathOf(el):null};" % node).get("path")
+    raw = raw_item_for_path(world, path) if path else {"missing": True}
+    if raw.get("missing"):
+        return None, None
+    return world, sanitize_control(raw["item"], tab, world)
+
+
+def wants_group(spec):
+    return spec["checked"] is None and spec["value"] is not None
+
+
+def as_switch(spec):
+    """True or False when the entry reads as on or off, else None."""
+    if spec["checked"] is not None:
+        return spec["checked"]
+    word = (spec["value"] or "").strip().lower()
+    if word in ("true", "yes", "on", "1", "checked", "check", "x"):
+        return True
+    if word in ("false", "no", "off", "0", "unchecked", "uncheck", ""):
+        return False
+    return None
+
+
+def enter_field(session, tab, spec, deadline):
+    """Puts one field in the state asked for. {ok, note, error, options}."""
+    world, about = spec["world"], spec["about"]
+    kind = about.get("kind")
+    placed = form_eval(world, "const el=__slots()[args[0]];if(!el||!el.isConnected)return {missing:true};"
+                              "globalThis.__kliveSelected=el;const v=__visibility(el);if(v.rendered&&!v.inViewport)el.scrollIntoView({block:'center',behavior:'auto'});"
+                              "return {disabled:__disabled(el),readonly:!!el.readOnly};", spec["index"])
+    if placed.get("missing"):
+        return {"missing": True}
+    if placed.get("disabled"):
+        return {"error": "The field is disabled. Something before it has to be filled or ticked first."}
+    if kind == "file":
+        return {"error": "This is a file field: attach the file with computer_upload_file."}
+    if kind in ("text", "combobox", "editor") and spec["value"] is None:
+        if spec["values"] and len(spec["values"]) == 1:
+            spec["value"] = spec["values"][0]
+        elif kind != "combobox" or not spec["values"]:
+            return {"error": "This is a text field: pass its content as value."}
+    if kind == "text" and placed.get("readonly"):
+        return {"error": "The field is read-only. A picker of the page probably fills it: open that and choose there."}
+    secret = {"secret": spec["secret"] or about.get("sensitive"), "strict": bool(about.get("exact"))}
+    if kind in ("text", "editor") or (kind == "combobox" and spec["value"] == ""):
+        outcome = fill_and_verify(session, world, spec["value"], secret)
+        if outcome.get("reformatted"):
+            outcome["note"] = "The page wrote it in its own format."
+    elif kind == "checkbox" or (kind == "radio" and (spec["checked"] is not None or as_switch(spec) is True)):
+        wanted = as_switch(spec)
+        if wanted is None:
+            own = form_eval(world, "const el=globalThis.__kliveSelected;return {is:[__label(el),__name(el),el.value||''].some(x=>__norm(x)===__norm(args[0]))};",
+                            spec["value"] or "")
+            if not own.get("is"):
+                return {"error": "This is a tick box: pass checked true or false."}
+            wanted = True
+        spec["on"] = wanted
+        outcome = set_checked(session, world, wanted)
+    elif kind in ("radio", "radiogroup"):
+        if spec["value"] is None:
+            return {"error": "Pass the text of the choice as value."}
+        picked = form_eval(world, r"""
+          const el=globalThis.__kliveSelected,radios=__kind(el)==='radiogroup'?Array.from(el.querySelectorAll('[role=radio],input[type=radio]')):__siblingsOf(el);
+          const want=__norm(args[0]),names=radios.map(x=>__norm(__label(x)||__name(x))),tiers=[
+            i=>names[i]===want||__norm(radios[i].value||radios[i].getAttribute('data-value')||'')===want,i=>names[i].startsWith(want),i=>names[i].includes(want)];
+          for(const test of (args[1]?tiers.slice(0,1):tiers)){const hits=radios.map((_,i)=>i).filter(test);
+            if(hits.length===1){globalThis.__kliveSelected=radios[hits[0]];return {name:__label(radios[hits[0]])||__name(radios[hits[0]])};}
+            if(hits.length>1)break;}
+          return {error:'No single choice reads that.',options:radios.map(x=>__label(x)||__name(x)||x.value||'').slice(0,40)};""", spec["value"], spec["exact"])
+        if picked.get("error"):
+            return picked
+        spec["choice"] = picked.get("name")
+        outcome = set_checked(session, world, True)
+    elif kind == "select":
+        choice = {"values": spec["values"]} if spec["values"] else {"value": spec["value"]}
+        if not spec["values"] and spec["value"] is None:
+            return {"error": "This is a list: pass the text of the option as value."}
+        outcome = select_native(world, dict(choice, exact=spec["exact"]))
+        spec["choice"] = ", ".join(outcome.get("selectedTexts") or [])
+    else:
+        choices = spec["values"] or ([spec["value"]] if spec["value"] else [])
+        outcome = choose_custom(session, world, choices, spec["exact"], deadline)
+        spec["choice"] = outcome.get("shows")
+        spec["options"] = outcome.get("option")
+    if outcome.get("missing"):
+        return {"missing": True}
+    if outcome.get("error"):
+        return {"error": outcome["error"], "options": outcome.get("options"), "actual": outcome.get("actual")}
+    return {"ok": True, "note": outcome.get("note")}
+
+
+def field_holds(spec, read):
+    """Whether what the page shows now is what was asked for: (True, False or None when it cannot be read)."""
+    if read.get("missing"):
+        return None
+    kind = spec["about"].get("kind")
+    if kind in ("text", "editor") or (kind == "combobox" and spec["value"] == ""):
+        return same_entry(read.get("value") or "", spec["value"], kind == "editor", bool(spec["about"].get("exact"))) is not None
+    if "on" in spec:
+        return read.get("on") is spec["on"]
+    if kind in ("radio", "radiogroup", "select"):
+        return loose_text(read.get("value")) == loose_text(spec.get("choice"))
+    return None
+
+
+def fill_form(session, tab, worlds, payload):
+    specs, error = form_fields(payload)
+    if error:
+        return error
+    deadline = time.time() + max(3, min(120, int(payload.get("timeoutMs") or 45000) / 1000.0))
+    results = {}
+    stopped = None
+    session.stop_on_dialog = True
+
+    def attempt(spec):
+        """Enters one field, and finds it again when the page drew it anew in the meantime."""
+        until = min(deadline, time.time() + 2.5)
+        while True:
+            if spec.get("world") is None or spec["problem"]:
+                # A field can come up only once the one before it is filled.
+                find_fields(tab, worlds, [spec])
+                if spec["problem"]:
+                    if time.time() >= until:
+                        return {"error": spec["problem"], "closest": spec.get("closest")}
+                    time.sleep(0.2)
+                    continue
+            outcome = enter_field(session, tab, spec, min(deadline, time.time() + 15))
+            if not outcome.get("missing"):
+                return outcome
+            spec["world"] = None
+            if time.time() >= until:
+                return {"error": "The page replaced the field while it was being filled."}
+            time.sleep(0.1)
+
+    try:
+        for world in worlds:
+            form_eval(world, "globalThis.__kliveForm=[];return {};")
+        asked_right = [spec for spec in specs if not spec["problem"]]
+        find_fields(tab, worlds, asked_right)
+        for spec in specs:
+            if spec["problem"] and spec not in asked_right:
+                results[spec["index"]] = {"error": spec["problem"]}
+            elif time.time() >= deadline:
+                results[spec["index"]] = {"error": "Not reached: the time for this call ran out. Send the remaining fields in another call."}
+            else:
+                try:
+                    results[spec["index"]] = attempt(spec)
+                except (PageCrashed, DialogOpened):
+                    raise
+                except Exception as ex:
+                    results[spec["index"]] = {"error": bounded_text(ex, 300)}
+        # Fields affect each other: a late one can clear an early one. So the whole form is read once
+        # everything is in, a field that lost its value gets it again, and the last look is what counts.
+        entered = [spec for spec in specs if results[spec["index"]].get("ok")]
+        for last in (False, True):
+            time.sleep(0.15)
+            for spec, read in read_fields(entered):
+                holds = field_holds(spec, read)
+                outcome = results[spec["index"]]
+                outcome["read"] = read
+                if holds is not False:
+                    continue
+                if not last and time.time() < deadline:
+                    try:
+                        results[spec["index"]] = dict(attempt(spec), again=True)
+                    except (PageCrashed, DialogOpened):
+                        raise
+                    except Exception as ex:
+                        results[spec["index"]] = {"error": bounded_text(ex, 300)}
+                else:
+                    outcome.update(ok=False, error="The field took the value and lost it again; the page changed it after another field was filled.")
+            entered = [spec for spec in entered if results[spec["index"]].get("ok")]
+        left = []
+        for world in worlds:
+            try:
+                left.extend(form_eval(world, FORM_LEFT_JS).get("left") or [])
+            except (PageCrashed, DialogOpened):
+                raise
+            except Exception:
+                continue
+    except (PageCrashed, DialogOpened) as ex:
+        stopped, left = str(ex), []
+    finally:
+        session.stop_on_dialog = False
+
+    fields = []
+    for spec in specs:
+        outcome = results.get(spec["index"]) or {"error": "Not reached: " + (stopped or "the call ended early.")}
+        about = spec.get("about") or {}
+        read = outcome.get("read") or {}
+        hidden = spec["secret"] or about.get("sensitive")
+        entry = {"index": spec["index"], "field": about.get("label") or spec["query"].get("label") or spec["query"].get("name")
+                 or spec["query"].get("css") or spec["query"].get("placeholder") or "field %d" % (spec["index"] + 1),
+                 "kind": about.get("kind"), "ok": bool(outcome.get("ok"))}
+        if hidden:
+            entry["secret"] = True
+        else:
+            entry["asked"] = bounded_text(asked_text(spec), 160)
+            actual = outcome.get("actual") if not outcome.get("ok") else None
+            if read and not read.get("missing"):
+                if "on" in spec:
+                    actual = "checked" if read.get("on") else "unchecked"
+                elif about.get("kind") in ("dropdown", "combobox") and spec.get("choice"):
+                    actual = read.get("value") or spec["choice"]
+                else:
+                    actual = read.get("value")
+            if actual is not None:
+                entry["actual"] = bounded_text(actual, 160)
+        for key, value in (("error", outcome.get("error")), ("note", outcome.get("note")),
+                           ("options", outcome.get("options")), ("closest", outcome.get("closest")),
+                           ("pageSays", read.get("problem"))):
+            if value and not (hidden and key == "options"):
+                entry[key] = value
+        fields.append({key: value for key, value in entry.items() if value is not None})
+    failed = [entry for entry in fields if not entry["ok"]]
+    result = {"ok": not failed, "filled": len(fields) - len(failed), "failed": len(failed), "fields": fields}
+    if left:
+        result["stillRequired"] = left[:12]
+    if failed:
+        message = "%d of %d fields %s not as asked." % (len(failed), len(fields), "is" if len(failed) == 1 else "are")
+        if len(failed) < len(fields):
+            message += " The others are filled and stay so: send only the failed ones again."
+        if stopped:
+            message += " " + stopped
+        result["error"] = {"code": "form-incomplete", "message": message}
+    return result
+
+
+def read_fields(specs):
+    """(spec, what its field holds now) for each spec, one trip per document."""
+    out = []
+    for world in {id(spec["world"]): spec["world"] for spec in specs}.values():
+        mine = [spec for spec in specs if spec["world"] is world]
+        try:
+            answer = form_eval(world, FORM_READ_JS, [spec["index"] for spec in mine]).get("fields") or []
+        except (PageCrashed, DialogOpened):
+            raise
+        except Exception:
+            answer = []
+        out.extend((spec, answer[at] if at < len(answer) else {"missing": True}) for at, spec in enumerate(mine))
+    return out
+
+
 def wait_page_ready(session, timeout_seconds=20):
     deadline = time.time() + max(0.1, timeout_seconds)
     last = {"readyState": "unknown", "url": "", "title": ""}
@@ -1703,10 +3194,248 @@ def any_match_visible(tab, worlds, payload):
     return False
 
 
+# ── has the page settled ─────────────────────────────────────────────────────────────────────
+# "Loaded" says nothing about a page that fetches and draws its content afterwards. Settled means the
+# document stopped changing and no request is in flight, for half a second.
+SETTLED_NAMES = ("settled", "networkidle", "network_idle", "network-idle", "idle", "quiet", "stable")
+# A request this old, with everything else quiet, is a connection the page keeps open rather than
+# something it is waiting for.
+LONG_LIVED_SECONDS = 8.0
+
+
+class NetworkWatch(object):
+    """The requests a page has in flight, read from one session's Network events. A session only hears
+    of requests that start while it is attached, so an operation leaves its open ones for the next."""
+    # Open for as long as the page likes, or of no consequence to what it shows.
+    IGNORED_TYPES = ("WebSocket", "EventSource", "Ping", "Media", "Prefetch", "CSPViolationReport", "Preflight")
+
+    def __init__(self, session):
+        self.pending = {}
+        self.inherited = set()
+        self.starts = {}
+        self.changed_at = time.time()
+        session.network = self
+
+    @classmethod
+    def start(cls, session):
+        """None when the page cannot be watched: that must not fail the operation it accompanies."""
+        try:
+            watch = cls(session)
+            session.call("Network.enable", {"maxTotalBufferSize": 0, "maxResourceBufferSize": 0}, timeout=5)
+            return watch
+        except Exception:
+            session.network = None
+            return None
+
+    @staticmethod
+    def _key(url):
+        # Cache-busting timestamps make every round of the same poll look like a new address.
+        return re.sub(r"\d{10,}", "#", url)
+
+    def take(self, method, params):
+        request_id = params.get("requestId")
+        now = time.time()
+        if method == "Network.requestWillBeSent":
+            url = (params.get("request") or {}).get("url") or ""
+            if params.get("type") in self.IGNORED_TYPES or not url.lower().startswith(("http:", "https:")):
+                return
+            starts = self.starts.setdefault(self._key(url), [])
+            if not starts or now - starts[-1] >= 0.25:
+                starts.append(now)
+            self.pending[request_id] = {"url": url, "type": params.get("type") or "", "since": now}
+            if not self.repeats(url):
+                self.changed_at = now
+        elif method in ("Network.loadingFinished", "Network.loadingFailed"):
+            entry = self.pending.pop(request_id, None)
+            self.inherited.discard(request_id)
+            if entry and not self.repeats(entry["url"]):
+                self.changed_at = now
+
+    def repeats(self, url):
+        """The same address asked for over and over is the page polling, which never ends."""
+        return len(self.starts.get(self._key(url)) or ()) >= 3
+
+    def in_flight(self, now=None):
+        now = now or time.time()
+        return [dict(entry, age=now - entry["since"]) for entry in self.pending.values()
+                if not self.repeats(entry["url"])]
+
+    def leave_for_next_call(self, tab):
+        now = time.time()
+        waiting = [{"id": key, "url": entry["url"], "type": entry["type"], "since": entry["since"]}
+                   for key, entry in self.pending.items() if now - entry["since"] < 60][:40]
+        change_browser_state("inflight", lambda part: (part.clear(), part.update({tab.get("id"): waiting})
+                                                       if waiting else None))
+
+    def take_over(self, tab):
+        for entry in (load_browser_state().get("inflight") or {}).get(tab.get("id")) or []:
+            if entry.get("id") and time.time() - float(entry.get("since") or 0) < 60:
+                self.pending.setdefault(entry["id"], {
+                    "url": entry.get("url") or "", "type": entry.get("type") or "", "since": float(entry["since"])})
+                self.inherited.add(entry["id"])
+
+    def forget_finished(self, session):
+        """An inherited request may have ended between the two calls. The page's own record says so."""
+        asked = [{"id": key, "url": self.pending[key]["url"], "since": self.pending[key]["since"] * 1000}
+                 for key in self.inherited if key in self.pending]
+        if not asked:
+            return
+        done = session.evaluate(
+            "(()=>{const asked=%s,all=performance.getEntriesByType('resource');"
+            "return asked.filter(x=>x.since<performance.timeOrigin-200||all.some(e=>e.name===x.url.split('#')[0]"
+            "&&e.responseEnd>0&&performance.timeOrigin+e.startTime>=x.since-300)).map(x=>x.id);})()"
+            % json.dumps(asked), timeout=5) or []
+        for key in done:
+            self.pending.pop(key, None)
+            self.inherited.discard(key)
+
+
+# One observer per document, in the helper's own world. A part that keeps changing without growing
+# (a clock, a rotating banner) is named but not waited for; text that grows is still arriving.
+QUIET_JS = r"""
+(() => {
+  const now = () => performance.now();
+  const clip = (x, n) => String(x == null ? '' : x).replace(/\s+/g, ' ').trim().slice(0, n);
+  const describe = el => {
+    if (!el || !el.tagName) return 'the document';
+    const id = el.id ? '#' + clip(el.id, 40) : '';
+    const label = clip(el.getAttribute('aria-label') || (el.children.length ? '' : el.textContent), 50);
+    return el.tagName.toLowerCase() + id + (label ? ' "' + label + '"' : '');
+  };
+  let state = globalThis.__kliveQuiet;
+  if (!state) {
+    state = globalThis.__kliveQuiet = {last: now(), lastEl: null, parts: new Map(), roots: new WeakSet()};
+    const observer = new MutationObserver(records => {
+      const at = now(), hit = new Set();
+      for (const record of records) {
+        const el = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+        hit.add(el || document.documentElement);
+        for (const node of record.addedNodes) if (node.nodeType === 1) state.watchInside(node);
+      }
+      for (const el of hit) {
+        const size = el ? (el.textContent || '').length : 0;
+        let part = state.parts.get(el);
+        if (!part) { part = {count: 0, at: -1000, size}; if (state.parts.size < 4000) state.parts.set(el, part); }
+        if (at - part.at > 80) part.count++;
+        part.at = at;
+        if (part.count >= 4 && Math.abs(size - part.size) <= 24) { part.ticker = true; continue; }
+        if (Math.abs(size - part.size) > 24) { part.size = size; part.count = Math.min(part.count, 1); part.ticker = false; }
+        state.last = at; state.lastEl = el;
+      }
+    });
+    const options = {subtree: true, childList: true, characterData: true, attributes: true,
+      attributeFilter: ['disabled', 'hidden', 'open', 'src', 'href', 'aria-busy', 'aria-hidden', 'aria-disabled', 'aria-expanded']};
+    state.watch = root => { if (!state.roots.has(root)) { state.roots.add(root); observer.observe(root, options); } };
+    state.watchInside = node => {
+      if (node.shadowRoot) { state.watch(node.shadowRoot); state.watchInside(node.shadowRoot); }
+      for (const el of node.querySelectorAll('*')) if (el.shadowRoot) { state.watch(el.shadowRoot); state.watchInside(el.shadowRoot); }
+    };
+    state.watch(document); state.watchInside(document);
+  }
+  const shown = el => { const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+    return r.width > 1 && r.height > 1 && s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity || 1) > 0; };
+  const busy = Array.from(document.querySelectorAll(
+    '[aria-busy="true"],progress:not([value]),[role=progressbar]:not([aria-valuenow])')).filter(shown).slice(0, 4).map(describe);
+  return {quietFor: now() - state.last, last: state.lastEl ? describe(state.lastEl) : '', busy, readyState: document.readyState,
+    tickers: Array.from(state.parts).filter(([el, part]) => part.ticker && now() - part.at < 5000).slice(0, 4).map(([el]) => describe(el))};
+})()"""
+
+
+def wait_settled(payload, tab, session):
+    timeout_ms = max(500, min(120000, int(payload.get("timeoutMs") or payload.get("maxMs") or 15000)))
+    quiet = max(0.2, min(5.0, int(payload.get("quietMs") or 500) / 1000.0))
+    started = time.time()
+    deadline = started + timeout_ms / 1000.0
+    session.call("Page.enable", timeout=8)
+    watch = NetworkWatch.start(session)
+    if watch:
+        watch.take_over(tab)
+    worlds, moving, tickers, ready = [], ["the page has not answered yet"], [], "unknown"
+    # When the set of documents last changed: their observers start from nothing.
+    documents_at = started
+    problem = None
+    try:
+        while True:
+            now = time.time()
+            quiet_for, busy, last = 1e9, [], ""
+            try:
+                if not worlds:
+                    worlds, _ = isolated_worlds(session, tab)
+                    documents_at = now
+                tickers = []
+                for world in worlds:
+                    if world.get("owned"):
+                        # Another site's frame: what it does inside is its own affair, once it has loaded.
+                        if world["session"].evaluate("document.readyState", timeout=3) == "loading":
+                            busy.append("the frame %s is loading" % safe_url(world.get("url") or "", 120))
+                        continue
+                    seen = world["session"].evaluate_in_context(QUIET_JS, world.get("contextId"), timeout=6).get("value") or {}
+                    if float(seen.get("quietFor") or 0) < quiet_for * 1000:
+                        quiet_for, last = float(seen.get("quietFor") or 0) / 1000.0, seen.get("last") or ""
+                    busy.extend("%s is marked busy" % item for item in seen.get("busy") or [])
+                    tickers.extend(seen.get("tickers") or [])
+                    if not world.get("depth"):
+                        ready = seen.get("readyState") or "unknown"
+                if watch:
+                    watch.forget_finished(session)
+                problem = None
+            except PageCrashed:
+                raise
+            except Exception as ex:
+                # A document went away under the probe: the page is navigating.
+                close_owned_worlds(worlds)
+                worlds, problem, quiet_for, documents_at = [], bounded_text(ex, 200), 0.0, now
+            now = time.time()
+            requests = watch.in_flight(now) if watch else []
+            waited = min(now - documents_at, quiet_for)
+            fresh = [entry for entry in requests if entry["age"] < LONG_LIVED_SECONDS]
+            old = [entry for entry in requests if entry["age"] >= LONG_LIVED_SECONDS]
+            moving = []
+            if problem:
+                moving.append("the page is being replaced")
+            elif waited < quiet:
+                moving.append("the document is still changing" + (" (%s)" % last if last else ""))
+            for entry in sorted(fresh, key=lambda item: -item["age"])[:5]:
+                moving.append("%s has been loading for %.1f s" % (safe_url(entry["url"], 160), entry["age"]))
+            if len(fresh) > 5:
+                moving.append("%d more requests" % (len(fresh) - 5))
+            if not fresh and watch and now - watch.changed_at < quiet:
+                moving.append("requests are still coming and going")
+            moving.extend(busy[:4])
+            open_ended = []
+            if ready != "complete" and not problem:
+                if min(now - started, quiet_for) >= LONG_LIVED_SECONDS and ready == "interactive":
+                    open_ended.append("the page's load event has not fired")
+                else:
+                    moving.append("the page is still loading (%s)" % ready)
+            if not moving:
+                open_ended.extend("%s has been open for %.0f s" % (safe_url(entry["url"], 160), entry["age"])
+                                  for entry in old[:4])
+                result = {"ok": True, "condition": {"settled": True}, "elapsedMs": int((now - started) * 1000)}
+                if open_ended:
+                    result["stillOpen"] = open_ended
+                if tickers:
+                    result["keepsChanging"] = tickers[:4]
+                change_browser_state("inflight", lambda part: part.pop(tab.get("id"), None))
+                return result
+            if now >= deadline:
+                return error_result(
+                    "timeout", "The page did not settle within %d ms. Still moving: %s. What is on the page can be used "
+                    "all the same if the part you need is there." % (timeout_ms, "; ".join(moving)),
+                    stillMoving=moving, keepsChanging=tickers[:4] or None)
+            time.sleep(min(0.12, max(0.01, deadline - now)))
+    finally:
+        close_owned_worlds(worlds)
+
+
 def wait_for_control(payload, tab, index, session, decoded_ref, before_tabs):
     # Compatibility vocabulary used by ContainerToolAdapter's public action schema.
     condition = str(payload.get("condition") or "").strip().lower()
     wait_for = str(payload.get("waitFor") or "").strip()
+    if condition in SETTLED_NAMES or (condition in ("", "ready") and (
+            wait_for.lower() if condition else str(payload.get("readyState") or payload.get("loadState") or "").lower())
+            in SETTLED_NAMES):
+        return wait_settled(payload, tab, session)
     if condition:
         if condition in ("text", "selector", "url", "gone") and not wait_for:
             return error_result(
@@ -1731,7 +3460,7 @@ def wait_for_control(payload, tab, index, session, decoded_ref, before_tabs):
         else:
             return error_result(
                 "invalid-wait",
-                "condition must be text, selector, url, ready, or gone.")
+                "condition must be text, selector, url, ready, settled, or gone.")
     timeout_ms = max(50, min(120000, int(payload.get("timeoutMs") or payload.get("maxMs") or 15000)))
     poll_ms = max(50, min(2000, int(payload.get("pollMs") or 200)))
     state_name = str(payload.get("state") or ("visible" if decoded_ref or locator_from_payload(payload)
@@ -1817,7 +3546,7 @@ def wait_for_control(payload, tab, index, session, decoded_ref, before_tabs):
             if wanted_ready:
                 if wanted_ready in ("domcontentloaded", "interactive"):
                     conditions.append(probe.get("readyState") in ("interactive", "complete"))
-                elif wanted_ready in ("load", "complete", "networkidle", "network_idle"):
+                elif wanted_ready in ("load", "complete"):
                     conditions.append(probe.get("readyState") == "complete")
                 else:
                     conditions.append(str(probe.get("readyState") or "").lower() == wanted_ready)
@@ -1827,8 +3556,6 @@ def wait_for_control(payload, tab, index, session, decoded_ref, before_tabs):
                 conditions.append(bool(dialog.get("open")) == bool(native_wanted))
             if network_idle_ms:
                 conditions.append(float(probe.get("networkQuietFor") or 0) >= network_idle_ms)
-            if wanted_ready in ("networkidle", "network_idle") and not network_idle_ms:
-                conditions.append(float(probe.get("networkQuietFor") or 0) >= 500)
             last_state = {
                 "url": safe_url(probe.get("url") or ""), "title": bounded_text(probe.get("title") or "", 300),
                 "readyState": probe.get("readyState"), "nativeDialog": dialog,
@@ -1964,6 +3691,10 @@ def add_control_state(result, session, tab, index, before_tab_ids):
     result["visibility"] = state.get("visibility")
     result["javascriptDialog"] = state.get("javascriptDialog")
     result["nativeDialog"] = state.get("nativeDialog")
+    # "Still loading" explains a failure; after a success it is only the usual state of things.
+    if state.get("pageCondition") and (result.get("ok") is False or state.get("empty")
+                                       or state.get("readyState") not in ("loading", "interactive")):
+        result["pageCondition"] = state["pageCondition"]
     result["tabCount"] = len(tabs_now)
     result["popups"] = [
         tab_descriptor(candidate, i, active_now)
@@ -2289,29 +4020,278 @@ CHALLENGE_INJECT_JS = r"""
 """
 
 
+# ── downloads ────────────────────────────────────────────────────────────────────────────────
+# The browser saves what a click or an address sends into a folder of the caller's choosing. Files
+# arrive under a private name in .partial and get their own name once whole, so a half-written file is
+# never mistaken for a finished one. A download goes on after this process ends; the next call finds it
+# through the state file.
+DOWNLOAD_BEGIN_SECONDS = 15.0
+
+
+def clean_file_name(name, fallback="download"):
+    name = re.sub(r"[\x00-\x1f\x7f<>:\"|?*]+", "_", re.split(r"[\\/]", str(name or ""))[-1]).strip(" .")
+    stem, extension = os.path.splitext(name)
+    return (stem[:150] + extension[:20]) or fallback
+
+
+def free_path(folder, name):
+    stem, extension = os.path.splitext(name)
+    path, number = os.path.join(folder, name), 2
+    while os.path.exists(path):
+        path, number = os.path.join(folder, "%s (%d)%s" % (stem, number, extension)), number + 1
+    return path
+
+
+def describe_file(path, declared=None):
+    kind = mimetypes.guess_type(path)[0] or (declared or "").split(";")[0].strip() or "application/octet-stream"
+    entry = {"path": path, "bytes": os.path.getsize(path), "type": kind}
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(600).lstrip().lower()
+    except Exception:
+        head = b""
+    if not entry["bytes"]:
+        entry["note"] = "The file is empty."
+    elif head.startswith((b"<!doctype html", b"<html")):
+        if kind != "text/html":
+            entry["type"] = "text/html"
+        entry["note"] = "This is a web page, not a file: the address probably leads to a sign-in, a preview or an error page."
+    return entry
+
+
+class DownloadWatch(object):
+    def __init__(self, folder, save_as=None):
+        self.folder, self.save_as = folder, save_as
+        self.partial = os.path.join(folder, ".partial")
+        os.makedirs(self.partial, exist_ok=True)
+        self.items, self.order = {}, []
+        self.tab_id = None
+        url = http_json("/json/version").get("webSocketDebuggerUrl")
+        if not url:
+            raise RuntimeError("The browser exposes no debugger endpoint for downloads.")
+        self.session = Session(url)
+        self.session.on_event = self._take
+        self.session.call("Browser.setDownloadBehavior", {
+            "behavior": "allowAndName", "downloadPath": self.partial, "eventsEnabled": True}, timeout=10)
+
+    def _take(self, _, event):
+        params = event.get("params") or {}
+        guid = params.get("guid")
+        if event.get("method") == "Browser.downloadWillBegin" and guid:
+            name = clean_file_name(params.get("suggestedFilename"))
+            if self.save_as and not self.order:
+                # The name asked for wins; the file's own extension is kept when none was given.
+                name = self.save_as if re.search(r"\.\w{1,8}$", self.save_as) else self.save_as + os.path.splitext(name)[1]
+            self.order.append(guid)
+            self.items[guid] = {"name": name, "url": safe_url(params.get("url") or ""), "state": "inProgress",
+                                "received": 0, "total": 0, "folder": self.folder, "partial": self.partial,
+                                "tabId": self.tab_id, "since": time.time()}
+            change_browser_state("downloads", lambda part: part.update({guid: self.items[guid]}))
+        elif event.get("method") == "Browser.downloadProgress" and guid in self.items:
+            self.items[guid].update(state=params.get("state") or "inProgress", received=int(params.get("receivedBytes") or 0),
+                                    total=int(params.get("totalBytes") or 0))
+
+    def pump(self, seconds):
+        until = time.time() + seconds
+        self.session.wait_event(lambda event: False, seconds)
+        time.sleep(max(0, min(0.05, until - time.time())))
+
+    def wait(self, deadline, declared=None):
+        """What the downloads that began have come to by the deadline. None when none began."""
+        begin_by = min(deadline, time.time() + DOWNLOAD_BEGIN_SECONDS)
+        while not self.order and time.time() < begin_by:
+            self.pump(0.2)
+        if not self.order:
+            return None
+        while any(item["state"] == "inProgress" for item in self.items.values()) and time.time() < deadline:
+            self.pump(0.2)
+        # A page that saves several files starts them one after the other.
+        self.pump(min(0.4, max(0.05, deadline - time.time())))
+        while any(item["state"] == "inProgress" for item in self.items.values()) and time.time() < deadline:
+            self.pump(0.2)
+        return [settle_download(guid, self.items[guid], declared) for guid in self.order]
+
+    def close(self):
+        self.session.close()
+
+
+def settle_download(guid, item, declared=None):
+    """One download's report. Moves a whole file to its own name."""
+    whole = os.path.join(item["partial"], guid)
+    growing = whole + ".crdownload"
+    for _ in range(20):
+        # The browser reports completion a moment before the file has its final name.
+        if os.path.isfile(whole) or item.get("state") != "completed":
+            break
+        time.sleep(0.1)
+    if os.path.isfile(whole) and not os.path.exists(growing):
+        path = free_path(item["folder"], item["name"])
+        os.replace(whole, path)
+        try:
+            os.chmod(path, 0o664)
+            os.rmdir(item["partial"])
+        except OSError:
+            pass
+        change_browser_state("downloads", lambda part: part.pop(guid, None))
+        return dict(describe_file(path, declared), state="completed", url=item.get("url"))
+    if os.path.isfile(growing) and item.get("state") != "canceled":
+        received = max(int(item.get("received") or 0), os.path.getsize(growing))
+        report = {"state": "running", "name": item["name"], "bytes": received, "url": item.get("url"), "folder": item["folder"]}
+        if item.get("total"):
+            report["totalBytes"] = item["total"]
+        idle = time.time() - os.path.getmtime(growing)
+        if idle > 30:
+            report["note"] = "The file has not grown for %d s." % idle
+        change_browser_state("downloads", lambda part: part.update({guid: dict(item, received=received)}))
+        return report
+    change_browser_state("downloads", lambda part: part.pop(guid, None))
+    return {"state": "failed", "name": item["name"], "url": item.get("url"),
+            "note": "The browser gave the download up: the connection broke, or the page cancelled it."}
+
+
+def download_report(op, reports, **extra):
+    bad = [report for report in reports if report["state"] == "failed"]
+    result = {"ok": len(bad) < len(reports), "op": op, "downloads": reports}
+    result.update(extra)
+    if not result["ok"]:
+        result["error"] = {"code": "download-failed", "message": "The download of %s did not finish. %s" %
+                           (", ".join(report["name"] for report in bad), bad[0]["note"])}
+    return result
+
+
+def continue_downloads(deadline):
+    """Waits for the downloads an earlier call left running."""
+    waiting = load_browser_state().get("downloads") or {}
+    if not waiting:
+        return error_result("missing-target", "No download is running. Give the control that starts one (ref, name or css), "
+                            "or the file's own address as url.")
+    while time.time() < deadline and any(
+            os.path.exists(os.path.join(item["partial"], guid + ".crdownload")) for guid, item in waiting.items()):
+        time.sleep(0.25)
+    return download_report("download", [settle_download(guid, item) for guid, item in list(waiting.items())])
+
+
+def download_address(url, folder, save_as, deadline):
+    """Saves what an address sends, with the browser's own sign-ins. A tab in the background asks for it,
+    and a file the browser would rather show (a PDF, a picture) is saved all the same."""
+    if not re.match(r"^https?://", url, re.I):
+        return error_result("invalid-url", "url must be a full http or https address.")
+    watch = DownloadWatch(folder, save_as)
+    session, tab_id = None, None
+    try:
+        tab_id = watch.session.call("Target.createTarget", {"url": "about:blank", "background": True}, timeout=10).get("targetId")
+        tab = None
+        for _ in range(40):
+            tab = next((item for item in list_targets() if item.get("id") == tab_id and item.get("webSocketDebuggerUrl")), None)
+            if tab:
+                break
+            time.sleep(0.05)
+        if not tab:
+            return error_result("download-failed", "The browser did not open a tab to fetch the file with.")
+        session = session_for(tab)
+        session.call("Page.enable")
+        session.call("Fetch.enable", {"patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Response"}]})
+        request_id = session.send("Page.navigate", {"url": url})
+        answer = {}
+
+        def failed(event):
+            return event.get("method") == "Page.frameNavigated" and str(
+                ((event.get("params") or {}).get("frame") or {}).get("url") or "").startswith("chrome-error:")
+
+        while time.time() < deadline and not watch.order:
+            paused = session.wait_event(lambda event: event.get("method") == "Fetch.requestPaused" or failed(event), 0.2)
+            if paused is None:
+                watch.pump(0.05)
+                continue
+            session.events.remove(paused)
+            if failed(paused):
+                return error_result("download-failed", "The address could not be opened: the site did not answer or refused the connection.")
+            params = paused["params"]
+            status = int(params.get("responseStatusCode") or 0)
+            headers = params.get("responseHeaders") or []
+            if params.get("responseErrorReason"):
+                return error_result("download-failed", "The address could not be opened: %s." % params["responseErrorReason"])
+            if 300 <= status < 400:
+                session.call("Fetch.continueRequest", {"requestId": params["requestId"]})
+                continue
+            if status >= 400:
+                return error_result("http-%d" % status, "The site answered %d%s instead of sending the file. Nothing was saved." % (
+                    status, {401: " (sign-in needed)", 403: " (not allowed)", 404: " (not found)", 429: " (too many requests)"}.get(status, "")),
+                    url=safe_url(url))
+            held = {str(header.get("name") or "").lower(): str(header.get("value") or "") for header in headers}
+            answer = {"type": held.get("content-type")}
+            disposition = held.get("content-disposition") or ""
+            if not disposition.lower().startswith("attachment"):
+                headers = [header for header in headers if str(header.get("name") or "").lower() != "content-disposition"]
+                headers.append({"name": "Content-Disposition", "value": re.sub(r"^\s*(inline)?\s*;?", "attachment; ", disposition, count=1, flags=re.I)
+                                if disposition else "attachment"})
+            session.call("Fetch.continueResponse", {
+                "requestId": params["requestId"], "responseCode": status or 200, "responseHeaders": headers})
+            break
+        reports = watch.wait(deadline, answer.get("type"))
+        if reports is None:
+            return error_result("no-download", "The address did not send a file within the time given.", url=safe_url(url))
+        return download_report("download", reports)
+    finally:
+        if session:
+            session.close()
+        if tab_id:
+            try:
+                http_json("/json/close/" + urllib.parse.quote(tab_id, safe=""))
+            except Exception:
+                pass
+        watch.close()
+
+
+# Operations that can set the page to work. What they leave in flight is noted for the next call.
+STARTS_REQUESTS = ("click", "download", "fill", "type", "select", "check", "uncheck", "press", "fill_form", "back", "forward", "reload")
+EDITS_FORM = ("fill", "type", "select", "check", "uncheck", "fill_form")
+
+
 def do_control(payload):
     op = str(payload.get("op") or "").strip().lower()
     aliases = {
         "scrollintoview": "scroll_into_view", "activate": "activate_tab",
         "close": "close_tab", "go_back": "back", "go_forward": "forward",
+        "fillform": "fill_form", "fill_fields": "fill_form",
     }
     op = aliases.get(op, op)
     allowed = {
         "locate", "click", "fill", "type", "select", "check", "uncheck", "focus",
         "hover", "scroll_into_view", "scroll", "press", "wait", "back", "forward",
-        "reload", "activate_tab", "close_tab", "script",
+        "reload", "activate_tab", "close_tab", "script", "fill_form", "download",
         "challenge_probe", "challenge_inject", "challenge_wait", "dismiss_overlays",
     }
     if op not in allowed:
         return error_result(
             "invalid-op", "control op must be one of: " + ", ".join(sorted(allowed)))
 
+    if op in ("fill", "type") or (op == "select" and not payload.get("values") and not any(
+            payload.get(key) is not None for key in ("option", "optionIndex", "optionText", "optionValue"))):
+        payload, problem = split_entry(payload)
+        if problem:
+            problem["op"] = op
+            return problem
+    download_by = time.time() + max(2, min(120, int(payload.get("timeoutMs") or 60000) / 1000.0)) if op == "download" else 0
+    download_dir = str(payload.get("downloadDir") or "/project/downloads")
+    save_as = clean_file_name(payload["saveAs"]) if payload.get("saveAs") else None
+    if op == "download" and str(payload.get("url") or "").strip():
+        return download_address(str(payload["url"]).strip(), download_dir, save_as, download_by)
+
     decoded_ref = None
-    if payload.get("ref"):
+    if op == "fill_form":
+        specs, problem = form_fields(payload)
+        if problem:
+            problem["op"] = op
+            return problem
+        decoded_ref = next((spec["ref"] for spec in specs if spec["ref"]), None)
+    elif payload.get("ref"):
         try:
             decoded_ref = decode_ref(payload.get("ref"))
         except ValueError as ex:
             return error_result("invalid-ref", str(ex))
+    if op == "download" and not decoded_ref and not any(str(payload.get(key) or "").strip() for key in LOCATOR_KEYS + ("text",)):
+        return continue_downloads(download_by)
     tabs = list_tabs()
     if not tabs:
         return error_result("no-tab", "No inspectable browser tab is open.")
@@ -2352,10 +4332,18 @@ def do_control(payload):
 
     session = session_for(tab)
     worlds = []
+    watch = downloads = None
     try:
-        session.call("Page.enable")
-        session.call("Runtime.enable")
-        session.call("DOM.enable")
+        session.send("Inspector.enable")
+        try:
+            session.call("Page.enable")
+            session.call("Runtime.enable")
+            session.call("DOM.enable")
+        except PageCrashed:
+            if op not in ("reload", "back", "forward", "activate_tab"):
+                raise
+        if op in STARTS_REQUESTS:
+            watch = NetworkWatch.start(session)
         if op in ("back", "forward", "reload"):
             # Leaving the page is the request, so "Leave site?" is answered rather than left
             # blocking the tab (see accept_beforeunload).
@@ -2519,6 +4507,17 @@ def do_control(payload):
                 result["warnings"] = world_warnings[:20]
             return add_control_state(result, session, tab, index, before_tab_ids)
 
+        if op == "fill_form":
+            native = detect_native_dialog()
+            if native.get("open"):
+                result = error_result(
+                    "native-dialog-open", "A browser-owned native dialog is blocking page input. Clear it before this action.",
+                    nativeDialog=native)
+            else:
+                result = fill_form(session, tab, worlds, payload)
+            result["op"] = op
+            return add_control_state(result, session, tab, index, before_tab_ids)
+
         has_target = bool(decoded_ref)
         try:
             has_target = has_target or bool(locator_from_payload(payload))
@@ -2528,7 +4527,15 @@ def do_control(payload):
 
         world = item = selection_error = None
         if has_target:
-            world, item, selection_error = select_control(tab, worlds, payload, decoded_ref)
+            if op in EDITS_FORM and not decoded_ref:
+                world, item = find_one_field(tab, worlds, payload)
+            if world is None:
+                world, item, selection_error = select_control(tab, worlds, payload, decoded_ref)
+            if item and (op in EDITS_FORM or op in ("focus", "press") and item.get("tag") == "label"):
+                # A label, a wrapper or a piece of a control stands for the field it belongs to.
+                field_world, field = point_at(tab, world, "__fieldAt(globalThis.__kliveSelected)")
+                if field:
+                    world, item = field_world, field
             if selection_error:
                 selection_error["op"] = op
                 if world_warnings:
@@ -2564,7 +4571,7 @@ def do_control(payload):
             return add_control_state(result, session, tab, index, before_tab_ids)
 
         if item and item.get("disabled") and op in (
-                "click", "fill", "type", "select", "check", "uncheck", "focus"):
+                "click", "download", "fill", "type", "select", "check", "uncheck", "focus"):
             result = error_result(
                 "disabled", "The matched control is disabled; inspect the form for unmet requirements.",
                 control=item)
@@ -2578,7 +4585,8 @@ def do_control(payload):
 
         # Bring a rendered off-screen target into the visible viewport before any operation that
         # relies on focus or mouse geometry. display:none remains a clear semantic error.
-        if item and not item.get("visible"):
+        # The text box of a drawn dropdown is often a sliver nobody sees, inside the control they do.
+        if item and not item.get("visible") and not (op == "select" and item.get("tag") not in ("select", "option")):
             result = error_result(
                 "hidden", "The matched control is not rendered. Wait for it or choose another target.",
                 control=item)
@@ -2595,10 +4603,13 @@ def do_control(payload):
             geometry = selected_geometry(session, world)
 
         action_data = {}
+        if op in ("fill", "type") and not payload.get("secret"):
+            # A code, a card number or a password in a plain text field is not repeated back either.
+            private = form_eval(world, "const el=globalThis.__kliveSelected;return {sensitive:__sensitive(el),exact:__isPassword(el)};")
+            if private.get("sensitive"):
+                payload = dict(payload, secret=True, strict=bool(private.get("exact")))
         if op == "fill":
-            # `text` is also a semantic locator. The public adapter sends field content in `value`,
-            # so value must win even when the locator text is present (or present as an empty key).
-            text = payload.get("value") if "value" in payload else payload.get("text", "")
+            text = payload["value"]
             if not isinstance(text, str):
                 text = str(text)
             if len(text) > 100000:
@@ -2607,7 +4618,7 @@ def do_control(payload):
                 return add_control_state(result, session, tab, index, before_tab_ids)
             action_data = fill_and_verify(session, world, text, payload)
         elif op == "type":
-            text = payload.get("value") if "value" in payload else payload.get("text", "")
+            text = payload["value"]
             if not isinstance(text, str):
                 text = str(text)
             if len(text) > 100000:
@@ -2616,116 +4627,14 @@ def do_control(payload):
                 return add_control_state(result, session, tab, index, before_tab_ids)
             action_data = type_and_verify(session, world, text, payload)
         elif op == "select":
-            option_index = payload.get("optionIndex")
-            option_text = payload.get("optionText")
-            option_value = payload.get("optionValue")
-            public_value = payload.get("value") if "value" in payload else None
-            public_values = payload.get("values") if isinstance(payload.get("values"), list) else []
-            if "option" in payload:
-                if isinstance(payload["option"], int):
-                    option_index = payload["option"]
-                elif option_text is None:
-                    option_text = payload["option"]
-            request = json.dumps({
-                "index": option_index, "text": option_text,
-                "value": option_value if option_value is not None else public_value,
-                "values": [str(value) for value in public_values[:100]],
-                "exact": payload.get("exact") is True,
-            }, ensure_ascii=False)
-            action_data = selected_eval(world, r"""
-              if(el.tagName.toLowerCase()!=='select')
-                return {error:'Structured select currently supports native <select>; use click/press for a custom combobox.'};
-              const wanted=%s, options=Array.from(el.options||[]);
-              const norm=x=>String(x==null?'':x).replace(/\s+/g,' ').trim().toLowerCase();
-              const findOne=needle=>{
-                const raw=String(needle==null?'':needle), normal=norm(raw);
-                const byValue=options.filter(x=>String(x.value)===raw);
-                if(byValue.length===1)return byValue[0];
-                // A label equal to the needle wins over labels that merely contain it ("Male" vs "Female").
-                const label=x=>norm(x.textContent||x.label||'');
-                const byExact=options.filter(x=>label(x)===normal);
-                if(byExact.length>1)return {ambiguous:true,count:byExact.length};
-                if(byExact.length===1||wanted.exact)return byExact[0]||null;
-                const byText=options.filter(x=>label(x).includes(normal));
-                if(byText.length>1)return {ambiguous:true,count:byText.length};
-                return byText[0]||null;
-              };
-              let chosen=[];
-              if(Array.isArray(wanted.values)&&wanted.values.length){
-                if(!el.multiple)return {error:'The selected control is not a multi-select.'};
-                for(const requested of wanted.values){
-                  const match=findOne(requested);
-                  if(match&&match.ambiguous)return {error:'An option label is ambiguous: give the full label, or use optionIndex.',matchCount:match.count};
-                  if(!match)return {error:'No select option matched one of the requested values/labels.'};
-                  if(match.disabled)return {error:'A matched select option is disabled.'};
-                  chosen.push(match);
-                }
-                for(const option of options)option.selected=chosen.includes(option);
-              } else {
-                let match=null;
-                if(wanted.index!==null&&wanted.index!==undefined)match=options[Number(wanted.index)]||null;
-                else if(wanted.value!==null&&wanted.value!==undefined)match=findOne(wanted.value);
-                else if(wanted.text!==null&&wanted.text!==undefined)match=findOne(wanted.text);
-                if(match&&match.ambiguous)return {error:'The option label is ambiguous: give the full label, or use optionIndex.',matchCount:match.count};
-                if(!match)return {error:'No select option matched by value or visible label.'};
-                if(match.disabled)return {error:'The matched select option is disabled.'};
-                chosen=[match]; el.selectedIndex=match.index;
-              }
-              el.focus({preventScroll:true});
-              el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));
-              return {selected:true,selectedIndices:chosen.map(x=>x.index),
-                selectedTexts:chosen.map(x=>String(x.textContent||x.label||'').trim().slice(0,180))};
-            """ % request)
+            tag_name = str((item or {}).get("tag") or "")
+            if tag_name in ("select", "option"):
+                action_data = select_native(world, payload)
+            else:
+                action_data = choose_custom(session, world, custom_choices(payload), payload.get("exact") is True,
+                                            time.time() + min(60, max(3, int(payload.get("timeoutMs") or 20000) / 1000.0)))
         elif op in ("check", "uncheck"):
-            wanted = "true" if op == "check" else "false"
-            read_checked = r"""
-              const tag=el.tagName.toLowerCase(), type=(el.getAttribute('type')||'').toLowerCase();
-              if(tag==='input'&&(type==='checkbox'||type==='radio'))return {checked:!!el.checked};
-              const aria=el.getAttribute('aria-checked');
-              return aria===null?{}:{checked:aria==='true'};
-            """
-            action_data = selected_eval(world, r"""
-              const wanted=%s, tag=el.tagName.toLowerCase(), type=(el.getAttribute('type')||'').toLowerCase();
-              if(tag==='input'&&(type==='checkbox'||type==='radio')){
-                if(type==='radio'&&!wanted)return {error:'A radio button cannot be unchecked directly; check another radio in its group.'};
-                const before=!!el.checked;
-                if(before!==wanted)el.click();
-                return {before,checked:!!el.checked};
-              }
-              const aria=el.getAttribute('aria-checked');
-              if(aria===null)return {error:'The target is not a checkbox/radio/switch.'};
-              const before=aria==='true';
-              if(before!==wanted)el.click();
-              return {before,checked:el.getAttribute('aria-checked')==='true'};
-            """ % wanted)
-            wanted_state = op == "check"
-            if "before" in action_data and action_data.get("checked") is not wanted_state:
-                # Frameworks often apply the toggle a tick later; then some custom switches only
-                # react to real pointer input. Re-read, try one real click, and never claim a
-                # state the control does not show.
-                for _ in range(5):
-                    time.sleep(0.2)
-                    state = selected_eval(world, read_checked)
-                    if state.get("checked") is wanted_state:
-                        break
-                if state.get("checked") is not wanted_state:
-                    geometry = selected_geometry(session, world)
-                    if geometry and not geometry.get("intercepted"):
-                        click_geometry(session, geometry)
-                        time.sleep(0.25)
-                        state = selected_eval(world, read_checked)
-                if "checked" in state:
-                    action_data["checked"] = state["checked"]
-                if action_data.get("checked") is not wanted_state:
-                    action_data["verified"] = False
-                    action_data["error"] = (
-                        "The page replaced the control after the click, so its state could not be "
-                        "confirmed. Inspect it again." if state.get("missing") else
-                        "The control still reads %s after clicking it; the page did not apply the "
-                        "change. Inspect it again, or click its visible label." %
-                        ("checked" if action_data.get("checked") else "unchecked"))
-            if "before" in action_data:
-                action_data["changed"] = action_data.get("checked") != action_data.pop("before")
+            action_data = set_checked(session, world, op == "check")
         elif op == "focus":
             action_data = selected_eval(
                 world, "el.focus({preventScroll:true});return {focused:document.activeElement===el};")
@@ -2825,7 +4734,11 @@ def do_control(payload):
             else:
                 dispatch_key(session, chord, repeats)
                 action_data = {"pressed": True}
-        elif op == "click":
+        elif op in ("click", "download"):
+            if op == "download" and challenge_provider(((item or {}).get("frame") or {}).get("url")):
+                result = error_result("not-a-download", "This control belongs to a human-verification widget and saves no file.", control=item)
+                result["op"] = op
+                return add_control_state(result, session, tab, index, before_tab_ids)
             geometry = selected_geometry(session, world)
             cleared = None
             if geometry and geometry.get("intercepted") and payload.get("dismissOverlays") is not False:
@@ -2844,10 +4757,23 @@ def do_control(payload):
                     detail={"dismissAttempt": cleared} if cleared else None)
                 result["op"] = op
                 return add_control_state(result, session, tab, index, before_tab_ids)
+            if op == "download":
+                downloads = DownloadWatch(download_dir, save_as)
+                downloads.tab_id = tab.get("id")
             click_geometry(
                 session, geometry, str(payload.get("button") or "left").lower(),
                 max(1, min(2, int(payload.get("clicks") or 1))))
             action_data = {"clicked": True, "geometry": geometry}
+            if downloads:
+                reports = downloads.wait(download_by)
+                if reports is None:
+                    result = error_result(
+                        "no-download", "The control was clicked, but no download began. If it opened a menu, a page or a preview, "
+                        "use the control there that saves the file, or pass the file's own address as url.", control=item)
+                    result["op"] = op
+                    return add_control_state(result, session, tab, index, before_tab_ids)
+                result = download_report(op, reports, control=item)
+                return add_control_state(result, session, tab, index, before_tab_ids)
             if cleared and cleared.get("dismissed"):
                 action_data["clearedOverlay"] = cleared
 
@@ -2875,7 +4801,7 @@ def do_control(payload):
             result["warnings"] = world_warnings[:20]
         return add_control_state(result, session, tab, index, before_tab_ids)
     except Exception as ex:
-        result = error_result(op + "-failed", bounded_text(ex, 1200))
+        result = error_result("page-crashed" if isinstance(ex, PageCrashed) else op + "-failed", bounded_text(ex, 1200))
         result["op"] = op
         try:
             return add_control_state(result, session, tab, index, before_tab_ids)
@@ -2883,6 +4809,12 @@ def do_control(payload):
             result["nativeDialog"] = detect_native_dialog()
             return result
     finally:
+        if downloads:
+            downloads.close()
+        if watch:
+            watch.leave_for_next_call(tab)
+        if op in EDITS_FORM:
+            mark_edited(session, tab)
         close_owned_worlds(worlds)
         session.close()
 
@@ -3884,7 +5816,7 @@ def do_cdp(payload):
             return error_result("refused", "send does not take file: addresses. Read the file with computer_terminal, or "
                                 "to see it in the browser run 'python3 -m http.server 8000 --bind 127.0.0.1' in its "
                                 "folder and open http://127.0.0.1:8000/.")
-    session = None
+    session = tab = None
     owned = []
     try:
         if action == "type" and payload.get("recordedFocus"):
@@ -3922,6 +5854,7 @@ def do_cdp(payload):
 
         session, tab, index = cdp_session_for(payload, tabs)
         owned.append(session)
+        session.send("Inspector.enable")
         if action == "evaluate":
             expression = payload.get("expression") if isinstance(payload.get("expression"), str) else ""
             if not expression.strip():
@@ -3930,9 +5863,12 @@ def do_cdp(payload):
                 return error_result("expression-too-large", "expression is limited to 16,000 characters.")
             timeout = max(1, min(60, int(math.ceil(int(payload.get("timeoutMs") or 15000) / 1000.0))))
             # replMode is the DevTools console's own evaluation mode: top-level await works and
-            # re-running a snippet that declares a const does not throw.
-            params = {"expression": expression, "returnByValue": True, "replMode": True,
-                      "awaitPromise": payload.get("awaitPromise") is not False, "userGesture": True}
+            # re-running a snippet that declares a const does not throw. In this mode awaitPromise only
+            # covers that await: a promise the expression returns comes back as it is, and by value it
+            # reads as {}. So the result is taken as a handle, and awaited and copied in a second step.
+            wait_for_it = payload.get("awaitPromise") is not False
+            params = {"expression": expression, "returnByValue": False, "replMode": True,
+                      "awaitPromise": wait_for_it, "userGesture": True}
             frame = str(payload.get("frameId") or "").strip()
             if payload.get("world") == "isolated" or frame:
                 frame = frame or top_frame_id(session)
@@ -3948,13 +5884,34 @@ def do_cdp(payload):
                     if context is None:
                         return error_result("frame-not-found", "No page context for frame %s; call action=targets." % frame)
                     params["contextId"] = context
-            outcome = session.call("Runtime.evaluate", params, timeout=timeout)
+            deadline = time.time() + timeout
+            try:
+                outcome = session.call("Runtime.evaluate", params, timeout=timeout)
+                handle = outcome.get("result") or {}
+                if handle.get("objectId") and not outcome.get("exceptionDetails") \
+                        and handle.get("type") != "function" and handle.get("subtype") != "node" \
+                        and (wait_for_it or handle.get("subtype") != "promise"):
+                    outcome = session.call("Runtime.callFunctionOn", {
+                        "objectId": handle["objectId"], "functionDeclaration": "function(){return this;}",
+                        "returnByValue": True, "awaitPromise": wait_for_it, "userGesture": True,
+                    }, timeout=max(1, deadline - time.time()))
+            except PageCrashed:
+                raise
+            except Exception as ex:
+                if time.time() < deadline - 0.5 and "timed out" not in str(ex).lower():
+                    raise
+                return error_result("script-timeout", "The expression did not finish within %d ms: a promise it waits "
+                                    "for is still pending, or the page is busy. Raise timeoutMs if it needs longer."
+                                    % (timeout * 1000))
             if outcome.get("exceptionDetails"):
                 details = outcome["exceptionDetails"]
+                thrown = details.get("exception") or {}
                 return error_result("script-error", bounded_text(
-                    ((details.get("exception") or {}).get("description")) or details.get("text") or "evaluation failed", 1500))
+                    thrown.get("description") or (thrown.get("value") if isinstance(thrown.get("value"), str) else "")
+                    or details.get("text") or "evaluation failed", 1500))
             remote = outcome.get("result") or {}
-            value = remote.get("value") if "value" in remote else remote.get("description") or remote.get("type")
+            value = remote.get("value") if "value" in remote else (
+                remote.get("unserializableValue") or remote.get("description") or remote.get("type"))
             return {"ok": True, "action": action, "type": remote.get("type"), "value": bounded_json(value)}
         if action == "send":
             params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
@@ -4004,7 +5961,8 @@ def do_cdp(payload):
                 try:
                     worlds, _ = isolated_worlds(session, tab)
                     decoded = decode_ref(payload["ref"]) if payload.get("ref") else None
-                    locator = dict(payload)
+                    # Here text is what to type, never what to look for.
+                    locator = {key: item for key, item in payload.items() if key != "text"}
                     if payload.get("selector"):
                         locator["css"] = payload["selector"]
                     world, item, error = select_control(tab, worlds, locator, decoded)
@@ -4020,8 +5978,10 @@ def do_cdp(payload):
             return {"ok": True, "action": action, "mechanism": "insert-text", "length": len(text)}
         return error_result("invalid-action", "Unsupported action.")
     except Exception as ex:
-        return error_result(action + "-failed", bounded_text(ex, 1200))
+        return error_result("page-crashed" if isinstance(ex, PageCrashed) else action + "-failed", bounded_text(ex, 1200))
     finally:
+        if action == "type" and session is not None and tab:
+            mark_edited(session, tab)
         for item in owned:
             item.close()
 
@@ -4093,6 +6053,7 @@ def intercept_upload(tabs, index, paths, payload):
                   "url": safe_url(tab.get("url") or ""), "title": bounded_text(tab.get("title") or "", 200)}
         if note:
             result["note"] = note
+        mark_edited(session, tab)
         return result
     finally:
         for owned in sessions:
@@ -4146,6 +6107,10 @@ def main():
     tab_index = resolve_index(tabs, tab_index)
     tab = tabs[tab_index]
     ws_url = tab["webSocketDebuggerUrl"]
+    if mode != "controls" and has_crashed(tab):
+        print(json.dumps({"title": tab.get("title"), "url": tab.get("url"), "pageCondition": CRASHED_MESSAGE,
+                          "tabIndex": tab_index, "tabCount": len(tabs)}, indent=2, ensure_ascii=False))
+        raise SystemExit(0)
     if mode == "controls":
         output = inspect_controls(tab, tab_index, tabs, limit)
     elif mode == "accessibility":
@@ -4303,6 +6268,14 @@ def main():
         # A modal GTK chooser blocks the page but is invisible to the DOM. Reporting it here is what
         # stops an agent looping on a control that cannot receive input until the dialog is dealt with.
         output["nativeDialog"] = detect_native_dialog()
+        if mode == "dom" and not str(output.get("text") or "").strip() and not output.get("controls"):
+            session = session_for(tab)
+            try:
+                condition = read_page_state(session, tab, tab_index, tabs).get("pageCondition")
+            finally:
+                session.close()
+            if condition:
+                output["pageCondition"] = condition
         output["tabIndex"] = tab_index
         output["tabCount"] = len(tabs)
     print(json.dumps(output, indent=2, ensure_ascii=False))

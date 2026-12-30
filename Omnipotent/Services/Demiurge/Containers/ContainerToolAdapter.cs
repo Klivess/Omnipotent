@@ -214,6 +214,9 @@ namespace Omnipotent.Services.Demiurge.Containers
             public int Height { get; init; }
             /// <summary>The output before <see cref="Text"/> was cut to size, for a caller that can save it.</summary>
             public string? WholeText { get; init; }
+            /// <summary>What the durable history keeps instead of <see cref="Text"/>, where that repeats what
+            /// was typed into a page. Null keeps the text.</summary>
+            public string? AuditText { get; init; }
             public static ContainerToolResult Ok(string text, byte[]? jpeg = null) => new(true, text, jpeg);
             public static ContainerToolResult Fail(string text, ContainerToolFailureKind kind = ContainerToolFailureKind.Semantic) =>
                 new(false, text) { FailureKind = kind };
@@ -716,6 +719,10 @@ namespace Omnipotent.Services.Demiurge.Containers
                         "clicks on the checkbox are scored as a bot and silently rejected, so you get one attempt, not several.\n";
                 if (root.ValueKind == JsonValueKind.Object && NativeDialogBanner(root) is { } dialog) banner += dialog;
                 if (root.ValueKind == JsonValueKind.Object) banner += HostileSurfaceAdvisories(root);
+                // Without this, a blank or half-loaded page reads as one that has no controls.
+                if (root.ValueKind == JsonValueKind.Object && !banner.Contains("JS_DIALOG_OPEN", StringComparison.Ordinal)
+                    && root.TryGetProperty("pageCondition", out var condition) && condition.ValueKind == JsonValueKind.String)
+                    banner += "PAGE_STATE: " + ComputerAudit.Truncate(condition.GetString()?.ReplaceLineEndings(" "), 400) + "\n";
                 return banner + (rendered ?? inspectionJson);
             }
             catch (JsonException) { }
@@ -847,8 +854,8 @@ namespace Omnipotent.Services.Demiurge.Containers
             string op = (Str(a, "op") ?? "").Trim().ToLowerInvariant();
             string[] allowed =
             {
-                "click", "fill", "type", "select", "check", "uncheck", "focus", "hover",
-                "scroll_into_view", "scroll", "press", "wait", "back", "forward", "reload",
+                "click", "fill", "fill_form", "type", "select", "check", "uncheck", "focus", "hover",
+                "scroll_into_view", "scroll", "press", "wait", "download", "back", "forward", "reload",
                 "activate_tab", "close_tab", "script", "solve_challenge", "dismiss_overlays", "take_session",
             };
             if (!allowed.Contains(op, StringComparer.Ordinal))
@@ -858,6 +865,10 @@ namespace Omnipotent.Services.Demiurge.Containers
 
             if (op == "solve_challenge")
                 return await SolveChallengeAsync(a, ct);
+            if (op == "fill_form")
+                return await FillFormAsync(a, ct);
+            if (op == "download")
+                return await DownloadAsync(a, ct);
 
             if (op == "take_session")
             {
@@ -877,14 +888,13 @@ namespace Omnipotent.Services.Demiurge.Containers
                 "click", "fill", "type", "select", "check", "uncheck", "focus", "hover",
                 "scroll_into_view", "press",
             };
-            bool hasTarget = new[] { "ref", "name", "text", "role", "tag", "css", "label", "placeholder", "testId" }
-                .Any(name => !string.IsNullOrWhiteSpace(Str(a, name)));
+            bool hasTarget = NamesControl(a);
             if (targetOps.Contains(op, StringComparer.Ordinal) && !hasTarget)
                 return ContainerToolResult.Fail(
                     $"op={op} needs a target: pass ref from inspect mode=controls, or a semantic name/text/role/tag/css/label/placeholder/testId.",
                     ContainerToolFailureKind.Validation);
 
-            string value = Str(a, "value") ?? "";
+            string? value = Str(a, "value"), text = Str(a, "text");
             var values = a.ValueKind == JsonValueKind.Object
                 && a.TryGetProperty("values", out var valuesElement)
                 && valuesElement.ValueKind == JsonValueKind.Array
@@ -894,15 +904,28 @@ namespace Omnipotent.Services.Demiurge.Containers
                     .Take(100)
                     .ToList()
                 : new List<string>();
+            if (op is "fill" or "type" || op == "select" && values.Count == 0)
+            {
+                (value, text) = EntryOf(a);
+                // A missing value used to be sent as an empty one, which cleared the field.
+                if (value == null)
+                    return ContainerToolResult.Fail(NamesControl(a, exceptText: true)
+                        ? $"op={op} needs value: what to {(op == "select" ? "choose" : "enter")}. Nothing was changed.{(op == "fill" ? " To empty the field on purpose, pass value:\"\"." : "")}"
+                        : $"op={op} got only text, which could be the field or its content. Name the field with ref, label or name, and pass the content as value.",
+                        ContainerToolFailureKind.Validation);
+            }
             // The helper reads every entry back and reports what the field actually holds. That
             // read-back must never carry a substituted credential, so tell it when the value it is
             // about to type came out of the vault or the account registry.
             bool carriesSecret = false;
             if (resolveSecretsAsync != null && op is "fill" or "type" or "select")
             {
-                var resolvedValue = await ResolveSecretsTrackedAsync(value);
-                carriesSecret = resolvedValue.Secrets.Count > 0;
-                value = resolvedValue.Text;
+                if (value != null)
+                {
+                    var resolvedValue = await ResolveSecretsTrackedAsync(value);
+                    carriesSecret = resolvedValue.Secrets.Count > 0;
+                    value = resolvedValue.Text;
+                }
                 for (int i = 0; i < values.Count; i++)
                 {
                     var resolvedItem = await ResolveSecretsTrackedAsync(values[i]);
@@ -942,7 +965,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 op,
                 @ref = Str(a, "ref") ?? "",
                 name = Str(a, "name") ?? "",
-                text = Str(a, "text") ?? "",
+                text = text ?? "",
                 role = Str(a, "role") ?? "",
                 tag = Str(a, "tag") ?? "",
                 css = Str(a, "css") ?? "",
@@ -968,12 +991,9 @@ namespace Omnipotent.Services.Demiurge.Containers
                 script,
             }, Math.Clamp((int)Math.Ceiling(timeoutMs / 1000d) + 15, 20, 150), ct);
 
-            string? helperError = BrowserHelperReportedError(action.Stdout);
+            string? helperError = BrowserHelperReportedError(action.Stdout, containerID);
             if (!action.Ok || helperError != null)
-                return ContainerToolResult.Fail(
-                    Scrub($"Structured browser op={op} failed: {ComputerAudit.Truncate(helperError ?? action.Error, 1800)} " +
-                    "Re-inspect mode=controls/tabs before retrying; do not repeat a stale ref."),
-                    ContainerToolFailureKind.Semantic);
+                return ContainerToolResult.Fail(DescribeActionFailure(op, helperError ?? action.Error), ContainerToolFailureKind.Semantic);
 
             string resultText = Scrub(ComputerAudit.Truncate(AnnotateInspection(action.Stdout), 24000));
             if (op == "click" && ChallengeOfControl(action.Stdout) is { Provider: { } provider } clicked)
@@ -987,6 +1007,152 @@ namespace Omnipotent.Services.Demiurge.Containers
             }
             return await ObserveAfterMutationAsync(
                 $"Structured browser op={op} completed. {resultText}", before, ct);
+        }
+
+        private string DescribeActionFailure(string op, string error) => Scrub(
+            $"Structured browser op={op} failed: {ComputerAudit.Truncate(Scrub(error), 3600)}" +
+            (error.Contains(ClosestControls, StringComparison.Ordinal) ? " The refs listed here are current."
+                : error.StartsWith("page-crashed", StringComparison.Ordinal) || error.Contains(" Options: ", StringComparison.Ordinal) ? ""
+                : " Re-inspect mode=controls/tabs before retrying; do not repeat a stale ref."));
+
+        private const string ClosestControls = "Closest controls: ";
+
+        private static readonly string[] ControlFields = { "ref", "name", "role", "tag", "css", "label", "placeholder", "testId", "text" };
+
+        /// <summary>Whether a call or one of its form fields says which control it means.</summary>
+        private static bool NamesControl(JsonElement a, bool exceptText = false) =>
+            ControlFields.Any(field => !(exceptText && field == "text") && !string.IsNullOrWhiteSpace(Str(a, field)));
+
+        /// <summary>
+        /// What an entry writes, and the text it looks for. `text` finds elements everywhere else, so it is
+        /// the content only where value is missing or empty and something else names the field.
+        /// </summary>
+        private static (string? Value, string? Text) EntryOf(JsonElement a)
+        {
+            string? value = a.TryGetProperty("value", out var given) && given.ValueKind is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False
+                ? given.GetRawText() : Str(a, "value");
+            string? text = Str(a, "text");
+            return string.IsNullOrEmpty(value) && !string.IsNullOrEmpty(text) && NamesControl(a, exceptText: true) ? (text, null) : (value, text);
+        }
+
+        private const int MaxFormFields = 60;
+
+        /// <summary>
+        /// Fills a whole form in one call and reports what every field holds afterwards. Each value goes
+        /// through the same secret handling as op=fill, field by field; the helper is told which ones are
+        /// private, so that neither the answer nor the history repeats them.
+        /// </summary>
+        private async Task<ContainerToolResult> FillFormAsync(JsonElement a, CancellationToken ct)
+        {
+            var given = a.TryGetProperty("fields", out var list) && list.ValueKind == JsonValueKind.Array
+                ? list.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.Object).ToList() : new List<JsonElement>();
+            if (given.Count == 0)
+                return ContainerToolResult.Fail("op=fill_form needs fields: a list such as [{\"label\":\"Email\",\"value\":\"a@b.c\"},{\"ref\":\"e7\",\"checked\":true}].",
+                    ContainerToolFailureKind.Validation);
+            if (given.Count > MaxFormFields)
+                return ContainerToolResult.Fail($"op=fill_form takes up to {MaxFormFields} fields in one call; {given.Count} were given. Send the rest in a second call.",
+                    ContainerToolFailureKind.Validation);
+
+            var fields = new List<Dictionary<string, object?>>();
+            foreach (var item in given)
+            {
+                var (value, text) = EntryOf(item);
+                bool secret = false;
+                async Task<string> Resolve(string content)
+                {
+                    try
+                    {
+                        var resolved = await ResolveSecretsTrackedAsync(content);
+                        secret |= resolved.Secrets.Count > 0;
+                        return resolved.Text;
+                    }
+                    catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+                    {
+                        throw new ArgumentException($"Nothing was filled, because of field {fields.Count + 1} of {given.Count}. {ex.Message}");
+                    }
+                }
+
+                var field = new Dictionary<string, object?>();
+                foreach (string name in ControlFields)
+                    if ((name == "text" ? text : Str(item, name)) is { } locator && !string.IsNullOrWhiteSpace(locator)) field[name] = locator;
+                if (item.TryGetProperty("value", out var plain) && plain.ValueKind is JsonValueKind.True or JsonValueKind.False) field["checked"] = plain.GetBoolean();
+                else if (value != null) field["value"] = await Resolve(value);
+                if (item.TryGetProperty("values", out var several) && several.ValueKind == JsonValueKind.Array)
+                {
+                    var chosen = new List<string>();
+                    foreach (var choice in several.EnumerateArray().Where(v => v.ValueKind == JsonValueKind.String).Take(100))
+                        chosen.Add(await Resolve(choice.GetString() ?? ""));
+                    if (chosen.Count > 0) field["values"] = chosen;
+                }
+                if (item.TryGetProperty("checked", out var tick) && tick.ValueKind is JsonValueKind.True or JsonValueKind.False) field["checked"] = tick.GetBoolean();
+                if (Bool(item, "exact")) field["exact"] = true;
+                if (HasInt(item, "occurrence")) field["occurrence"] = Math.Clamp(Int(item, "occurrence", 0), 0, 1000);
+                if (secret) field["secret"] = true;
+                fields.Add(field);
+            }
+
+            int timeoutMs = Math.Clamp(Int(a, "timeoutMs", 45_000), 3_000, 120_000);
+            await EnsureBrowserAsync(ct);
+            byte[]? before = RecentFrameJpeg();
+            var action = await RunBrowserHelperAsync("action", new { op = "fill_form", fields, timeoutMs, tabIndex = RequestedTabIndex(a) },
+                timeoutMs / 1000 + 30, ct);
+            string? error = BrowserHelperReportedError(action.Stdout);
+            try
+            {
+                using var document = JsonDocument.Parse(action.Stdout);
+                var root = document.RootElement;
+                if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("fields", out var outcomes) && outcomes.ValueKind == JsonValueKind.Array)
+                {
+                    string state = (NativeDialogBanner(root) ?? "") + HostileSurfaceAdvisories(root);
+                    string report = Scrub(BrowserActionText.Form(root)), history = Scrub(BrowserActionText.FormForHistory(root));
+                    var result = error == null
+                        ? await ObserveAfterMutationAsync($"Structured browser op=fill_form completed. {state}Every field was read back and holds what was asked for.{report}", before, ct)
+                        : await ObserveFailureAsync($"Structured browser op=fill_form failed: {state}{Scrub(error)}{report}", before, ContainerToolFailureKind.Semantic, ct);
+                    return result with { AuditText = history };
+                }
+            }
+            catch (JsonException) { }
+            return ContainerToolResult.Fail(DescribeActionFailure("fill_form", BrowserHelperReportedError(action.Stdout, containerID) ?? action.Error),
+                ContainerToolFailureKind.Semantic);
+        }
+
+        /// <summary>Where this agent's downloads go: its own folder in the shared workspace, so a file can be
+        /// read, uploaded or handed on like any other.</summary>
+        internal static string DownloadFolder(string? agentID)
+        {
+            string own = Regex.Replace(agentID ?? "", @"[^A-Za-z0-9_-]+", "-").Trim('-');
+            return "/project/downloads" + (own.Length == 0 ? "" : "/" + (own.Length <= 64 ? own : own[..64]));
+        }
+
+        /// <summary>
+        /// Saves a file: by pressing the control that starts the download, from the file's own address with
+        /// the browser's sign-ins, or by waiting on for one that an earlier call left running.
+        /// </summary>
+        private async Task<ContainerToolResult> DownloadAsync(JsonElement a, CancellationToken ct)
+        {
+            string url = (Str(a, "url") ?? "").Trim(), saveAs = (Str(a, "saveAs") ?? "").Trim();
+            if (url.Length > 0 && (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https")))
+                return ContainerToolResult.Fail("op=download: url must be an absolute http(s) address.", ContainerToolFailureKind.Validation);
+            if (saveAs.Length > 255 || saveAs.Any(char.IsControl) || saveAs.IndexOfAny(new[] { '/', '\\' }) >= 0)
+                return ContainerToolResult.Fail($"op=download: saveAs is a file name without a folder. The file goes to {DownloadFolder(agentID)}; move it from there if you need it elsewhere.",
+                    ContainerToolFailureKind.Validation);
+
+            int timeoutMs = Math.Clamp(Int(a, "timeoutMs", 60_000), 2_000, 120_000);
+            await EnsureBrowserAsync(ct);
+            byte[]? before = RecentFrameJpeg();
+            var action = await RunBrowserHelperAsync("action", new
+            {
+                op = "download", url, saveAs, downloadDir = DownloadFolder(agentID), timeoutMs, tabIndex = RequestedTabIndex(a),
+                @ref = Str(a, "ref") ?? "", name = Str(a, "name") ?? "", text = Str(a, "text") ?? "", role = Str(a, "role") ?? "",
+                tag = Str(a, "tag") ?? "", css = Str(a, "css") ?? "", label = Str(a, "label") ?? "", placeholder = Str(a, "placeholder") ?? "",
+                testId = Str(a, "testId") ?? "", exact = Bool(a, "exact"), occurrence = Math.Clamp(Int(a, "occurrence", 0), 0, 1000),
+            }, timeoutMs / 1000 + 30, ct);
+            string? error = BrowserHelperReportedError(action.Stdout, containerID);
+            if (!action.Ok || error != null)
+                return ContainerToolResult.Fail(DescribeActionFailure("download", error ?? action.Error), ContainerToolFailureKind.Semantic);
+            using var document = JsonDocument.Parse(action.Stdout);
+            return await ObserveAfterMutationAsync("Structured browser op=download completed. " + (NativeDialogBanner(document.RootElement) ?? "")
+                + HostileSurfaceAdvisories(document.RootElement) + Scrub(BrowserActionText.Downloads(document.RootElement)).TrimStart(), before, ct);
         }
 
         /// <summary>The human-verification frame (if any) a structured control lives in.</summary>
@@ -1240,7 +1406,11 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// <summary>The helper reports semantic failures as bounded JSON while exiting zero so it
         /// can still return the current URL/tab/dialog postcondition. Do not mistake that transport
         /// success for a successful browser action.</summary>
-        internal static string? BrowserHelperReportedError(string json)
+        internal static string? BrowserHelperReportedError(string json) => BrowserHelperReportedError(json, null);
+
+        /// <summary>With <paramref name="desktop"/> given, also what the helper found instead: the closest
+        /// controls (by the short refs of that desktop), the options of a list, the page and its state.</summary>
+        internal static string? BrowserHelperReportedError(string json, string? desktop)
         {
             try
             {
@@ -1264,7 +1434,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                     .Where(part => !string.IsNullOrWhiteSpace(part)));
                 return ComputerAudit.Truncate(
                     detail.Length == 0 ? "The structured browser helper rejected the action." : detail,
-                    1600);
+                    1600) + (desktop == null ? "" : BrowserActionText.ErrorContext(root, desktop));
             }
             catch (JsonException)
             {
@@ -1332,7 +1502,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 if (root.TryGetProperty("closedTabs", out var closed) && closed.ValueKind == JsonValueKind.Array
                     && closed.GetArrayLength() > 0)
                     text.Append($" Closed {closed.GetArrayLength()} blank/duplicate/cold tab(s) automatically so the browser stays readable.");
-                return text.ToString();
+                return text.Append(BrowserActionText.Tabs(root)).ToString();
             }
             catch (JsonException)
             {
@@ -1410,7 +1580,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 {
                     paths, trigger = retrigger, tabIndex = RequestedTabIndex(a),
                 }, 150, ct);
-                string? interceptError = BrowserHelperReportedError(intercepted.Stdout);
+                string? interceptError = BrowserHelperReportedError(intercepted.Stdout, containerID);
                 int caught = AttachedFileCount(intercepted.Stdout);
                 if (intercepted.Ok && interceptError == null && caught > 0)
                 {
@@ -1419,7 +1589,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                               ". The page received the same change event as a manual selection. Verify the visible upload state and continue with the site's submit/publish step.");
                     return await ObserveAfterMutationAsync(string.Join(" ", notes), RecentFrameJpeg(), ct);
                 }
-                string reason = ComputerAudit.Truncate(interceptError ?? intercepted.Error, 600);
+                string reason = ComputerAudit.Truncate(interceptError ?? intercepted.Error, 1600);
                 if (trigger != null)
                     return ContainerToolResult.Fail(string.Join(" ", notes.Append(
                         $"Pressing the trigger did not produce a file request: {reason}")), ContainerToolFailureKind.Semantic);
@@ -1637,7 +1807,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 }, 45, ct);
                 // Transport/startup failures are worth retrying. A structured semantic response
                 // (including ok:false for a stale/ambiguous target) is authoritative immediately.
-                locateSemanticError = BrowserHelperReportedError(located.Stdout);
+                locateSemanticError = BrowserHelperReportedError(located.Stdout, containerID);
                 if (!string.IsNullOrWhiteSpace(located.Stdout)
                     && (located.Ok || locateSemanticError != null))
                     break;
@@ -2264,7 +2434,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             int timeoutMs = Math.Clamp(Int(a, "timeoutMs", 15_000), 100, 120_000);
             if (action != "dialog") await EnsureBrowserAsync(ct);
             var run = await RunBrowserHelperAsync("cdp", payload, Math.Clamp(timeoutMs / 1000 + 20, 25, 150), ct);
-            string? error = BrowserHelperReportedError(run.Stdout);
+            string? error = BrowserHelperReportedError(run.Stdout, containerID);
             if (error != null)
             {
                 bool gate = error.StartsWith("human-gate", StringComparison.Ordinal);

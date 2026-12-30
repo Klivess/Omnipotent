@@ -57,7 +57,7 @@ namespace Omnipotent.Services.Demiurge
                        $"page scripts through {toolName} are refused: a script could load one of those sites. Use the structured " +
                        "browser operations (computer_navigate, computer_browser_action click/fill/…) instead.";
 
-            string? url = UrlTools.Contains(toolName) ? UrlOf(argsJson)
+            string? url = UrlTools.Contains(toolName) || IsDownload(toolName, argsJson) ? UrlOf(argsJson)
                 : toolName == "computer_cdp" ? CdpNavigationUrlOf(argsJson)
                 : null;
             // javascript:, data:, blob: … run a script in the page, and a URL whose host cannot be read
@@ -152,6 +152,14 @@ namespace Omnipotent.Services.Demiurge
             if (string.Equals(action, "evaluate", StringComparison.OrdinalIgnoreCase)) return true;
             return string.Equals(action, "send", StringComparison.OrdinalIgnoreCase)
                 && PageScriptCdpMethods.Contains(((string?)args["method"] ?? "").Trim());
+        }
+
+        /// <summary>browser op=download with an address opens it, as a navigation does.</summary>
+        private static bool IsDownload(string toolName, string? argsJson)
+        {
+            if (toolName != "computer_browser_action" || string.IsNullOrWhiteSpace(argsJson)) return false;
+            try { return string.Equals(((string?)JObject.Parse(argsJson)["op"] ?? "").Trim(), "download", StringComparison.OrdinalIgnoreCase); }
+            catch { return false; }
         }
 
         private static string? UrlOf(string? argsJson)

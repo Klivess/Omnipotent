@@ -72,13 +72,15 @@ internal static class KliveAgentOutsideContent
         }
         else if (!success)
         {
-            // A failure is the tool talking, except where the text is what the terminal printed or an
-            // exception a page wrote.
+            // A failure is the tool talking, except where the text is what the terminal printed, an
+            // exception a page wrote, or the controls and the title of the page it failed on.
             const string failed = " failed: ";
-            int at = tool == "computer_cdp" ? text.IndexOf(failed, start, StringComparison.Ordinal) : -1;
+            int at = tool is "computer_cdp" or "computer_browser_action" ? text.IndexOf(failed, start, StringComparison.Ordinal) : -1;
             bool pageWrote = at >= 0 && !text.AsSpan(at + failed.Length).StartsWith("human-gate", StringComparison.Ordinal);
             if (!pageWrote && tool != "computer_terminal") return KliveAgentContextBudget.TruncateToTokens(text, budget);
             if (pageWrote) start = at + failed.Length;
+            // The browser's banners come before its own error code, so no page can have written one there.
+            if (pageWrote && tool == "computer_browser_action") start = SkipHarnessLines(text, start);
         }
         else if (tool is "computer_browser_action" or "computer_cdp")
         {
@@ -91,9 +93,12 @@ internal static class KliveAgentOutsideContent
         }
         else if (tool == "computer_navigate")
         {
-            start = text.IndexOf("Page title: '", start, StringComparison.Ordinal);
+            // The titles of the tabs it closed or kept come last, and are there for a page without a title too.
+            int opening = text.IndexOf("Page title: '", start, StringComparison.Ordinal), tabs = text.IndexOf(" automatically so the browser stays readable. Closed: ", start, StringComparison.Ordinal);
+            if (tabs < 0) tabs = text.IndexOf(" Not closed, because they hold something: ", start, StringComparison.Ordinal);
+            start = opening >= 0 ? opening : tabs;
             if (start < 0) return KliveAgentContextBudget.TruncateToTokens(text, budget);
-            end = HarnessTailStart(text, start + "Page title: '".Length);
+            end = opening >= 0 ? HarnessTailStart(text, start + "Page title: '".Length) : text.Length;
         }
 
         string head = text[..start].TrimEnd(), body = text[start..end], after = text[end..].Trim();
@@ -108,7 +113,7 @@ internal static class KliveAgentOutsideContent
     private static readonly string[] HarnessLines =
     {
         "COMPUTER EVENTS since your last look: ", "CHALLENGE_DETECTED: ", "NATIVE_FILE_DIALOG_OPEN: ", "NATIVE_DIALOG_OPEN: ",
-        "JS_DIALOG_OPEN: ", "PAYMENT_FRAME: ",
+        "JS_DIALOG_OPEN: ", "PAYMENT_FRAME: ", "PAGE_STATE: ",
     };
 
     /// <summary>Past the harness's own banners, one to a line, that start at <paramref name="at"/>. Only there:

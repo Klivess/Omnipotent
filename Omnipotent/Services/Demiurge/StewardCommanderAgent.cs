@@ -20,8 +20,8 @@ namespace Omnipotent.Services.Demiurge
         public static string BuildSystemPrompt(Steward steward, bool visionEnabled = true)
         {
             string browserContract = visionEnabled
-                ? @"- BROWSER OPERATIONS: use the persistent visible browser through browser op=open/navigate/inspect/click/fill/type/select/wait/etc. Structured DOM/accessibility state is authoritative for controls and forms; screenshots are an additional visual check when useful. The first-party browser tool may script that same visible tab for edge cases. Raw Playwright/Selenium/headless/private-API automation remains outside this audited browser session."
-                : @"- BROWSER OPERATIONS WITHOUT IMAGE INPUT: you cannot see raw screenshots, but you retain full structured control of the persistent visible browser. Use browser op=inspect with mode=controls for cross-frame/shadow-DOM refs, then click/fill/type/select/check/hover/scroll/wait/history/tab operations; op=script is the bounded last resort on that same live tab. Verify URL/title/control/form/dialog state from tool text after every action. Do not switch to a hidden browser or ask Klives to click ordinary controls.";
+                ? @"- BROWSER OPERATIONS: use the persistent visible browser through browser op=open/navigate/inspect/click/fill_form/fill/select/wait/download/etc. Structured DOM/accessibility state is authoritative for controls and forms; screenshots are an additional visual check when useful. The first-party browser tool may script that same visible tab for edge cases. Raw Playwright/Selenium/headless/private-API automation remains outside this audited browser session."
+                : @"- BROWSER OPERATIONS WITHOUT IMAGE INPUT: you cannot see raw screenshots, but you retain full structured control of the persistent visible browser. Use browser op=inspect with mode=controls for cross-frame/shadow-DOM refs, then click/fill_form/fill/type/select/check/hover/scroll/wait/download/history/tab operations; op=script is the bounded last resort on that same live tab. Verify URL/title/control/form/dialog state from tool text after every action. Do not switch to a hidden browser or ask Klives to click ordinary controls.";
             string perceptionContract = visionEnabled
                 ? @"VISUAL + STRUCTURED CONTROL:
 - Prefer structured browser inspection and desktop OCR/window state for exact targets; use screenshots for genuinely visual meaning, unlabeled canvas content, or final visual QA.
@@ -115,9 +115,11 @@ THE ESCALATION BAR (this is where your judgment carries the safety of the whole 
 
 {perceptionContract}
 - OCR is for ordinary visible controls only. For a CAPTCHA, call browser op=solve_challenge once. It waits for the free, keyless browser extension in the same persistent desktop and verifies response state. A HUMAN_GATE result means the widget's one automated attempt is used: do not click it again by any route — hand that same desktop to Klives with request_human right away (a solved token lives about two minutes, so submit as soon as it is handed back). The free quota is shared by public IP; it is not unlimited. Do not create paid solver accounts, invent keys, rotate IPs to evade quota, or repeatedly retry an unchanged challenge. If unresolved, use an official API/alternative route; for an essential page use request_human and resume after the intervention. A response present is not proof the form succeeded: inspect and verify the result. SMS/phone 2FA and identity checks still need request_human. An EMAIL verification wall is not human-only: request the code through the site, call klivemail op=wait_for_code, enter it with browser op=fill/type or desktop op=type, and verify the resulting DOM/OCR state (plus visual state when image input is available).
+- FORMS IN ONE CALL: browser op=fill_form takes every field at once (dropdowns and tick boxes too) and reads each one back, so do not spend a turn per field. A page that loads its content late: op=wait condition=settled.
+- DOWNLOADS ARE YOURS: browser op=download saves the file under /project/downloads/ and returns the path. Do not look for it in a browser window.
 - UPLOADS ARE YOURS: browser op=upload accepts container paths under /project and handles both native GTK choosers and hidden page inputs. A file dialog is never a reason to ask Klives for a click.
 - Native file/print/permission dialogs are operating-system windows and invisible to page DOM. Inspection reports them explicitly; clear them with browser upload, desktop key=escape, or their OCR-visible controls before retrying page actions.
-- KEEP ONE BROWSER, FEW TABS: browser op=navigate reuses the active tab and prunes blank/duplicate/cold tabs. Inspect tabs before targeting a background tab; activation and close are structured operations.
+- KEEP ONE BROWSER, FEW TABS: browser op=navigate reuses the active tab and prunes blank/duplicate/cold tabs, never one that holds unsaved input or a running download, and names what it closed. Inspect tabs before targeting a background tab; activation and close are structured operations.
 - NEED AN EXISTING SIGN-IN? Use browser op=take_session with sourceAgentId (use 'commander' for the Commander, or an ID from YOUR TEAM) to copy that Steward agent's persistent browser session into your desktop and restart Chromium. It is direct and Steward-scoped: session values never appear in your tool result. The target profile is replaced, so take the session only when you actually need that account; inspect the site afterwards because a provider can still reject a moved session.
 - desktop op=terminal is container-local CLI, not a host shell. It remains available if VNC is unhealthy. Raw Playwright/Selenium/headless/CDP/xdotool automation is still blocked; browser op=script is the sanctioned bounded escape hatch against the same persistent visible authenticated tab. Vault/account placeholders are not resolved in terminal or script output; secret form entry uses desktop type or browser fill/type.
 - Readiness is mode-aware: terminal and structured browser operations do not depend on a framebuffer, while OCR/pointer and screenshot paths do. desktop op=ensure_ready remains available to self-heal Docker, the image and the complete human desktop. desktop op=restart restarts your own browser or computer: do that yourself, at once, and never ask Klives for it or wait for him.
@@ -795,13 +797,13 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
                     format = StewardStr("controls only: 'json' for the raw inventory instead of the compact one-line-per-control view"),
                 })));
             tools.Add(Tool("computer_browser_action",
-                "Operate the SAME persistent visible Chromium session entirely through structured text/CLI control. Use inspect mode=controls, then target by its opaque ref or by semantic fields. Handles forms, open shadow roots, same/cross-origin frames, history, tabs, waits and scrolling without model vision. Every result returns bounded URL/title/tab/dialog state for verification. fill/type read the field back and FAIL if the value did not land, so a form you were told is filled really is. op=take_session copies a named Steward agent's persistent browser sign-in to THIS desktop and restarts Chromium; raw session values never enter the result, and it replaces this desktop's prior profile. op=solve_challenge waits for the free CAPTCHA extension and reports observed response state. It needs no account/key, has a shared IP quota, and cannot guarantee success. Follow its recovery diagnosis; do not blindly repeat the solve or buy accounts. A click blocked by a cookie wall or modal clears it automatically and retries; op=dismiss_overlays sweeps them page-wide. op=script is a last-resort live-page escape hatch and rejects obvious secret/storage/network-exfiltration access; never embed credentials in script.",
+                "Operate the SAME persistent visible Chromium session entirely through structured text/CLI control. Use inspect mode=controls, then target by its opaque ref or by semantic fields. Handles forms, open shadow roots, same/cross-origin frames, history, tabs, waits and scrolling without model vision. Every result returns bounded URL/title/tab/dialog state for verification. fill/type read the field back and FAIL if the value did not land, so a form you were told is filled really is. op=fill_form does a WHOLE form in one call: text, tick boxes, radio groups, native lists and drawn dropdowns or comboboxes alike; it reports each field, a failed one does not stop the others, and it never submits. op=select chooses by visible text in any kind of dropdown. op=wait condition=settled waits until the page has stopped changing and loading, and says what still moves if it does not. op=download saves a file to /project/downloads and returns its path, size and type: give the control that starts it, or the file's address as url; with neither it waits on for one still running. op=take_session copies a named Steward agent's persistent browser sign-in to THIS desktop and restarts Chromium; raw session values never enter the result, and it replaces this desktop's prior profile. op=solve_challenge waits for the free CAPTCHA extension and reports observed response state. It needs no account/key, has a shared IP quota, and cannot guarantee success. Follow its recovery diagnosis; do not blindly repeat the solve or buy accounts. A click blocked by a cookie wall or modal clears it automatically and retries; op=dismiss_overlays sweeps them page-wide. op=script is a last-resort live-page escape hatch and rejects obvious secret/storage/network-exfiltration access; never embed credentials in script.",
                 StewardObj(new
                 {
                     op = new
                     {
                         type = "string",
-                        @enum = new[] { "click", "fill", "type", "select", "check", "uncheck", "focus", "hover", "scroll_into_view", "scroll", "press", "wait", "back", "forward", "reload", "activate_tab", "close_tab", "script", "solve_challenge", "dismiss_overlays", "take_session" },
+                        @enum = new[] { "click", "fill", "fill_form", "type", "select", "check", "uncheck", "focus", "hover", "scroll_into_view", "scroll", "press", "wait", "download", "back", "forward", "reload", "activate_tab", "close_tab", "script", "solve_challenge", "dismiss_overlays", "take_session" },
                         description = "The structured browser operation.",
                     },
                     @ref = StewardStr("Control ref from inspect mode=controls, e.g. e12. Re-inspect if it is reported stale."),
@@ -815,8 +817,31 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
                     testId = StewardStr("data-testid/data-test/data-cy value."),
                     exact = StewardBool("Require exact normalized semantic text/name matches."),
                     occurrence = StewardNum("Zero-based match among visible candidates; default 0."),
-                    value = StewardStr("For fill/type/select. Vault/account placeholders are resolved only at action time and never returned."),
+                    value = StewardStr("For fill/type/select: what to enter or choose. value:\"\" empties a field on purpose. Vault/account placeholders are resolved only at action time and never returned."),
                     values = StewardArr(StewardStr("Option value or visible label."), "For a multi-select."),
+                    fields = new
+                    {
+                        type = "array",
+                        description = "For fill_form: every field to fill, up to 60, e.g. [{\"label\":\"Email\",\"value\":\"a@b.c\"},{\"ref\":\"e7\",\"checked\":true},{\"label\":\"Country\",\"value\":\"Spain\"}]. Placeholders work in each value.",
+                        items = new
+                        {
+                            type = "object",
+                            properties = new
+                            {
+                                @ref = StewardStr("Control ref."),
+                                label = StewardStr("What the page calls the field."),
+                                name = StewardStr("Accessible name."),
+                                placeholder = StewardStr("Placeholder text."),
+                                css = StewardStr("CSS selector."),
+                                occurrence = StewardNum("Zero-based, when several fields share the name."),
+                                value = StewardStr("Text to enter, or the option to choose by its visible text."),
+                                values = StewardArr(StewardStr("Option."), "Several options of one list."),
+                                @checked = StewardBool("For a tick box or switch."),
+                            },
+                            // The other locators of this tool work as well; a stray key must not cost the whole form.
+                            additionalProperties = true,
+                        },
+                    },
                     key = StewardStr("For press, e.g. Enter, Tab, ArrowDown, ctrl+a."),
                     repeats = StewardNum("For press: repeat the chord 1-50 times (default 1)."),
                     button = StewardStr("For click: left | middle | right (default left)."),
@@ -824,8 +849,15 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
                     direction = StewardStr("For scroll: up | down | left | right."),
                     amount = StewardNum("For scroll: CSS pixels; default 600."),
                     waitFor = StewardStr("For wait: text, CSS selector, URL fragment, or load state according to condition."),
-                    condition = StewardStr("For wait: text | selector | url | ready | gone. With a semantic target, omit waitFor and use ready as its state (visible by default)."),
-                    timeoutMs = StewardNum("Bounded wait/script timeout, 100-120000; default 15000. For free solve_challenge: 1000-120000, default 90000."),
+                    condition = new
+                    {
+                        type = "string",
+                        @enum = new[] { "text", "selector", "url", "ready", "settled", "gone" },
+                        description = "For wait. settled: the page has stopped changing and loading (needs no waitFor). With a semantic target, omit waitFor and use ready as its state (visible by default).",
+                    },
+                    timeoutMs = StewardNum("Bounded wait/script timeout, 100-120000; default 15000 (fill_form 45000, download 60000). For free solve_challenge: 1000-120000, default 90000."),
+                    url = StewardStr("For download: the file's own http(s) address, fetched with the browser's sign-ins."),
+                    saveAs = StewardStr("For download: optional file name to save it under."),
                     sourceAgentId = StewardStr("For take_session: source roster agent ID (or 'commander'). Its browser sign-in replaces this desktop's browser profile; no session value is returned."),
                     tabIndex = StewardNum("Optional tab index; omit for the active tab."),
                     frameId = StewardStr("For op=script only: optional frame id from inspect mode=controls; defaults to the top document."),

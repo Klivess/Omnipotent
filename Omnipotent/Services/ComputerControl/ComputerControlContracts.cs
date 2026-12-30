@@ -104,7 +104,9 @@ namespace Omnipotent.Services.ComputerControl
             // the event log nor the audit summary (vault placeholders are not resolved here).
             "command", "script", "javascript",
             // computer_cdp bodies: page JavaScript and raw protocol parameters can carry form values.
-            "expression", "params", "promptText"
+            "expression", "params", "promptText",
+            // What is chosen in a list, or typed with op=fill_form where no form field name is known.
+            "values",
         };
 
         public static string Describe(string toolName, string? argumentsJson, int max = 220)
@@ -115,11 +117,22 @@ namespace Omnipotent.Services.ComputerControl
                 if (doc.RootElement.ValueKind != JsonValueKind.Object) return toolName;
                 var parts = doc.RootElement.EnumerateObject().Take(5).Select(p =>
                     SensitiveFields.Contains(p.Name) ? $"{p.Name}=<redacted>" :
+                    string.Equals(p.Name, "fields", StringComparison.OrdinalIgnoreCase) ? $"fields={DescribeFields(p.Value)}" :
                     string.Equals(p.Name, "url", StringComparison.OrdinalIgnoreCase) ? $"url={RedactUrl(p.Value.ToString())}" :
                     $"{p.Name}={Truncate(p.Value.ToString(), 60)}");
                 return Truncate($"{toolName}({string.Join(", ", parts)})", max);
             }
             catch { return toolName; }
+        }
+
+        /// <summary>Which form fields a call fills, never with what: a password sits next to its field's name.</summary>
+        private static string DescribeFields(JsonElement fields)
+        {
+            if (fields.ValueKind != JsonValueKind.Array) return "<redacted>";
+            var names = fields.EnumerateArray().Select(field => field.ValueKind != JsonValueKind.Object ? "?"
+                : new[] { "label", "name", "placeholder", "css", "testId", "ref" }.Select(key => field.TryGetProperty(key, out var value)
+                    && value.ValueKind == JsonValueKind.String ? value.GetString() : null).FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)) ?? "?").ToList();
+            return $"{names.Count} ({Truncate(string.Join(", ", names.Select(name => Truncate(name, 30))), 120)})";
         }
 
         public static string Truncate(string? value, int max) => string.IsNullOrEmpty(value) ? string.Empty :

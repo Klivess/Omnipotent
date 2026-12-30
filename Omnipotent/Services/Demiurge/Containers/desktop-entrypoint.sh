@@ -157,21 +157,33 @@ x11vnc -display :1 -rfbport 5901 -shared -forever "${VNC_AUTH[@]}" -noxdamage \
     -noscrollcopyrect -nowireframe -pointer_mode 1 -wait 10 -defer 10 -xkb -repeat -ncache 0 -o /tmp/x11vnc.log &
 VNC_PID=$!
 
-# Chromium writes cookies and open pages to disk when it is asked to close. It used to be killed with the
-# computer instead, and sign-ins of the last half minute were lost. Only its first process is asked: the
-# others belong to it, and one that is ended by itself shows up as a crashed page.
+# Chromium writes cookies and open pages to disk when it is asked to close over its control connection. A signal
+# ends it too, but without the cookies of the last half minute, so a sign-in just made was lost. The signal is for
+# a browser that does not answer. Only the first process gets it: the others belong to it, and one that is ended by
+# itself shows up as a crashed page.
 browser_process() {
     ps -C chromium -o pid=,stat=,args= 2>/dev/null | awk '$2 !~ /^Z/ && !/ --type=/ { print $1; exit }'
+}
+ask_browser_to_close() {
+    timeout 5 python3 - <<'PY'
+import http.client, json, websocket
+http_connection = http.client.HTTPConnection("127.0.0.1", 9222, timeout=2)
+http_connection.request("GET", "/json/version")
+address = json.loads(http_connection.getresponse().read())["webSocketDebuggerUrl"]
+connection = websocket.create_connection(address, timeout=3, suppress_origin=True)
+connection.send('{"id":1,"method":"Browser.close"}')
+connection.recv()
+PY
 }
 close_browser() {
     local pid
     pid="$(browser_process)"
     [ -n "$pid" ] || return 0
-    kill -TERM "$pid" 2>/dev/null
+    ask_browser_to_close >/dev/null 2>&1 || kill -TERM "$pid" 2>/dev/null
     for i in $(seq 1 40); do
         [ "$(browser_process)" = "$pid" ] || return 0
-        # A page may hold up the first request with a question of its own.
-        if [ "$i" = 16 ]; then kill -TERM "$pid" 2>/dev/null; fi
+        # A page may hold it up with a question of its own.
+        if [ "$i" = 12 ] || [ "$i" = 24 ]; then kill -TERM "$pid" 2>/dev/null; fi
         sleep 0.25
     done
 }
