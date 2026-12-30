@@ -112,9 +112,16 @@ namespace Omnipotent.Services.OmniTrader.Studio
 
         public Task<StudioStrategy?> GetAsync(string id, CancellationToken ct = default) => strategies.GetAsync(id, ct);
 
+        // A blank filter is no filter: '?status=' answers "" rather than null, and the store emits
+        // k2=$k2 for any non-null K2, so "" filtered on the empty string (nothing carries that
+        // status) where the unfiltered read answered every strategy.
+        private static string? NotBlank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
         public async Task<List<StudioStrategy>> ListAsync(string? author = null, string? status = null, string? text = null,
             bool includeArchived = false, int limit = 500, CancellationToken ct = default)
         {
+            author = NotBlank(author);
+            status = NotBlank(status);
             var list = await strategies.QueryAsync(new DocumentQuery { K1 = author, K2 = status, Text = text, Limit = limit }, ct);
             return list.Where(s => includeArchived || s.Status != StudioStatus.Archived || status == "Archived")
                 .OrderByDescending(s => s.Pinned).ThenByDescending(s => s.UpdatedUtc).ToList();

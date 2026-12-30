@@ -760,8 +760,10 @@ namespace Omnipotent.Services.OmniTrader.Research.Alpha
 
         public Task<Dictionary<string, int>> CandidateStatusCountsAsync(CancellationToken ct = default) => candidates.CountByK2Async(null, ct);
 
+        // A blank filter is no filter: '?kind=' answers "" rather than null and the store emits
+        // k1=$k1 for any non-null K1, so "" answered no run where the unfiltered read answered all.
         public Task<List<AlphaRun>> ListRunsAsync(string? kind = null, int limit = 50, CancellationToken ct = default)
-            => runs.QueryAsync(new DocumentQuery { K1 = kind, OrderBy = "t1", Limit = limit }, ct);
+            => runs.QueryAsync(new DocumentQuery { K1 = string.IsNullOrWhiteSpace(kind) ? null : kind.Trim(), OrderBy = "t1", Limit = limit }, ct);
 
         public async Task<bool> ReevaluateAsync(string id, CancellationToken ct = default)
         {
