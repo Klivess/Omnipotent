@@ -160,7 +160,8 @@ namespace Omnipotent.Services.AccountRegistry
 
         internal static bool AccountMatchesHost(string? serviceKey, string? notes, string? host) => MatchHost(serviceKey, notes, host) != Match.None;
 
-        private static bool SameOwner(string recorded, string page)
+        /// <summary>Whether what belongs to one site may go to a host: the same site, or another of the same owner.</summary>
+        internal static bool SameOwner(string recorded, string page)
         {
             string site = SiteOf(recorded), pageSite = SiteOf(page);
             return site == pageSite

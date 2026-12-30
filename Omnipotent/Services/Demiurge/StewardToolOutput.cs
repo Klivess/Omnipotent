@@ -36,8 +36,11 @@ internal static class StewardAgentRuntime
         for (string? at = Path.GetFullPath(path); at != null && at.Length > root.Length; at = Path.GetDirectoryName(at))
             if ((File.Exists(at) || Directory.Exists(at) || new FileInfo(at).LinkTarget != null)
                 && (File.GetAttributes(at) & FileAttributes.ReparsePoint) != 0)
-                throw new IOException($"{Path.GetFileName(at)} in the runtime folder is a link.");
+                throw new RuntimeLinkException($"{Path.GetFileName(at)} in the runtime folder is a link.");
     }
+
+    /// <summary>A path the host does not follow. Unlike a file that is in use, it stays so.</summary>
+    internal sealed class RuntimeLinkException(string message) : IOException(message);
 
     /// <summary>/agent-runtime/x as the same file's path in the Steward volume; any other path unchanged.</summary>
     internal static string ToVolumePath(string segment, string path)

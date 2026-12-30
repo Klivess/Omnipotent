@@ -180,7 +180,7 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
                     Obj(new
                     {
                         message = Str("Your reply, in your own words. Answer what he actually asked and say what you are doing about it."),
-                        files = Arr(Str("Existing file under /project, e.g. outputs/report.pdf."), "Files to attach on Discord, such as a report, a picture or a spreadsheet he asked for."),
+                        files = Arr(Str("Existing file under /project, e.g. outputs/report.pdf."), "Files to attach on Discord, such as a report, a picture or a spreadsheet he asked for. At most 10 with one reply."),
                     }, "message")),
 
                 Tool("list_steward_directives", "Read Klives' durable Steward rules, tasks and steering receipts. These records survive wake compaction; active rules are non-negotiable.",
@@ -360,8 +360,8 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
                         purchase = Str("The purchase ID a desktop result named (p...), when this is for that purchase. The commander can lower an automatic charge this way once: pass what it really cost, 0 for a test order. \"new\" for a spend that is none of them."),
                     }, "amount", "description")),
 
-                Tool("vault_save", "Store a credential/secret in the Steward vault under a name. Reference it later as {name} in typed text; you never see the value again.",
-                    Obj(new { name = Str("Reference name."), value = Str("The secret value to store.") }, "name", "value")),
+                Tool("vault_save", "Store a credential/secret in the Steward vault under a name. Reference it later as {name} in typed text or in http_request; you never see the value again.",
+                    Obj(new { name = Str("Reference name. For a login, say so in it (shop_password); for a password made for programs too (shop_app_password)."), value = Str("The secret value to store."), site = Str("Optional, for an API key: the service's domain, e.g. printful.com. http_request sends it nowhere else. Without it the secret belongs to the first site it is sent to.") }, "name", "value")),
 
                 Tool("vault_list", "List the names of secrets stored in the Steward vault (values are never shown).",
                     Obj(new { }, Array.Empty<string>())),
@@ -567,7 +567,7 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
                 Tool("background_jobs", "The commands you left running with run_shell detach:true or computer_terminal background:true. You are woken when one ends, so this is never needed to wait for one: use it to see which run, to read the output so far, or to stop one.",
                     Obj(new { action = new { type = "string", @enum = new[] { "list", "output", "stop" }, description = "list (default), output or stop." }, job = Str("The command's id, for output and stop.") }, Array.Empty<string>())),
 
-                Tool("http_request", "Make an HTTP request; returns status + body. A long body is shown as its start and end and kept whole in a file. Reading any public address is free. To change something, use the service's OFFICIAL API with your OWN key: far quicker and steadier than its website where one exists (listings, posts, products, mail lists, ads). Create the key in the service's developer settings, store it with account_update or vault_save, and name it here as a token; it is filled in for you and only sent to its own service. Websites themselves are used in the browser.",
+                Tool("http_request", "Make an HTTP request; returns status + body. A long body is shown as its start and end and kept whole in a file. Reading any public address is free. To change something, use the service's OFFICIAL API with a stored key: far quicker and steadier than its website where one exists (listings, posts, products, mail lists, ads). Create the key in the service's developer settings, store it with account_update (all Stewards share the accounts) or vault_save (yours alone), and name it here as a token; it is filled in for you. A key goes only to an address that looks like an official API: an account's key to that account's service, a vault secret to the site it was saved for or first sent to. Passwords and session cookies are not sent. Websites themselves are used in the browser.",
                     Obj(new
                     {
                         url = Str("Absolute http(s) URL."),
@@ -576,10 +576,10 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
                         basicAuth = Str("\"user:password\" for an API that wants Basic authentication, e.g. \"{account:printful/api_key}:\"."),
                         body = Str("Request body for non-GET. Tokens work here too."),
                         contentType = Str("Body content type (default application/json)."),
-                        form = new { type = "object", description = "Sends a multipart form instead of body: field names and values; a value \"@/project/outputs/photo.jpg\" uploads that file." },
+                        form = new { type = "object", description = "Sends a form instead of body: field names and values; a value \"@/project/outputs/photo.jpg\" uploads that file. Without a file it goes url-encoded, as token endpoints want it, unless contentType is multipart/form-data." },
                         bodyFile = Str("Sends this /project file as the raw body instead (set contentType)."),
-                        saveSecrets = new { type = "object", description = "Answer fields to put straight into the vault without showing them, e.g. {\"access_token\": \"etsy_access\"} when renewing a token." },
-                        costUsd = Num("What this call costs in US dollars when it orders or pays for something; taken from the money budget. 0 when such a call costs nothing."),
+                        saveSecrets = new { type = "object", description = "Answer fields to put straight into the vault without showing them, e.g. {\"access_token\": \"etsy_access\"} when renewing a token. They belong to the site of this call; for another one write {\"access_token\": {\"name\": \"ms_access\", \"site\": \"graph.microsoft.com\"}}. Other fields that look like tokens are put away as well, and you are told their names." },
+                        costUsd = Num("What this call costs in US dollars when it orders or pays for something, whatever its method; taken from the money budget. 0 when such a call costs nothing. The very same call, sent again within half an hour because its outcome was unknown, is not charged twice."),
                     }, "url")),
 
                 Tool("read_file", "Read a text file from the Steward volume (shared with your desktop containers at /project), or from your own computer's /agent-runtime.",
@@ -621,6 +621,14 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
                         path = Str("Existing source path relative to /project."),
                         destination = Str("New path relative to /project."),
                     }, "path", "destination")),
+
+                Tool("convert_to_pdf", "Turn a file into a PDF: Markdown, HTML, plain text, Word (.docx) or a picture. The browser on your computer prints it, with pictures, styles and fonts from /project or https addresses. No script runs, frames stay empty, and HTML inside Markdown is printed as text: a page that a script draws has to be saved as finished HTML first, a chart as a picture.",
+                    Obj(new
+                    {
+                        path = Str("Existing file, relative to /project."),
+                        destination = Str("Optional path of the PDF; default: the same name with .pdf."),
+                        landscape = Bool("Print in landscape (default false). An HTML file's own @page rule comes first."),
+                    }, "path")),
 
                 Tool("delete_file", "Delete a shared file or directory. Directory deletion requires recursive=true when it is not empty; no historical file bytes are retained.",
                     Obj(new

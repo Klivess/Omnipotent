@@ -25,6 +25,8 @@ internal sealed class BackgroundJob
     // In a computer.
     public string? ContainerID { get; set; }
     public DateTime? EndsByUtc { get; set; }
+    /// <summary>It was sent off, but has given no sign of life yet.</summary>
+    public bool Starting { get; set; }
 
     public bool StopAsked { get; set; }
     public DateTime? EndedUtc { get; set; }
@@ -61,6 +63,8 @@ internal sealed class StewardBackgroundJobs : IDisposable
     private static readonly TimeSpan OutputKept = TimeSpan.FromDays(3), EndedListed = TimeSpan.FromHours(24);
     /// <summary>The supervisor writes a sign of life every half minute; this many looks without a new one, and it is gone.</summary>
     private const int BeatsMissedMeanGone = 8;
+    /// <summary>The tool call that launches a command is over by then, with everything it may wait for.</summary>
+    internal TimeSpan LaunchTakesAtMost { get; set; } = TimeSpan.FromMinutes(5);
 
     private readonly string directory;
     private readonly Func<BackgroundJob, Task> deliver;
@@ -116,8 +120,8 @@ internal sealed class StewardBackgroundJobs : IDisposable
     }
 
     /// <summary>
-    /// The command that starts <paramref name="command"/> in the background of the agent's computer. Run it there like
-    /// any other; <see cref="StartedInComputer"/> once it has answered <see cref="StartedMarker"/>.
+    /// The command that starts <paramref name="command"/> in the background of the agent's computer. Between
+    /// <see cref="Launching"/> and <see cref="ConfirmStartAsync"/> it is run there like any other; run twice, it starts one.
     /// </summary>
     public (BackgroundJob Job, string Launch) PrepareInComputer(string stewardID, string agentID, string segment, string containerID,
         string command, string? workingDirectory, int seconds)
@@ -134,7 +138,7 @@ internal sealed class StewardBackgroundJobs : IDisposable
             echo {{Base64(command)}} | base64 -d > command.sh
             echo {{Base64(Supervisor)}} | base64 -d > run.sh
             echo {{Base64(OutputKeeper)}} | base64 -d > keep.py
-            setsid -f bash "$d/run.sh" "$d" {{seconds}} '{{workDir.Replace("'", "'\\''")}}' {{MaxOutputBytes}} >/dev/null 2>&1 </dev/null
+            mkdir started 2>/dev/null && setsid -f bash "$d/run.sh" "$d" {{seconds}} '{{workDir.Replace("'", "'\\''")}}' {{MaxOutputBytes}} >/dev/null 2>&1 </dev/null
             for i in $(seq 50); do [ -s beat ] && { echo {{StartedMarker}}; exit 0; }; sleep 0.1; done
             echo 'The command did not start.' >&2; exit 1
             """.Replace("\r\n", "\n");
@@ -145,12 +149,75 @@ internal sealed class StewardBackgroundJobs : IDisposable
 
     internal const string StartedMarker = "BACKGROUND_STARTED";
 
-    public void StartedInComputer(BackgroundJob job)
+    /// <summary>Takes a command on record before it is sent to the computer: whatever becomes of the answer, a command that
+    /// does start is watched, and its computer stays up for it.</summary>
+    public void Launching(BackgroundJob job)
     {
+        job.Starting = true;
         Directory.CreateDirectory(FolderOf(job));
         Save(job);
         Pin(job);
         jobs[job.JobID] = job;
+    }
+
+    /// <summary>Takes a command on record that is known to run.</summary>
+    public void StartedInComputer(BackgroundJob job)
+    {
+        Launching(job);
+        job.Starting = false;
+        Save(job);
+    }
+
+    public enum Start { Running, NotRunning, Stopping, Unknown }
+
+    /// <summary>
+    /// What became of a launch. An answer that is missing or late says nothing about the command, so its own sign of life
+    /// decides. One that shows none within <paramref name="patience"/> is called off, so that it cannot start later, when the
+    /// agent has long started it again.
+    /// </summary>
+    public async Task<Start> ConfirmStartAsync(BackgroundJob job, bool saidSo, TimeSpan? patience = null)
+    {
+        for (var waited = System.Diagnostics.Stopwatch.StartNew(); ; await Task.Delay(200))
+        {
+            if (saidSo || HasStarted(job))
+            {
+                job.Starting = false;
+                Save(job);
+                return Start.Running;
+            }
+            if (waited.Elapsed > (patience ?? TimeSpan.FromSeconds(10))) break;
+        }
+        // The supervisor shows its sign of life and then looks for this file; here it is the other way round. One of the two
+        // sees the other, however close they are.
+        try { AskToStop(job); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            log($"Background job {job.JobID} could not be called off: {ex.Message}");
+            return Start.Unknown; // it stays on record, and is watched should it start after all
+        }
+        await Task.Delay(500);
+        if (HasStarted(job))
+        {
+            job.Starting = false;
+            job.StopAsked = true;
+            Save(job);
+            return Start.Stopping;
+        }
+        Forget(job);
+        return Start.NotRunning;
+    }
+
+    private bool HasStarted(BackgroundJob job)
+    {
+        try { return File.Exists(FileOf(job, "beat")) || File.Exists(FileOf(job, HostShell.BackgroundExitFile)); }
+        catch (StewardAgentRuntime.RuntimeLinkException) { return true; } // something is there; watching it says what
+    }
+
+    private void Forget(BackgroundJob job)
+    {
+        jobs.TryRemove(job.JobID, out _);
+        ComputerBackgroundJobs.End(job.ContainerID!, job.JobID);
+        DeleteFolder(FolderOf(job));
     }
 
     /// <summary>
@@ -161,6 +228,7 @@ internal sealed class StewardBackgroundJobs : IDisposable
         #!/bin/bash
         d=$1
         date +%s > "$d/beat"
+        [ -e "$d/stop" ] && { echo 143 > "$d/exit"; exit; }
         exec 3> >(exec python3 "$d/keep.py" "$d/output.log" "$4")
         keeper=$!
         cd "$3" 2>/dev/null || { echo "[$3 does not exist: running in /project]" >&3; cd /project || cd ~; }
@@ -244,8 +312,15 @@ internal sealed class StewardBackgroundJobs : IDisposable
         job.StopAsked = true;
         try { Save(job); }
         catch (DirectoryNotFoundException) { return; } // it ended just now and has been reported
-        if (job.OnComputer) File.WriteAllText(FileOf(job, "stop"), "");
+        if (job.OnComputer) AskToStop(job);
         else HostShell.Stop(job.Pid, job.ProcessStartedUtc);
+    }
+
+    private void AskToStop(BackgroundJob job)
+    {
+        string stop = FileOf(job, "stop");
+        Directory.CreateDirectory(Path.GetDirectoryName(stop)!);
+        File.WriteAllText(stop, "");
     }
 
     // ── watching ──
@@ -286,11 +361,29 @@ internal sealed class StewardBackgroundJobs : IDisposable
 
     private async Task LookAsync(BackgroundJob job, int now)
     {
+        try { await LookOnceAsync(job, now); }
+        catch (StewardAgentRuntime.RuntimeLinkException ex) when (job.EndedUtc == null)
+        {
+            // The host does not follow a link the computer put there, today or tomorrow.
+            await EndAsync(job, null, $"can no longer be followed: {ex.Message} It may still be running; look in your computer's terminal");
+        }
+    }
+
+    private async Task LookOnceAsync(BackgroundJob job, int now)
+    {
         if (job.EndedUtc is { } ended)
         {
             if (job.Report != null) await DeliverAsync(job);
             else if (DateTime.UtcNow - ended > EndedListed) { DeleteFolder(FolderOf(job)); jobs.TryRemove(job.JobID, out _); }
             return;
+        }
+        if (job.Starting)
+        {
+            // Whoever launched it decides about it. Omnipotent may have been restarted in between: then its files do.
+            if (DateTime.UtcNow - job.StartedUtc < LaunchTakesAtMost) return;
+            if (!HasStarted(job)) { Forget(job); return; }
+            job.Starting = false;
+            Save(job);
         }
         if (now % 30 == 0 && !job.StopAsked && StewardIsOver?.Invoke(job.StewardID) == true) Stop(job);
 
@@ -316,20 +409,23 @@ internal sealed class StewardBackgroundJobs : IDisposable
         return ++job.BeatsMissed >= BeatsMissedMeanGone;
     }
 
-    private async Task EndAsync(BackgroundJob job, int? code)
+    private async Task EndAsync(BackgroundJob job, int? code, string? instead = null)
     {
         DateTime ended = DateTime.UtcNow;
         try { if (code != null) ended = File.GetLastWriteTimeUtc(FileOf(job, HostShell.BackgroundExitFile)); } catch (IOException) { }
         string after = "after " + Spell(ended - job.StartedUtc);
-        string ending = job.StopAsked ? $"was stopped {after}"
+        string ending = instead ?? (job.StopAsked ? $"was stopped {after}"
             : code == 0 ? $"finished with exit code 0 {after}"
             : job.OnComputer && code is 124 or 137 && ended >= job.EndsByUtc?.AddSeconds(-5) ? $"was ended by its time limit {after}"
             : code != null ? $"FAILED with exit code {code} {after}"
-            : $"ended without an exit code {after}: {(job.OnComputer ? "the computer was stopped or restarted" : "the server was restarted")}, or something killed it";
+            : $"ended without an exit code {after}: {(job.OnComputer ? "the computer was stopped or restarted" : "the server was restarted")}, or something killed it");
 
-        string text = ReadOutput(job);
-        string output;
-        if (text.Length == 0) output = "It printed nothing.";
+        string text = "", output;
+        string? unread = null;
+        try { text = ReadOutput(job); }
+        catch (StewardAgentRuntime.RuntimeLinkException ex) { unread = ex.Message; }
+        if (unread != null) output = $"Its output was not read: {unread}";
+        else if (text.Length == 0) output = "It printed nothing.";
         else if (job.OnComputer)
         {
             string shown = StewardToolOutput.StartAndEnd(text, ReportOutputTokens * 4);
@@ -387,14 +483,26 @@ internal sealed class StewardBackgroundJobs : IDisposable
         try
         {
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            // A host script can be ahead of the last time its file was cut to size.
-            byte[] bytes = new byte[Math.Min(stream.Length, 2 * MaxOutputBytes)];
-            text = Encoding.UTF8.GetString(bytes, 0, stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false));
+            string Part(long length)
+            {
+                byte[] bytes = new byte[length];
+                return Encoding.UTF8.GetString(bytes, 0, stream.ReadAtLeast(bytes, bytes.Length, throwOnEndOfStream: false));
+            }
+            // A host script can be far ahead of the last time its file was cut to size.
+            if (stream.Length <= 2 * MaxOutputBytes) text = Part(stream.Length);
+            else
+            {
+                text = Part(MaxOutputBytes / 8);
+                stream.Seek(-MaxOutputBytes, SeekOrigin.End);
+                text += Dropped + Part(MaxOutputBytes);
+            }
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return ""; }
         text = text.TrimStart('\uFEFF').Replace("\r\n", "\n").Trim('\n');
         return job.OnComputer ? SecretEchoScrubber.Scrub(job.ContainerID!, text) : mask(text);
     }
+
+    private const string Dropped = "\n[... a part of the output was dropped here ...]\n";
 
     /// <summary>Cuts a host script's output to its first and last part while the script runs. It writes at the end of
     /// the file whatever that is, so it goes on undisturbed; what it writes during the cut can be lost.</summary>
@@ -407,7 +515,7 @@ internal sealed class StewardBackgroundJobs : IDisposable
         file.Seek(-Part, SeekOrigin.End);
         int read = file.ReadAtLeast(tail, Part, throwOnEndOfStream: false);
         file.Position = Part;
-        file.Write(Encoding.UTF8.GetBytes("\n[... a part of the output was dropped here ...]\n"));
+        file.Write(Encoding.UTF8.GetBytes(Dropped));
         file.Write(tail, 0, read);
         file.SetLength(file.Position);
     }

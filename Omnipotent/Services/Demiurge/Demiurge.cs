@@ -810,15 +810,20 @@ namespace Omnipotent.Services.Demiurge
                 Payload = job.Report ?? "",
             };
             await StimulusQueue.EnqueueAsync(envelope, job.AgentID);
-            EventLog.Append(new StewardEvent
+            // The agent has it. A line missing from the log must not send it again, every two seconds.
+            try
             {
-                StewardID = job.StewardID,
-                AgentID = job.AgentID,
-                Type = StewardEventTypes.Stimulus,
-                Author = "stimulus",
-                Text = $"[{BackgroundJobSource}] {verdict}\n{job.Command}",
-                StimulusID = envelope.EnvelopeID,
-            });
+                EventLog.Append(new StewardEvent
+                {
+                    StewardID = job.StewardID,
+                    AgentID = job.AgentID,
+                    Type = StewardEventTypes.Stimulus,
+                    Author = "stimulus",
+                    Text = $"[{BackgroundJobSource}] {verdict}\n{job.Command}",
+                    StimulusID = envelope.EnvelopeID,
+                });
+            }
+            catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: the end of background command {job.JobID} is missing from the log of {job.StewardID}"); }
         }
 
         /// <summary>
@@ -2833,7 +2838,7 @@ namespace Omnipotent.Services.Demiurge
                 ReplyToKlivesAsync = DiscordManager == null ? null
                     : message => DiscordManager.PostCommanderReplyAsync(steward, message),
                 SendFilesToKlivesAsync = DiscordManager == null ? null : files => DiscordManager.PostFilesAsync(steward, files),
-                HoldMoney = (usd, host, what) => HoldMoneyForApi(steward, actingAgentID, usd, host, what),
+                HoldMoney = (usd, host, order, what) => HoldMoneyForApi(steward, actingAgentID, usd, host, order, what),
                 KeySent = (use, host) => NoteSecretTyped(steward, actingAgentID, use, host, null, "sent"),
                 WritesNeedOwnKey = Settings.Get(steward.StewardID).DesktopFirstWebsiteInteraction,
                 HookStore = Hooks,
@@ -2970,32 +2975,34 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>
         /// Room in the money budget for an API call that costs something, held while the call is on its way. Afterwards it is
         /// charged like a purchase made on a page: once, under an ID the Commander can correct it by, and recognised when an
-        /// agent records it as well. Nobody is asked; what does not fit the budget is not sent.
+        /// agent records it as well. Nobody is asked; what does not fit the budget is not sent. Asking again for the very same
+        /// thing after nobody could tell whether the first call was carried out is the same order; any other call is another.
         /// </summary>
-        private (string? Refusal, Func<bool?, string?>? Settle) HoldMoneyForApi(Steward steward, string agentID, double usd, string host, string what)
+        private (string? Refusal, Func<bool?, string?>? Settle) HoldMoneyForApi(Steward steward, string agentID, double usd, string host, string order, string what)
         {
             string id = steward.StewardID;
             bool commander = string.Equals(agentID, "commander", StringComparison.OrdinalIgnoreCase);
             double Limit() => Store.GetSteward(id)?.MoneyBudgetUsd ?? 0;
-            bool held = PurchaseLedger.TryReserve(id, usd, () => Limit() - Budget.GetSpend(id).MoneySpendUsd, out double available);
-            if (!held && !PurchaseLedger.TakeApproval(id, agentID, usd, false, DateTime.UtcNow))
-                return ($"MONEY_BUDGET: nothing was sent. It would spend ${usd:0.00}, but only ${available:0.00} of the ${Limit():0.00} money budget is left. "
+            var press = new StewardPurchaseLedger.Press(agentID, host, "") { Order = order };
+            double held = 0;
+            if (PurchaseLedger.TryReserve(id, press, usd, () => Limit() - Budget.GetSpend(id).MoneySpendUsd, DateTime.UtcNow, out double due, out double available)) held = due;
+            else if (!PurchaseLedger.TakeApproval(id, agentID, usd, false, DateTime.UtcNow))
+                return ($"MONEY_BUDGET: nothing was sent. It would spend ${due:0.00}, but only ${available:0.00} of the ${Limit():0.00} money budget is left. "
                     + "Choose something the budget covers, or go on with work that needs no spending; "
                     + (commander ? "request_budget_increase kind=money is there if this is essential." : "tell the commander with send_agent_message if this is essential."), null);
-            return (null, happened =>
+            return (null, happened => PurchaseLedger.Settle(id, held, () =>
             {
-                if (held) PurchaseLedger.Release(id, usd);
                 if (happened == false) return null;
                 string description = "API call " + what;
                 // An order nobody can confirm stays open, so sending it again is not charged a second time.
-                var (charged, entry) = PurchaseLedger.Book(id, new StewardPurchaseLedger.Press(agentID, host, ""), usd, false, happened == true,
+                var (charged, entry) = PurchaseLedger.Book(id, press, usd, false, happened == true,
                     description, DateTime.UtcNow, due => SpendMade(id, due, description), null, null);
                 double spent = Budget.GetSpend(id).MoneySpendUsd;
                 return (charged <= 0 ? $"MONEY: this ${usd:0.00} is already on the money budget (purchase {entry.ID}); it was not charged again."
                         : $"MONEY: ${charged:0.00} was charged to the money budget (${spent:0.00} of ${Limit():0.00} used), so record_money_spend is not needed for it.")
                     + $" If it cost less{(happened == null ? " or did not go through" : "")}, {(commander ? "correct it once" : "the commander can correct it once")}: "
                     + $"record_money_spend with purchase={entry.ID} and the exact amount.";
-            });
+            }));
         }
 
         /// <summary>Puts money that is already spent on the budget. Over the budget it is recorded all the same, and
@@ -3329,10 +3336,11 @@ namespace Omnipotent.Services.Demiurge
                 }
                 catch (Exception ex) { failure = ex.Message; }
             }
+            if (!HasBrowser(steward)) return $"Web search failed: {failure} There is no computer whose browser could search instead.";
             foreach (var (engine, url) in StewardWebResearch.BrowserSearches(query, timeRange))
             {
                 string? page = await ReadInNewTabAsync(steward, actingAgentID, url, ct);
-                if (page == null) break; // no computer to search with
+                if (page == null) break; // the browser does not answer
                 if (StewardWebResearch.LooksLikeSearchWall(page)) continue;
                 return $"The search service did not work ({failure}), so your desktop browser asked {engine}. "
                     + $"Open a result with web_fetch or in the browser.\n\n{page}";
@@ -3340,30 +3348,59 @@ namespace Omnipotent.Services.Demiurge
             return $"Web search failed: {failure} A search in your desktop browser did not work either.";
         }
 
-        /// <summary>Reads a page in a tab of its own and closes the tab, so the page the agent has open stays as it is.</summary>
+        private bool HasBrowser(Steward steward) => Settings.Get(steward.StewardID).ContainersEnabled && Desktops != null && OperatingSystem.IsWindows();
+
+        /// <summary>Reads a page in a tab of its own and closes that tab, so the page the agent has open stays as it is. Agents
+        /// can share a computer, so which tab is in front by then says nothing: it is known by its ID.</summary>
         private async Task<string?> ReadInNewTabAsync(Steward steward, string actingAgentID, string url, CancellationToken ct)
         {
-            if (!Settings.Get(steward.StewardID).ContainersEnabled || Desktops == null || !OperatingSystem.IsWindows()) return null;
+            if (!HasBrowser(steward)) return null;
+            async Task<List<StewardSensitiveInputPolicy.BrowserTab>?> Tabs()
+            {
+                try { return await ReadBrowserTabsAsync(steward, actingAgentID, ct); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { return null; }
+            }
+            string? mine = null;
+            async Task<int> Mine() => mine == null ? -1 : (await Tabs())?.FindIndex(t => t.ID == mine) ?? -1;
             Task<CommanderToolResult> Browser(string tool, object args) =>
                 DispatchComputerToolAsync(steward, actingAgentID, tool, JsonConvert.SerializeObject(args), ct);
             try
             {
+                var before = await Tabs();
                 if (!(await Browser("computer_navigate", new { url, newTab = true })).Succeeded) return null;
+                mine = OpenedSince(before, await Tabs(), url);
                 try
                 {
-                    CommanderToolResult dom = await Browser("computer_browser_inspect", new { mode = "dom", maxItems = 60 });
+                    async Task<CommanderToolResult> Dom() =>
+                        await Browser("computer_browser_inspect", new { mode = "dom", maxItems = 60, tabIndex = await Mine() });
+                    CommanderToolResult dom = await Dom();
                     // A new tab is handed over before its page is there.
                     for (int i = 0; i < 2 && (!dom.Succeeded || dom.ResultText.Length < 1500); i++)
                     {
                         await Task.Delay(1500, ct);
-                        dom = await Browser("computer_browser_inspect", new { mode = "dom", maxItems = 60 });
+                        dom = await Dom();
                     }
                     return dom.Succeeded ? dom.ResultText : null;
                 }
-                finally { await Browser("computer_browser_action", new { op = "close_tab" }); }
+                finally
+                {
+                    // One tab too many is better than somebody else's page gone.
+                    if (await Mine() is var index and >= 0)
+                        await Browser("computer_browser_action", new { op = "close_tab", tabIndex = index });
+                }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { return null; }
+        }
+
+        /// <summary>The tab that was opened for this address between two looks: the only new one, or the only one there on its
+        /// site when others are new too or the first look failed, as on a computer that was still asleep. Null when that is
+        /// not clear.</summary>
+        internal static string? OpenedSince(IReadOnlyList<StewardSensitiveInputPolicy.BrowserTab>? before, IReadOnlyList<StewardSensitiveInputPolicy.BrowserTab>? after, string url)
+        {
+            var fresh = after?.Where(t => t.ID.Length > 0 && before?.Any(b => b.ID == t.ID) != true).ToList();
+            if (before != null && fresh is [var only]) return only.ID;
+            return fresh?.Where(t => StewardSensitiveInputPolicy.HostOf(t.Url) == StewardSensitiveInputPolicy.HostOf(url)).ToList() is [var one] ? one.ID : null;
         }
 
         /// <summary>
@@ -3821,20 +3858,33 @@ namespace Omnipotent.Services.Demiurge
                     }
                 }
                 ContainerToolAdapter.ContainerToolResult result;
-                try { result = await adapter.ExecuteAsync(toolName, background?.ArgsJson ?? argsJson, ct); }
+                try
+                {
+                    if (background is { } launching) BackgroundJobs!.Launching(launching.Job);
+                    result = await adapter.ExecuteAsync(toolName, background?.ArgsJson ?? argsJson, ct);
+                }
                 catch
                 {
+                    if (background is { } cut) _ = BackgroundJobs!.ConfirmStartAsync(cut.Job, false);
                     await SettleAsync(false, ContainerToolAdapter.ContainerToolFailureKind.Cancelled, null);
                     throw;
                 }
-                if (background is { } started && result.Success && result.Text.Contains(StewardBackgroundJobs.StartedMarker, StringComparison.Ordinal))
+                if (background is { } started)
                 {
-                    BackgroundJobs!.StartedInComputer(started.Job);
-                    result = result with
+                    var became = await BackgroundJobs!.ConfirmStartAsync(started.Job, result.Success && result.Text.Contains(StewardBackgroundJobs.StartedMarker, StringComparison.Ordinal));
+                    string text = became switch
                     {
-                        Text = $"Background command {started.Job.JobID} is running in your computer, for at most "
+                        StewardBackgroundJobs.Start.Running => $"Background command {started.Job.JobID} is running in your computer, for at most "
                             + $"{StewardBackgroundJobs.Spell(started.Job.EndsByUtc!.Value - started.Job.StartedUtc)}. {StewardCommanderTools.BackgroundStartedAdvice}",
+                        StewardBackgroundJobs.Start.Stopping => $"Background command {started.Job.JobID} started too late and is being stopped again. "
+                            + "You are told when it has ended; start it again after that.",
+                        StewardBackgroundJobs.Start.Unknown => $"{result.Text}\nWhether the background command {started.Job.JobID} started is not known. "
+                            + "Look for it with background_jobs or ps before you start it again.",
+                        _ => $"{result.Text}\nThe background command is not running and will not start later. Nothing of it was carried out, so it can be started again.",
                     };
+                    result = became == StewardBackgroundJobs.Start.Running
+                        ? result with { Success = true, Text = text, WholeText = null, FailureKind = ContainerToolAdapter.ContainerToolFailureKind.None }
+                        : result with { Success = false, Text = text, WholeText = null };
                 }
                 if (result.WholeText != null)
                     result = result with

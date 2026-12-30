@@ -358,6 +358,136 @@ public sealed class StewardBackgroundJobsTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => jobs.PrepareInComputer(steward, "commander", "commander", "box", new string('x', 60_000), null, 60));
     }
 
+    // ── a launch nobody can be sure of ──
+
+    [WindowsFact]
+    public async Task ACommandWhoseAnswerWasLost_IsWatchedAllTheSame()
+    {
+        if (GitBash == null) return;
+        var jobs = NewManager();
+        string container = "box4-" + steward;
+        var job = InComputer(jobs, "x", 60, container, out string host);
+        jobs.Launching(job);
+        Assert.True(ComputerBackgroundJobs.IsRunning(container)); // before anything is sent
+        using var supervisor = Supervise("echo here; sleep 1; exit 3", 60, out _, into: host);
+        Assert.Equal(StewardBackgroundJobs.Start.Running, await jobs.ConfirmStartAsync(job, saidSo: false, patience: Limit));
+        Assert.StartsWith("FAILED with exit code 3", (await ToldAsync()).Ending);
+        Assert.False(ComputerBackgroundJobs.IsRunning(container));
+    }
+
+    [WindowsFact]
+    public async Task ACommandThatWasCalledOff_DoesNotStartLater()
+    {
+        if (GitBash == null) return;
+        var jobs = NewManager();
+        string container = "box5-" + steward;
+        var job = InComputer(jobs, "x", 60, container, out string host);
+        jobs.Launching(job);
+        Assert.Equal(StewardBackgroundJobs.Start.NotRunning, await jobs.ConfirmStartAsync(job, saidSo: false, patience: TimeSpan.FromMilliseconds(300)));
+        Assert.False(ComputerBackgroundJobs.IsRunning(container));
+        Assert.Empty(jobs.List(steward, "commander"));
+
+        // The computer was only slow, and gets to it now.
+        using var late = Supervise("echo ordered > ordered.txt; echo ran", 60, out _, workDir: host.Replace('\\', '/'), into: host);
+        await UntilAsync(() => File.Exists(Path.Combine(host, "exit")), "the supervisor did not end");
+        Assert.Equal("143", File.ReadAllText(Path.Combine(host, "exit")).Trim());
+        await Task.Delay(500);
+        Assert.False(File.Exists(Path.Combine(host, "ordered.txt")));
+        Assert.Empty(told);
+    }
+
+    [WindowsFact]
+    public async Task ALaunchThatIsSentTwice_StartsOneCommand()
+    {
+        if (GitBash == null) return;
+        var jobs = NewManager();
+        string box = Directory.CreateDirectory(Path.Combine(folder, "twice")).FullName.Replace('\\', '/');
+        var (job, launch) = jobs.PrepareInComputer(steward, "commander", "commander", "box", $"echo run >> '{box}/runs'; sleep 2", null, 60);
+        // Git Bash has no setsid; what matters here is how often it is called.
+        string script = Path.Combine(folder, "launch.sh");
+        await File.WriteAllTextAsync(script, "setsid() { shift; \"$@\" & }\n" + launch.Replace(StewardAgentRuntime.ContainerRoot, box).Replace("'/project'", "/tmp"));
+        async Task<string> LaunchAsync()
+        {
+            var info = new ProcessStartInfo(GitBash) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+            foreach (string argument in new[] { "--login", script.Replace('\\', '/') }) info.ArgumentList.Add(argument);
+            using var bash = Process.Start(info)!;
+            return await bash.StandardOutput.ReadToEndAsync().WaitAsync(Limit);
+        }
+        string exit = Path.Combine(box, "jobs", job.JobID, "exit"), first = await LaunchAsync();
+        Assert.Contains(StewardBackgroundJobs.StartedMarker, first);
+        await UntilAsync(() => File.Exists(exit), "it did not end");
+        File.Delete(exit);
+        Assert.Contains(StewardBackgroundJobs.StartedMarker, await LaunchAsync());
+        for (var watch = Stopwatch.StartNew(); watch.Elapsed < TimeSpan.FromSeconds(8) && !File.Exists(exit);) await Task.Delay(100);
+        Assert.False(File.Exists(exit));
+        Assert.Single(File.ReadAllLines(Path.Combine(box, "runs")));
+    }
+
+    [Fact]
+    public async Task ALaunchCutOffByARestart_IsWatchedIfItStarted_AndForgottenIfNot()
+    {
+        var before = NewManager();
+        var started = InComputer(before, "x", 60, "box6-" + steward, out string host);
+        var never = InComputer(before, "x", 60, "box7-" + steward, out _);
+        before.Launching(started);
+        before.Launching(never);
+        before.Dispose();
+        ComputerBackgroundJobs.End("box6-" + steward, started.JobID);
+        ComputerBackgroundJobs.End("box7-" + steward, never.JobID);
+        Directory.CreateDirectory(host);
+        await File.WriteAllTextAsync(Path.Combine(host, "beat"), DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString());
+
+        var next = NewManager();
+        next.LaunchTakesAtMost = TimeSpan.Zero;
+        next.Resume();
+        await UntilAsync(() => next.List(steward, "commander") is [var only] && only.JobID == started.JobID && !only.Starting, "the two were not told apart");
+        Assert.True(ComputerBackgroundJobs.IsRunning("box6-" + steward));
+        Assert.False(ComputerBackgroundJobs.IsRunning("box7-" + steward));
+        await File.WriteAllTextAsync(Path.Combine(host, "exit"), "0");
+        Assert.StartsWith("finished with exit code 0", (await ToldAsync()).Ending);
+        Assert.Empty(told);
+    }
+
+    [WindowsFact]
+    public async Task ALinkInTheJobsFolder_EndsTheJobInsteadOfHoldingItForEver()
+    {
+        var jobs = NewManager();
+        string container = "box8-" + steward, elsewhere = Directory.CreateDirectory(Path.Combine(folder, "elsewhere")).FullName;
+        await File.WriteAllTextAsync(Path.Combine(elsewhere, "secret.txt"), "SECRET");
+        foreach (bool whole in new[] { true, false })
+        {
+            var job = InComputer(jobs, "x", 3600, container, out string host);
+            if (whole) Directory.CreateDirectory(Path.GetDirectoryName(host)!);
+            else { Directory.CreateDirectory(host); await File.WriteAllTextAsync(Path.Combine(host, "beat"), "1"); }
+            using (var link = Process.Start(new ProcessStartInfo("cmd.exe", $"/c mklink /J \"{(whole ? host : Path.Combine(host, "exit"))}\" \"{elsewhere}\"") { CreateNoWindow = true, UseShellExecute = false })!)
+                await link.WaitForExitAsync();
+            try
+            {
+                jobs.StartedInComputer(job);
+                var (ending, report, _) = await ToldAsync();
+                Assert.Contains("can no longer be followed", ending);
+                Assert.Contains("is a link", ending);
+                Assert.DoesNotContain("SECRET", report);
+                Assert.False(ComputerBackgroundJobs.IsRunning(container));
+            }
+            finally { Directory.Delete(whole ? host : Path.Combine(host, "exit")); }
+        }
+    }
+
+    [Fact]
+    public async Task TheEndOfAVeryLongOutput_IsInTheReport()
+    {
+        var jobs = NewManager();
+        var job = InComputer(jobs, "x", 3600, "box9-" + steward, out string host);
+        Directory.CreateDirectory(host);
+        await File.WriteAllTextAsync(Path.Combine(host, "output.log"), "FIRST LINE\n" + new string('.', (int)(2.5 * StewardBackgroundJobs.MaxOutputBytes)) + "\nLAST LINE");
+        await File.WriteAllTextAsync(Path.Combine(host, "exit"), "1");
+        jobs.StartedInComputer(job);
+        string report = (await ToldAsync()).Report;
+        Assert.Contains("FIRST LINE", report);
+        Assert.Contains("LAST LINE", report);
+    }
+
     private StewardCommanderTools Tools(StewardBackgroundJobs jobs)
     {
         tools.BackgroundJobs = jobs;
