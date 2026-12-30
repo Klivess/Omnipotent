@@ -18,6 +18,7 @@ namespace Omnipotent.Services.KliveTechHub
             parent = parentService;
         }
 
+        /// <summary>Every address except the hub's own, which the service registers before these.</summary>
         public async Task RegisterRoutes()
         {
             await parent.CreateAPIRoute(
@@ -131,7 +132,6 @@ namespace Omnipotent.Services.KliveTechHub
                 HttpMethod.Post,
                 KliveTechPerms.StreamablesControl);
 
-            await parent.RegisterRelayRouteAsync();
             await parent.RegisterStreamableLiveRouteAsync();
         }
 
