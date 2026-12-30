@@ -174,7 +174,7 @@ namespace Omnipotent.Services.OmniTrader.Api
             await Get("/terminal/breadth", OmniTraderPerms.TerminalRead, async req =>
             {
                 Live();
-                await Json(req, await Hub.GetBreadthAsync(req.userParameters.Get("universe") ?? "sp500"));
+                await Json(req, await Hub.GetBreadthAsync(WithDefault(req.userParameters.Get("universe"), "sp500")));
             });
 
             await Get("/terminal/news", OmniTraderPerms.TerminalRead, async req =>
@@ -413,7 +413,7 @@ namespace Omnipotent.Services.OmniTrader.Api
             await Get("/terminal/movers", OmniTraderPerms.TerminalRead, async req =>
             {
                 Live();
-                string screen = req.userParameters.Get("screen") ?? "day_gainers";
+                string screen = WithDefault(req.userParameters.Get("screen"), "day_gainers");
                 int count = ParseInt(req.userParameters.Get("count"), 25, 5, 100);
                 await JsonOrNotFound(req, await Hub.GetMoversAsync(screen, count));
             });
@@ -421,7 +421,7 @@ namespace Omnipotent.Services.OmniTrader.Api
             await Get("/terminal/trending", OmniTraderPerms.TerminalRead, async req =>
             {
                 Live();
-                var symbols = await Hub.GetTrendingAsync(req.userParameters.Get("region") ?? "US") ?? new();
+                var symbols = await Hub.GetTrendingAsync(WithDefault(req.userParameters.Get("region"), "US")) ?? new();
                 var quotes = symbols.Count == 0 ? new() : await Hub.GetQuotesAsync(symbols);
                 await Json(req, new { Symbols = symbols, Quotes = quotes });
             });
@@ -470,14 +470,14 @@ namespace Omnipotent.Services.OmniTrader.Api
             await Get("/terminal/crypto/dvol", OmniTraderPerms.TerminalRead, async req =>
             {
                 Live();
-                string currency = (req.userParameters.Get("currency") ?? "BTC").ToUpperInvariant();
+                string currency = WithDefault(req.userParameters.Get("currency"), "BTC").ToUpperInvariant();
                 await Json(req, await Hub.GetDvolAsync(currency, ParseInt(req.userParameters.Get("days"), 365, 7, 2000)) ?? new());
             });
 
             await Get("/terminal/crypto/options", OmniTraderPerms.TerminalRead, async req =>
             {
                 Live();
-                await JsonOrNotFound(req, await Hub.GetCryptoOptionSurfaceAsync((req.userParameters.Get("currency") ?? "BTC").ToUpperInvariant()));
+                await JsonOrNotFound(req, await Hub.GetCryptoOptionSurfaceAsync(WithDefault(req.userParameters.Get("currency"), "BTC").ToUpperInvariant()));
             });
 
             await Get("/terminal/crypto/orderbook", OmniTraderPerms.TerminalRead, async req =>
@@ -588,6 +588,11 @@ namespace Omnipotent.Services.OmniTrader.Api
             => string.IsNullOrWhiteSpace(raw) ? null
              : long.TryParse(raw, out var unix) && unix > 100_000_000 ? DateTimeOffset.FromUnixTimeSeconds(unix).UtcDateTime
              : DateTime.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var dt) ? dt : null;
+
+        /// <summary>A blank query value is an absent one: '?currency=' answers "", not null, so
+        /// `raw ?? "BTC"` kept "" and the default was only ever honoured for a missing parameter.</summary>
+        internal static string WithDefault(string? raw, string fallback)
+            => string.IsNullOrWhiteSpace(raw) ? fallback : raw.Trim();
 
         private static int ParseInt(string? raw, int fallback, int min, int max)
             => int.TryParse(raw, out var v) ? Math.Clamp(v, min, max) : fallback;
