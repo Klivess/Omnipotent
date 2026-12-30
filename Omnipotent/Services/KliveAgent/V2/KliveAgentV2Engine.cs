@@ -48,20 +48,22 @@ internal sealed class KliveAgentV2Engine
         private readonly string sessionId;
         private readonly List<HFWrapper.HFTool> offered;
         private readonly bool background;
+        private readonly string? fixedThinking;
         private readonly Action<KliveLLM.KliveLLM.KliveLLMResponse>? onResponse;
 
-        public SessionModel(KliveLLM.KliveLLM llm, string sessionId, List<HFWrapper.HFTool> offered, bool background, Action<KliveLLM.KliveLLM.KliveLLMResponse>? onResponse = null)
+        public SessionModel(KliveLLM.KliveLLM llm, string sessionId, List<HFWrapper.HFTool> offered, bool background, string? fixedThinking, Action<KliveLLM.KliveLLM.KliveLLMResponse>? onResponse = null)
         {
             this.llm = llm;
             this.sessionId = sessionId;
             this.offered = offered;
             this.background = background;
+            this.fixedThinking = fixedThinking;
             this.onResponse = onResponse;
         }
 
         public async Task<V2ModelTurn> NextAsync(CancellationToken cancellationToken)
         {
-            var response = await QueryWithRetryAsync(llm, sessionId, offered, background, cancellationToken);
+            var response = await QueryWithRetryAsync(llm, sessionId, offered, background, fixedThinking, cancellationToken);
             if (response is { Success: true })
                 try { onResponse?.Invoke(response); } catch { /* the cache journal never stops a run */ }
             if (response == null || !response.Success)
@@ -90,6 +92,9 @@ internal sealed class KliveAgentV2Engine
     {
         var started = Stopwatch.StartNew();
         var budgets = await LoadBudgetsAsync();
+        string? fixedThinking = null;
+        try { fixedThinking = await KliveAgentRunSettings.ReadFixedThinkingAsync(agent); }
+        catch (Exception ex) { await agent.ServiceLogError(ex, "[KliveAgent] The thinking level could not be read; the usual one is used."); }
         var llm = agent.GetActiveServices().OfType<KliveLLM.KliveLLM>().FirstOrDefault();
         if (llm == null)
             return new AgentChatResponse
@@ -216,7 +221,7 @@ internal sealed class KliveAgentV2Engine
             else llm.AppendUserMessageToToolSession(sessionId, firstTurn);
             state = await V2Loop.RunAsync(new V2LoopContext
             {
-                Model = new SessionModel(llm, sessionId, offered, background,
+                Model = new SessionModel(llm, sessionId, offered, background, fixedThinking,
                     response => agent.PromptCache.Record(conversation.ConversationId, ++modelCalls, response)),
                 RunTool = RunTool,
                 StartsWithOutsideContent = startsOutside,
@@ -346,7 +351,7 @@ internal sealed class KliveAgentV2Engine
         }
     }
 
-    private static async Task<KliveLLM.KliveLLM.KliveLLMResponse?> QueryWithRetryAsync(KliveLLM.KliveLLM llm, string sessionId, List<HFWrapper.HFTool> offered, bool background, CancellationToken cancellationToken)
+    private static async Task<KliveLLM.KliveLLM.KliveLLMResponse?> QueryWithRetryAsync(KliveLLM.KliveLLM llm, string sessionId, List<HFWrapper.HFTool> offered, bool background, string? fixedThinking, CancellationToken cancellationToken)
     {
         KliveLLM.KliveLLM.KliveLLMResponse? last = null;
         for (int attempt = 1; attempt <= 4; attempt++)
@@ -357,7 +362,7 @@ internal sealed class KliveAgentV2Engine
                     cancellationToken: cancellationToken, thinkingOverride: "medium",
                     compactAboveTokensOverride: 0, compactProtectPrefixMessages: 1,
                     workClass: background ? AIRouterWorkClass.Agent : AIRouterWorkClass.Interactive,
-                    caller: LlmConsumerCatalog.Callers.KliveAgentChat);
+                    caller: LlmConsumerCatalog.Callers.KliveAgentChat, fixedThinking: fixedThinking);
                 if (last.Success) return last;
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)

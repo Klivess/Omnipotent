@@ -2663,11 +2663,14 @@ namespace Omnipotent.Services.KliveAgent
                 // toward MEDIUM/HIGH only when the task shows it's hard: recent script errors, broken-output
                 // no-ops, or a long-running loop. KliveLLM clamps this request to the user's configured
                 // ThinkingType, so it never exceeds what they allow and collapses to a no-op at a fixed level.
+                // A level picked in KliveAgent_ThinkingLevel replaces all of that: every step, exactly that level.
+                string? fixedThinking = talkProfile ? null : settings.FixedThinking;
                 string DetermineThinkingLevel(int iter)
                 {
                     // Spoken turns think at one fixed level: escalating mid-conversation would add seconds
                     // of silent reasoning exactly when Klives is waiting to hear something.
                     if (talkProfile) return talkAtStart!.ThinkingLevel;
+                    if (fixedThinking != null) return fixedThinking;
                     return ThinkingLevelFor(iter, consecutiveErrorIters, consecutiveNoOpResponses, stuckForceFinal,
                         bySteps: settings.ThinkingEscalation != KliveAgentRunSettings.ThinkingByErrors);
                 }
@@ -2910,7 +2913,8 @@ namespace Omnipotent.Services.KliveAgent
                                         // The first message after the system prompt is the task. Without this, the
                                         // first compaction (70K tokens) cut it to 240 characters and the second
                                         // dropped it: a long run forgot what it had been asked to deliver.
-                                        compactProtectPrefixMessages: 1);
+                                        compactProtectPrefixMessages: 1,
+                                        fixedThinking: fixedThinking);
                                 }
                                 else
                                 {
@@ -2918,7 +2922,7 @@ namespace Omnipotent.Services.KliveAgent
                                     // system role message once — not re-injected into every user turn.
                                     llmResponse = await llm.QueryLLM(currentPrompt, llmSessionId,
                                         systemPrompt: firstIterationSystemPrompt, cancellationToken: cancellationToken, onToken: streamTokens ? measuredTokenSink : null, thinkingOverride: thinkingForThisCall,
-                                        honourThinkingOnAIRouter: true);
+                                        honourThinkingOnAIRouter: true, fixedThinking: fixedThinking);
                                     firstIterationSystemPrompt = null; // don't resend
                                 }
                             }

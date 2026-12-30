@@ -1,3 +1,5 @@
+using Omnipotent.Services.KliveLLM;
+
 namespace Omnipotent.Services.KliveAgent;
 
 /// <summary>
@@ -63,6 +65,17 @@ internal sealed record KliveAgentRunSettings(
     /// </summary>
     public string ThinkingEscalation { get; init; } = ThinkingBySteps;
 
+    internal const string ThinkingSetting = "KliveAgent_ThinkingLevel";
+
+    /// <summary>
+    /// The level every step of a run thinks at (off, low, medium, high) when one is picked, whatever goes wrong in it.
+    /// Null for "Auto": the level rises with the run, as <see cref="ThinkingEscalation"/> says. Spoken runs keep
+    /// KliveAgent_TalkThinking.
+    /// </summary>
+    public string? FixedThinking { get; init; }
+
+    internal static Task<string?> ReadFixedThinkingAsync(KliveAgent agent) => ThinkingChoice.ReadAsync(agent, ThinkingSetting);
+
     /// <summary>Settings that used to choose KliveAgent's chat models. KliveLLM alone chooses now (its KliveAgent
     /// lanes, then its default), so a value still stored from before is deleted: it would sit on the settings
     /// page and do nothing.</summary>
@@ -106,12 +119,13 @@ internal sealed record KliveAgentRunSettings(
         var keepSession = agent.GetIntOmniSetting("KliveAgent_KeepScriptSessionMinutes", 20);
         var toolDeadline = agent.GetIntOmniSetting("KliveAgent_NativeToolDeadlineSeconds", 600);
         var thinking = agent.GetDropdownOmniSetting("KliveAgent_ThinkingEscalationMode", ThinkingBySteps, ThinkingEscalationModes);
+        var fixedThinking = ReadFixedThinkingAsync(agent);
         var adaptivePatience = agent.GetBoolOmniSetting("KliveAgent_AdaptiveToolPatience", true);
         var patienceFloor = agent.GetIntOmniSetting("KliveAgent_ToolPatienceFloorSeconds", 20);
         var speedGate = agent.GetBoolOmniSetting("KliveAgent_ToolSpeedGate", true);
         await Task.WhenAll(stream, computer, screenshots, scriptTimeout, tokens, minutes, retries,
             frames, idle, target, vision, compileBudget, autoRepair, keepSession, toolDeadline, thinking,
-            adaptivePatience, patienceFloor, speedGate);
+            fixedThinking, adaptivePatience, patienceFloor, speedGate);
         return new(await stream, await computer, Math.Max(1, await screenshots), Math.Max(1, await scriptTimeout),
             Math.Max(0, await tokens), Math.Max(0, await minutes),
             Math.Clamp(await retries, 0, 20), Math.Max(1, await frames), Math.Clamp(await idle, 30, 1800),
@@ -126,6 +140,7 @@ internal sealed record KliveAgentRunSettings(
             ToolSpeedGate = await speedGate,
             ThinkingEscalation = string.Equals((await thinking)?.Trim(), ThinkingByErrors, StringComparison.OrdinalIgnoreCase)
                 ? ThinkingByErrors : ThinkingBySteps,
+            FixedThinking = await fixedThinking,
         };
     }
 
