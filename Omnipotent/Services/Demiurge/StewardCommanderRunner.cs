@@ -544,7 +544,7 @@ namespace Omnipotent.Services.Demiurge
                 || !runtime.PendingTriggers.Any(t => string.Equals(t.Payload, trigger, StringComparison.Ordinal)));
         }
 
-        private const string RecoveryPrefix = "[watchdog recovery]";
+        private const string RecoveryPrefix = StewardWatchdog.AlarmPrefix;
 
         /// <summary>A message from Klives counts as him waiting this long after he sent it, without the time in which
         /// nothing could start (see <see cref="WaitedFor"/>). An older one waits its turn, like the hundreds left in
@@ -651,6 +651,7 @@ namespace Omnipotent.Services.Demiurge
             int passiveProseTrips = 0;
             int emptyResponses = 0;
             bool endedAtWorkSlice = false;
+            var handover = new StewardHandoverNote();
             int productiveActions = 0;
             int dispatchedToolCalls = 0;
             int toolCalls = 0, modelTurns = 0;
@@ -898,6 +899,7 @@ namespace Omnipotent.Services.Demiurge
                         while (aq.TryDequeue(out var report))
                             llm.AppendUserMessageToToolSession(sessionId,
                                 (report.StartsWith("[approval]", StringComparison.Ordinal) || report.StartsWith("[watchdog]", StringComparison.Ordinal)
+                                    || report.StartsWith("[computer", StringComparison.Ordinal)
                                     ? "SYSTEM NOTICE" : "MESSAGE FROM A SUB-AGENT") + $" (mid-wake — take this into account now): {report}");
 
                     var budgetLease = await parent.Budget.TryAcquireLlmTurnAsync(stewardID, cts.Token);
@@ -936,9 +938,9 @@ namespace Omnipotent.Services.Demiurge
                                 maxTokensOverride: maxOutputTokens,
                                 cancellationToken: cts.Token,
                                 onToken: activitySink,
-                                compactAboveTokensOverride: contextPolicy?.CompactionTriggerTokens ?? 0,
-                                contextWindowTokensOverride: contextPolicy?.ContextWindowTokens,
-                                enableOpenRouterContextCompression: contextPolicy != null,
+                                compactAboveTokensOverride: contextPolicy?.OnOpenRouter?.CompactionTriggerTokens ?? 0,
+                                contextWindowTokensOverride: contextPolicy?.OnOpenRouter?.ContextWindowTokens,
+                                enableOpenRouterContextCompression: contextPolicy?.OnOpenRouter != null,
                                 compactProtectPrefixMessages: protectedBriefMessages,
                                 workClass: turnClass);
                                 if (!response.Success)
@@ -973,6 +975,8 @@ namespace Omnipotent.Services.Demiurge
                             start.Finish(true, restStage: "model");
                         }
                         finalModel = model = resp.Model ?? model;
+                        Demiurge.KeepRequestsSendable(llm, sessionId, resp.RequestBytes);
+                        handover.Hear(resp.Response);
 
                     // Meter this round's spend against the budget. OpenRouter reports the ACTUAL cost in
                     // the response usage object (resp.CostUsd) — authoritative for whatever model is in
@@ -1085,7 +1089,7 @@ namespace Omnipotent.Services.Demiurge
                             {
                                 Kind = "work-slice",
                                 Summary = StewardWorkSliceBoundary.ResumeSummary(sliceBoundary!,
-                                    Array.Empty<string?>(), lastCommittedTool, lastCommittedResult, final),
+                                    Array.Empty<string?>(), lastCommittedTool, lastCommittedResult, final, handover),
                                 RecordedBy = "commander",
                                 ToolName = "resume",
                             });
@@ -1286,7 +1290,7 @@ namespace Omnipotent.Services.Demiurge
                         // the three real attempts it made.
                         //
                         // Saved together with the success itself, if that is new: one write of the state file.
-                        bool inLedger = attemptLedgerEnabled && !StewardAttemptKey.IsDeliberatelyRepeatable(toolName);
+                        bool inLedger = attemptLedgerEnabled && !result.Deferred && !StewardAttemptKey.IsDeliberatelyRepeatable(toolName);
                         var (novel, repeatWarning) = StewardWorkProgress.RecordOutcome(parent.RuntimeState, stewardID, "commander",
                             toolName, argsJson, result, inLedger ? DescribeCall(toolName, argsJson) : null, result.ResultText, wakeID);
                         if (novel) productiveActions++;
@@ -1350,7 +1354,7 @@ namespace Omnipotent.Services.Demiurge
                             Kind = "work-slice",
                             Summary = StewardWorkSliceBoundary.ResumeSummary(sliceBoundary!,
                                 resp.ToolCalls.Select(x => x.function?.name), lastCommittedTool,
-                                lastCommittedResult, resp.Response),
+                                lastCommittedResult, resp.Response, handover),
                             RecordedBy = "commander",
                             ToolName = "resume",
                         });
@@ -1358,6 +1362,8 @@ namespace Omnipotent.Services.Demiurge
                         outcomeText = rollover;
                         break;
                     }
+                    if (handover.Ask(liveContextTokens, sliceTokenBudget) is { } question)
+                        llm.AppendUserMessageToToolSession(sessionId, question);
                 }
                 done: ;
             }
@@ -1398,6 +1404,22 @@ namespace Omnipotent.Services.Demiurge
                     { provider = "OpenRouter", status = 402, code = failure.Code, remainingUsd = ex.Check.RemainingUsd });
                 outcome = StewardEventTypes.WakeDeferred;
                 outcomeText = $"Wake deferred before model dispatch: {ex.Message} Automatic retry after {retryAt:O}.";
+            }
+            catch (RemoteLLMException ex) when (parent.RefusedAsTooLong(ex, liveContextTokens))
+            {
+                // The model holds less than it was thought to. Ended like any full conversation: the work goes straight on.
+                endedAtWorkSlice = true;
+                await parent.ForgetConversationAsync(SessionOf(stewardID));
+                parent.RuntimeState.SetResumeAction(stewardID, new StewardResumeAction
+                {
+                    Kind = "work-slice",
+                    Summary = StewardWorkSliceBoundary.ResumeSummary("the model refused the conversation as too long",
+                        Array.Empty<string?>(), lastCommittedTool, lastCommittedResult, null, handover),
+                    RecordedBy = "commander",
+                    ToolName = "resume",
+                });
+                outcomeText = "WORK_SLICE_ROLLOVER: the model refused the conversation as too long. Every result so far was committed.";
+                parent.EventLog.Append(WakeEvt(stewardID, wakeID, StewardEventTypes.Status, "system", outcomeText));
             }
             catch (RemoteLLMException ex)
             {
@@ -1645,6 +1667,7 @@ namespace Omnipotent.Services.Demiurge
                     {
                         rollsStraightOn = !deferredBeforeModel && DrainPendingTriggers(stewardID, wakeID);
                         if (!rollsStraightOn && continueAfterSlice) rollsStraightOn = ContinueProductiveWork(stewardID);
+                        if (!rollsStraightOn) parent.ComputerTurnEnded(stewardID, "commander");
                     }
                 }
                 catch (Exception ex) { LogCleanupFailure(stewardID, wakeID, "start the follow-up wake", ex); }
@@ -1808,7 +1831,8 @@ namespace Omnipotent.Services.Demiurge
                         missed.Add(KlivesMessagePrefix + steer.Text);
                         klivesPayloads.Add(KlivesMessagePrefix + steer.Text);
                     }
-                if (leftoverAgentMessages != null) missed.AddRange(leftoverAgentMessages);
+                if (leftoverAgentMessages != null)
+                    missed.AddRange(leftoverAgentMessages.Where(m => !m.StartsWith(ComputerNotePrefix, StringComparison.Ordinal)));
                 // RuntimeState is the durable wake inbox. Earlier versions wrote here when a
                 // wake was busy, but only drained the in-memory queues above; after a restart
                 // every such trigger was stranded forever. Fold all applicable persisted work
@@ -1877,6 +1901,20 @@ namespace Omnipotent.Services.Demiurge
                 return true;
             }
         }
+
+        /// <summary>Puts a word about its computer into the Commander's running wake. False when none runs. It is about
+        /// this wake only: one that ends without having read it is not followed by another because of it.</summary>
+        public bool TellRunningWake(string stewardID, string text)
+        {
+            lock (WakeGate(stewardID))
+            {
+                if (string.IsNullOrWhiteSpace(parent.Digests.GetDigest(stewardID).ActiveWakeID)) return false;
+                agentSteerQueue.GetOrAdd(stewardID, _ => new ConcurrentQueue<string>()).Enqueue(ComputerNotePrefix + text);
+                return true;
+            }
+        }
+
+        internal const string ComputerNotePrefix = "[computer] ";
 
         /// <summary>
         /// Hands the Commander a system notice it must not miss: into the running wake at its next turn, as a new
@@ -2087,7 +2125,9 @@ namespace Omnipotent.Services.Demiurge
                 },
                 Durable = kind != StewardWakeTriggerKind.Keepalive,
                 DiscardWhenInapplicable = kind == StewardWakeTriggerKind.Keepalive,
-                CoalescingKey = kind == StewardWakeTriggerKind.Keepalive ? "keepalive" : null,
+                // Several alarms in a row are one: each says how things stand now.
+                CoalescingKey = kind == StewardWakeTriggerKind.Keepalive ? "keepalive"
+                    : text.StartsWith(RecoveryPrefix, StringComparison.Ordinal) ? "watchdog" : null,
                 AllowedDispositions = new List<StewardExecutionDisposition>
                 {
                     StewardExecutionDisposition.Running,

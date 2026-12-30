@@ -12,7 +12,7 @@ namespace Omnipotent.Services.Demiurge.Containers
     /// operations surface a clear error while non-desktop preparation can continue.
     /// </summary>
     [SupportedOSPlatform("windows")]
-    public class ContainerDesktopManager
+    public partial class ContainerDesktopManager
     {
         private readonly ContainerRegistry registry;
         private readonly ContainerOrchestrator orchestrator;
@@ -37,6 +37,8 @@ namespace Omnipotent.Services.Demiurge.Containers
         // Klives watching or driving a desktop from the website counts as use.
         private readonly ConcurrentDictionary<string, DateTime> lastViewedUtc = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, ComputerScreen> screens = new(StringComparer.Ordinal);
+        // Which agent has which computer, and who waits for one.
+        private readonly ComputerSlots slots;
         private readonly LastPictures pictures;
         private int takingPictures;
         private readonly string vncHost;
@@ -82,6 +84,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         {
             this.log = log ?? (_ => { });
             this.vncHost = vncHost;
+            slots = new ComputerSlots(DateTime.UtcNow);
             registry = new ContainerRegistry(log);
             pictures = new LastPictures(OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeScreensDirectory), this.log);
             orchestrator = new ContainerOrchestrator(registry, log, imageForSteward, dockerUri, vncHost);
@@ -105,9 +108,10 @@ namespace Omnipotent.Services.Demiurge.Containers
 
         /// <summary>Test seam: a manager over a given registry and orchestrator.</summary>
         internal ContainerDesktopManager(ContainerRegistry registry, ContainerOrchestrator orchestrator, IDockerHost? host = null,
-            string? picturesDirectory = null)
+            string? picturesDirectory = null, ComputerSlots.Times? times = null, Action<string>? log = null)
         {
-            log = _ => { };
+            this.log = log ??= _ => { };
+            slots = new ComputerSlots(DateTime.UtcNow, times);
             pictures = new LastPictures(picturesDirectory, log);
             vncHost = "127.0.0.1";
             this.registry = registry;
@@ -197,6 +201,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             Part("Docker's memory");
             var all = registry.All();
             var live = all.Where(r => !r.Lost).ToList();
+            var turns = slots.Snapshot(DateTime.UtcNow);
             Part("the list of computers");
             if (parts.Count > 0) log($"Computer host health was slow: {string.Join(", ", parts)}.");
             return new
@@ -218,6 +223,10 @@ namespace Omnipotent.Services.Demiurge.Containers
                     running = live.Count(r => !r.Suspended),
                     stopped = live.Count(r => r.Suspended),
                     idleSuspendMinutes = IdleSuspendAfter.TotalMinutes,
+                    turnMinutes = slots.Lengths.TurnLength.TotalMinutes,
+                    held = turns.Held.Select(h => new { h.ContainerID, h.Since, h.EndsAt }).ToArray(),
+                    line = turns.Line.Select(w => new { w.StewardID, w.AgentID, w.Since }).ToArray(),
+                    sharing = Usage?.Days(7),
                 },
                 computers = all.Select(r => new
                 {
@@ -284,6 +293,7 @@ namespace Omnipotent.Services.Demiurge.Containers
 
         private async Task<long> GetDaemonMemoryTotalAsync(CancellationToken ct)
         {
+            if (MemoryForSlots is { } fixedAmount) return fixedAmount;
             long cached = Interlocked.Read(ref daemonMemoryTotalBytes);
             if (cached > 0 && DateTime.UtcNow - daemonMemorySampledUtc < TimeSpan.FromMinutes(10)) return cached;
             long total = await orchestrator.GetDaemonMemoryTotalAsync(ct);
@@ -480,7 +490,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             var now = DateTime.UtcNow;
             foreach (var record in registry.All().Where(r => DesktopCapacityPolicy.IsIdle(r, now, IdleSuspendAfter)).ToList())
             {
-                if (IsPinned(record)) continue;
+                if (IsPinned(record) || slots.IsHeld(record.ContainerID, now) || HasBackgroundWork?.Invoke(record.ContainerID) == true) continue;
                 double? cpu = await orchestrator.SampleCpuPercentAsync(record.ContainerID, ct);
                 if (cpu == null || cpu >= DesktopCapacityPolicy.BusyCpuPercent) continue; // working, or unknown
                 try
@@ -605,87 +615,20 @@ namespace Omnipotent.Services.Demiurge.Containers
             if (!string.IsNullOrEmpty(containerID)) lastViewedUtc[containerID] = DateTime.UtcNow;
         }
 
-        private bool IsPinned(DesktopContainerRecord record)
+        private bool IsPinned(DesktopContainerRecord record) => IsInAction(record) || KlivesWatches(record);
+
+        private bool KlivesWatches(DesktopContainerRecord record) =>
+            lastViewedUtc.TryGetValue(record.ContainerID, out var viewed) && DateTime.UtcNow - viewed < TimeSpan.FromMinutes(5);
+
+        /// <summary>Something is being done on it at this very moment, by an agent or by Klives.</summary>
+        private bool IsInAction(DesktopContainerRecord record)
         {
             if (actionGates.TryGetValue(record.ContainerID, out var gate) && gate.CurrentCount == 0) return true;
-            if (inputLock.CurrentHolder(record.ContainerID) != null) return true;
-            if (lastViewedUtc.TryGetValue(record.ContainerID, out var viewed) && DateTime.UtcNow - viewed < TimeSpan.FromMinutes(5)) return true;
-            string ownerKey = $"{record.StewardID}/{record.AgentID ?? "shared"}";
-            return provisioningGates.TryGetValue(ownerKey, out var provisioning) && provisioning.CurrentCount == 0;
+            if (inputLock.CurrentHolder(record.ContainerID) != null || DesktopTurns.KlivesControls(record.ContainerID)) return true;
+            return provisioningGates.TryGetValue(OwnerKey(record), out var provisioning) && provisioning.CurrentCount == 0;
         }
 
-        /// <summary>
-        /// Makes room for one more running desktop, stopping least-recently-used idle desktops if the
-        /// fleet's memory ceilings would otherwise exceed Docker's VM. Throws
-        /// <see cref="DesktopCapacityException"/> rather than overcommit: starting anyway is what
-        /// turned a busy host into an unreachable daemon for every Steward. Caller holds
-        /// <see cref="admissionGate"/>.
-        /// </summary>
-        private async Task AdmitLockedAsync(string? requesterContainerID, CancellationToken ct)
-        {
-            long memory = await GetDaemonMemoryTotalAsync(ct);
-            // A daemon that answers but cannot report its size right now is not evidence the fleet
-            // is full; evicting on missing data would stop every other desktop.
-            if (memory <= 0) return;
-            int slots = DesktopCapacityPolicy.MaxRunningDesktops(memory);
-            var busy = new HashSet<string>(StringComparer.Ordinal);
-            for (int round = 0; round < 4; round++)
-            {
-                var evictions = DesktopCapacityPolicy.ChooseEvictions(registry.All(), slots, requesterContainerID,
-                    DateTime.UtcNow, r => busy.Contains(r.ContainerID) || IsPinned(r));
-                if (evictions == null) break;
-                if (evictions.Count == 0) return;
-                bool allStopped = true;
-                foreach (var victim in evictions)
-                {
-                    double? cpu = await orchestrator.SampleCpuPercentAsync(victim.ContainerID, ct);
-                    if (cpu == null || cpu >= DesktopCapacityPolicy.BusyCpuPercent
-                        || !await TrySuspendForEvictionAsync(victim, ct))
-                    {
-                        busy.Add(victim.ContainerID);
-                        allStopped = false;
-                        continue;
-                    }
-                    log($"Desktop {Short(victim.ContainerID)} ({victim.StewardID}/{victim.AgentID ?? "shared"}) stopped to make room — {slots} desktop slot(s) on a {memory / (1024.0 * 1024 * 1024):0.#} GB Docker VM.");
-                }
-                if (allStopped) return;
-            }
-
-            var holders = registry.All().Where(r => !r.Lost && !r.Suspended && r.ContainerID != requesterContainerID)
-                .Select(r => $"{r.StewardID[..Math.Min(8, r.StewardID.Length)]}/{r.AgentID ?? "shared"}").ToList();
-            throw new DesktopCapacityException(
-                $"All {slots} computer slot(s) on this host are in active use ({string.Join(", ", holders)}). " +
-                "Your computer was not started, so the host stays stable for everyone; its files and apps are intact. " +
-                $"Retry in a few minutes — idle computers are stopped automatically after {IdleSuspendAfter.TotalMinutes:0} minutes. " +
-                "Meanwhile continue with non-desktop work.");
-        }
-
-        private async Task<bool> TrySuspendForEvictionAsync(DesktopContainerRecord record, CancellationToken ct)
-        {
-            string ownerKey = $"{record.StewardID}/{record.AgentID ?? "shared"}";
-            var provisionGate = provisioningGates.GetOrAdd(ownerKey, _ => new SemaphoreSlim(1, 1));
-            if (!await provisionGate.WaitAsync(0, ct)) return false; // never wait on another owner: no lock cycles
-            try
-            {
-                var actionGate = actionGates.GetOrAdd(record.ContainerID, _ => new SemaphoreSlim(1, 1));
-                if (!await actionGate.WaitAsync(0, ct)) return false;
-                try
-                {
-                    if (record.Suspended) return true;
-                    await orchestrator.SuspendContainerAsync(record, ct);
-                    if (transports.TryRemove(record.ContainerID, out var transport)) transport.Dispose();
-                }
-                finally { actionGate.Release(); }
-            }
-            catch (Exception ex)
-            {
-                log($"Desktop {Short(record.ContainerID)} could not be stopped to make room: {ex.Message}");
-                return false;
-            }
-            finally { provisionGate.Release(); }
-            NotifyDesktopChanged(record, "suspended");
-            return true;
-        }
+        private static string OwnerKey(DesktopContainerRecord record) => $"{record.StewardID}/{record.AgentID ?? "shared"}";
 
         private static string Short(string containerID) => containerID[..Math.Min(12, containerID.Length)];
 
@@ -864,6 +807,8 @@ namespace Omnipotent.Services.Demiurge.Containers
             DesktopReadiness? started;
             try { (record, started) = await EnsureDesktopCoreAsync(steward, agentID, requireVisualReady: true, frameIsEnough: false, ct); }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            // Nothing is wrong with the computer: every one the host can run is in use, and this agent is in line.
+            catch (DesktopCapacityException) { throw; }
             catch (Exception ex)
             {
                 return new DesktopReadiness { Ok = false, Summary = $"Desktop provisioning failed: {ex.Message}" };
@@ -1334,6 +1279,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             CancellationToken ct = default)
         {
             var record = await EnsureDesktopAsync(steward, agentID, requireVisualReady, ct);
+            using var preparing = UseComputer(record, agentID);
             await EnsureHelpersCurrentAsync(record, ct);
             var transport = GetTransport(record);
             bool shared = steward.DesktopAllocation == DesktopAllocationMode.SharedDesktopWithInputLock;
@@ -1355,7 +1301,8 @@ namespace Omnipotent.Services.Demiurge.Containers
                 browserServiceHost: vncHost,
                 desktopWidth: record.Width,
                 desktopHeight: record.Height,
-                pictureTaken: jpeg => pictures.Keep(record.ContainerID, jpeg));
+                pictureTaken: jpeg => pictures.Keep(record.ContainerID, jpeg),
+                beginUse: () => UseComputer(record, agentID));
         }
 
         /// <summary>The control daemon of a desktop, for health pages and repair actions.</summary>
@@ -1668,13 +1615,68 @@ namespace Omnipotent.Services.Demiurge.Containers
             }
         }
 
+        /// <summary>
+        /// The agent's computer, running. With every computer the host can run in use, the call takes a place in
+        /// line and waits a while for its turn; after that it is told where it stands, and the computer is started
+        /// for it when its place comes up.
+        /// </summary>
         /// <returns>The computer and, when it had to be started and its screen is wanted, what watching that
         /// start showed.</returns>
         private async Task<(DesktopContainerRecord Record, DesktopReadiness? Started)> EnsureDesktopCoreAsync(Steward steward, string agentID,
             bool requireVisualReady, bool frameIsEnough, CancellationToken ct)
         {
+            string ownerKey = OwnerKeyFor(steward, agentID);
+            bool first = HasNoTurns(steward.StewardID);
+            DateTime asked = DateTime.UtcNow;
+            IDisposable? place = null;
+            Acquired? got;
+            try
+            {
+                while ((got = await TryAcquireAsync(steward, agentID, requireVisualReady, first, offer: false, ct)) == null)
+                {
+                    if (place == null)
+                    {
+                        place = slots.Ask(ownerKey, steward, agentID, DateTime.UtcNow, first);
+                        KeepLineMoving();
+                    }
+                    if (DateTime.UtcNow - asked >= SlotWait)
+                    {
+                        Usage?.WaitedInVain();
+                        throw new DesktopCapacityException(DescribePlace(ownerKey));
+                    }
+                    await Task.Delay(SlotPoll, ct);
+                }
+                slots.Leave(ownerKey);
+                if (place != null)
+                {
+                    StewardTimingRun.Mark("waiting for a free computer");
+                    Usage?.Waited(DateTime.UtcNow - asked);
+                }
+            }
+            // The place stays with an agent that goes on with other work, and with nobody else.
+            catch (Exception ex) when (ex is not DesktopCapacityException) { slots.Leave(ownerKey); throw; }
+            finally { place?.Dispose(); }
+
+            var record = got.Record;
+            if (got.Created) NotifyDesktopChanged(record, "created");
+            else if (got.Resumed) NotifyDesktopChanged(record, "resumed");
+            if (got.Resumed) WelcomeBack(record);
+
+            // Readiness probing is deliberately outside the provisioning lock: a terminal call
+            // may use the newly started container while a visual caller waits for Xvfb/x11vnc.
+            if (!(got.Created || got.Resumed) || !requireVisualReady) return (record, null);
+            try { return (record, await WatchUntilReadyAsync(record, StartWatch.Starting, frameIsEnough, ct)); }
+            finally { StewardTimingRun.Mark("first screen"); }
+        }
+
+        private sealed record Acquired(DesktopContainerRecord Record, bool Created, bool Resumed);
+
+        /// <summary>One try at getting an agent's computer running: null when there is no room for it now.</summary>
+        /// <param name="offer">It is started for an agent that waits elsewhere, and is kept for it a while.</param>
+        private async Task<Acquired?> TryAcquireAsync(Steward steward, string agentID, bool requireVisualReady, bool first, bool offer, CancellationToken ct)
+        {
             bool sharedAllocation = steward.DesktopAllocation == DesktopAllocationMode.SharedDesktopWithInputLock;
-            string ownerKey = sharedAllocation ? $"{steward.StewardID}/shared" : $"{steward.StewardID}/{agentID}";
+            string ownerKey = OwnerKeyFor(steward, agentID);
             var provisionGate = provisioningGates.GetOrAdd(ownerKey, _ => new SemaphoreSlim(1, 1));
             DesktopContainerRecord record;
             bool created = false;
@@ -1699,6 +1701,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                     if (transports.TryRemove(duplicate.ContainerID, out var duplicateTransport)) duplicateTransport.Dispose();
                     if (actionGates.TryRemove(duplicate.ContainerID, out var duplicateActionGate)) duplicateActionGate.Dispose();
                     await orchestrator.StopContainerAsync(duplicate.ContainerID, ct);
+                    slots.Gone(duplicate.ContainerID);
                 }
 
                 // Image updates apply to new computers. Existing machines own their installed
@@ -1713,7 +1716,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                         try
                         {
                             StewardTimingRun.Mark("waiting for other computers to start", ignoreBelowMs: 20);
-                            await AdmitLockedAsync(record.ContainerID, ct);
+                            if (!await TryMakeRoomLockedAsync(ownerKey, record.ContainerID, first, ct)) return null;
                             StewardTimingRun.Mark("making room");
                             await orchestrator.ResumeContainerAsync(record, ct);
                         }
@@ -1729,7 +1732,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                     try
                     {
                         StewardTimingRun.Mark("waiting for other computers to start", ignoreBelowMs: 20);
-                        await AdmitLockedAsync(null, ct);
+                        if (!await TryMakeRoomLockedAsync(ownerKey, null, first, ct)) return null;
                         StewardTimingRun.Mark("making room");
                         try { record = await orchestrator.CreateDesktopContainerAsync(steward.StewardID, targetAgent, ct: ct); }
                         catch (Exception ex) when (ex is Docker.DotNet.DockerImageNotFoundException
@@ -1744,22 +1747,12 @@ namespace Omnipotent.Services.Demiurge.Containers
                     finally { admissionGate.Release(); }
                     created = true;
                 }
-                if (!created && DateTime.UtcNow - record.LastUsedAt > TimeSpan.FromMinutes(5))
-                {
-                    record.LastUsedAt = DateTime.UtcNow;
-                    registry.Update(record);
-                }
+                if (offer) slots.Offer(record.ContainerID, ownerKey, agentID, DateTime.UtcNow);
+                else slots.Touch(record.ContainerID, ownerKey, agentID, DateTime.UtcNow, first);
+                NoteUse(record);
+                return new Acquired(record, created, resumed);
             }
             finally { provisionGate.Release(); }
-
-            if (created) NotifyDesktopChanged(record, "created");
-            else if (resumed) NotifyDesktopChanged(record, "resumed");
-
-            // Readiness probing is deliberately outside the provisioning lock: a terminal call
-            // may use the newly started container while a visual caller waits for Xvfb/x11vnc.
-            if (!(created || resumed) || !requireVisualReady) return (record, null);
-            try { return (record, await WatchUntilReadyAsync(record, StartWatch.Starting, frameIsEnough, ct)); }
-            finally { StewardTimingRun.Mark("first screen"); }
         }
 
         /// <summary>Callers must never receive a computer whose screen was never seen. The error names the
@@ -1896,11 +1889,42 @@ namespace Omnipotent.Services.Demiurge.Containers
             return await WatchUntilReadyAsync(record, StartWatch.Starting, frameIsEnough: false, ct);
         }
 
+        /// <summary>Wakes a computer that exists. Whoever asks is served before the Stewards in line, and has to ask
+        /// again when nothing came free meanwhile.</summary>
         public async Task ResumeDesktopAsync(string containerID, CancellationToken ct = default)
         {
             var record = registry.All().FirstOrDefault(r => r.ContainerID == containerID && !r.Lost)
                 ?? throw new InvalidOperationException("Computer is missing; resume cannot recreate its filesystem.");
-            string ownerKey = $"{record.StewardID}/{record.AgentID ?? "shared"}";
+            string place = "klives/" + OwnerKey(record);
+            DateTime asked = DateTime.UtcNow;
+            IDisposable? waiting = null;
+            DesktopContainerRecord? awake;
+            try
+            {
+                while ((awake = await TryResumeAsync(record, place, ct)) == null)
+                {
+                    if (waiting == null)
+                    {
+                        waiting = slots.Ask(place, new Steward { StewardID = record.StewardID }, record.AgentID ?? "shared", DateTime.UtcNow, first: true);
+                        KeepLineMoving();
+                    }
+                    if (DateTime.UtcNow - asked >= ResumeWait)
+                        throw new DesktopCapacityException($"All {await SlotCountAsync(ct)} computers this server can run are in use right now, and none came free within a minute. "
+                            + "The agent that has had one longest was asked to finish; try again in about five minutes.");
+                    await Task.Delay(SlotPoll, ct);
+                }
+            }
+            finally { waiting?.Dispose(); slots.Leave(place); }
+            NotifyDesktopChanged(awake, "resumed");
+            WelcomeBack(awake);
+            await ThrowUnlessVisibleAsync(awake, await WatchUntilReadyAsync(awake, StartWatch.Starting, frameIsEnough: true, ct), ct);
+        }
+
+        /// <summary>One try at waking a computer: null when there is no room for it now.</summary>
+        private async Task<DesktopContainerRecord?> TryResumeAsync(DesktopContainerRecord record, string place, CancellationToken ct)
+        {
+            string containerID = record.ContainerID;
+            string ownerKey = OwnerKey(record);
             var provisionGate = provisioningGates.GetOrAdd(ownerKey, _ => new SemaphoreSlim(1, 1));
             await WaitForProvisioningAsync(ownerKey, provisionGate, ct);
             try
@@ -1912,15 +1936,16 @@ namespace Omnipotent.Services.Demiurge.Containers
                 await admissionGate.WaitAsync(ct);
                 try
                 {
-                    if (record.Suspended) await AdmitLockedAsync(record.ContainerID, ct);
+                    if (record.Suspended && !await TryMakeRoomLockedAsync(place, record.ContainerID, first: true, ct)) return null;
                     await orchestrator.ResumeContainerAsync(record, ct);
                 }
                 finally { admissionGate.Release(); }
                 if (transports.TryRemove(record.ContainerID, out var transport)) transport.Dispose();
-                NotifyDesktopChanged(record, "resumed");
+                slots.Touch(record.ContainerID, ownerKey, "klives", DateTime.UtcNow, withoutTurns: true);
+                NoteUse(record);
+                return record;
             }
             finally { provisionGate.Release(); }
-            await ThrowUnlessVisibleAsync(record, await WatchUntilReadyAsync(record, StartWatch.Starting, frameIsEnough: true, ct), ct);
         }
 
         /// <summary>Stops an idle desktop in place. Returns true only when it was actually stopped.</summary>
@@ -1935,13 +1960,13 @@ namespace Omnipotent.Services.Demiurge.Containers
             {
                 // An acquisition since the reaper's snapshot wins over resource cleanup.
                 if (DateTime.UtcNow - record.LastUsedAt < TimeSpan.FromMinutes(5)
+                    || slots.IsHeld(containerID, DateTime.UtcNow)
                     || inputLock.CurrentHolder(containerID) != null) return false;
                 var actionGate = actionGates.GetOrAdd(containerID, _ => new SemaphoreSlim(1, 1));
                 if (!await actionGate.WaitAsync(0, ct)) return false;
                 try
                 {
-                    await orchestrator.SuspendContainerAsync(record, ct);
-                    if (transports.TryRemove(containerID, out var transport)) transport.Dispose();
+                    await PutToSleepAsync(record, "nobody had used it for a while", ct);
                     NotifyDesktopChanged(record, "suspended");
                     return true;
                 }
@@ -1954,6 +1979,9 @@ namespace Omnipotent.Services.Demiurge.Containers
         public async Task DisposeDesktopAsync(string containerID, CancellationToken ct = default)
         {
             var record = registry.All().FirstOrDefault(r => r.ContainerID == containerID);
+            slots.Gone(containerID);
+            notesForAgent.TryRemove(containerID, out _);
+            if (record != null) slots.Leave(OwnerKey(record));
             if (transports.TryRemove(containerID, out var t)) t.Dispose();
             if (actionGates.TryRemove(containerID, out var gate)) gate.Dispose();
             if (record != null)
@@ -2008,7 +2036,8 @@ namespace Omnipotent.Services.Demiurge.Containers
         }
     }
 
-    /// <summary>A desktop was not started because every slot the host can safely run is in use.</summary>
+    /// <summary>A desktop was not started because every slot the host can safely run is in use. Nothing is broken:
+    /// the text says where in line the agent stands.</summary>
     public sealed class DesktopCapacityException : InvalidOperationException
     {
         public DesktopCapacityException(string message) : base(message) { }

@@ -218,6 +218,8 @@ namespace Omnipotent.Services.Demiurge.Containers
         }
 
         private readonly Action<byte[]>? pictureTaken;
+        /// <summary>Marks the computer as in use for as long as one action runs, a terminal command included.</summary>
+        private readonly Func<IDisposable>? beginUse;
 
         public ContainerToolAdapter(VncTransport transport, string containerID, string? agentID,
             SemaphoreSlim actionGate, InputLockCoordinator? inputLock = null,
@@ -227,9 +229,10 @@ namespace Omnipotent.Services.Demiurge.Containers
             Func<string, CancellationToken, Task<string>>? takeBrowserSessionAsync = null,
             int actionSettleMs = 350, int typingDelayMs = 18, TimeSpan? visualGateWait = null,
             int browserServiceHostPort = 0, string browserServiceHost = "127.0.0.1",
-            int desktopWidth = 0, int desktopHeight = 0, Action<byte[]>? pictureTaken = null)
+            int desktopWidth = 0, int desktopHeight = 0, Action<byte[]>? pictureTaken = null, Func<IDisposable>? beginUse = null)
         {
             this.pictureTaken = pictureTaken;
+            this.beginUse = beginUse;
             browserService = new BrowserServiceClient(browserServiceHost, browserServiceHostPort, containerID);
             daemon = new ComputerDaemonClient(browserServiceHost, browserServiceHostPort, containerID);
             fallbackWidth = desktopWidth;
@@ -326,6 +329,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         public async Task<ContainerToolResult> ExecuteAsync(string tool, string? argsJson, CancellationToken ct = default)
         {
             if (!Capabilities.Supports(tool)) return ContainerToolResult.Fail($"Unsupported container computer tool '{tool}'.", ContainerToolFailureKind.Validation);
+            using var use = beginUse?.Invoke();
             argsJson = BrowserRefAliases.ExpandArguments(containerID, argsJson, out string? unknownAlias);
             if (unknownAlias != null)
                 return ContainerToolResult.Fail(

@@ -54,6 +54,10 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>Per-Steward settings — Demiurge's own setting system, not OmniSettings.</summary>
         public StewardSettingsStore Settings { get; private set; } = null!;
         public StewardVault Vault { get; private set; } = null!;
+        private KliveAgent.KliveAgentSecretGuard? secretGuard;
+        /// <summary>Knows every stored password and sensitive setting, to keep them out of what is written down.</summary>
+        private KliveAgent.KliveAgentSecretGuard SecretGuard =>
+            LazyInitializer.EnsureInitialized(ref secretGuard, () => KliveAgent.KliveAgentSecretGuard.ForService(this));
         /// <summary>Append-only structured attribution for every Steward LLM charge.</summary>
         public StewardTokenUsageStore TokenUsage { get; private set; } = null!;
         public StewardBudgetLedger Budget { get; private set; } = null!;
@@ -257,6 +261,7 @@ namespace Omnipotent.Services.Demiurge
                 StewardDirectiveStore.TryExtractDirectiveID(trigger));
             WakeCycle.DescribeKliveAgentContextAsync = DescribeKliveAgentContextAsync;
             WakeCycle.DescribeComputerAsync = DescribeComputerForSeedAsync;
+            WakeCycle.DescribeTimers = (pid, agentID) => UpcomingTimers.Describe(Hooks.List(pid), DateTime.UtcNow, agentID);
             WakeCycle.DescribeAutonomyPolicy = pid => StewardAutonomyPolicy.Describe(Settings.Get(pid));
             // Cross-system knowledge leg for wake seeds (KliveRAG). Excludes the Steward's own log
             // (already covered by the BM25 retrieval leg). Fails soft — no KliveRAG → no block.
@@ -2454,9 +2459,9 @@ namespace Omnipotent.Services.Demiurge
                 var resp = await llm.QueryToolSessionAsync(sid, new List<KliveLLM.HFWrapper.HFTool>(),
                     maxTokensOverride: utilityMaxTokens,
                     cancellationToken: ct,
-                    compactAboveTokensOverride: contextPolicy?.CompactionTriggerTokens,
-                    contextWindowTokensOverride: contextPolicy?.ContextWindowTokens,
-                    enableOpenRouterContextCompression: contextPolicy != null,
+                    compactAboveTokensOverride: contextPolicy?.OnOpenRouter?.CompactionTriggerTokens,
+                    contextWindowTokensOverride: contextPolicy?.OnOpenRouter?.ContextWindowTokens,
+                    enableOpenRouterContextCompression: contextPolicy?.OnOpenRouter != null,
                     // One query on a throwaway session: it can never reuse a prefix, and its prefill
                     // evicts prefixes that could. Stated rather than inferred so it is scheduled into
                     // genuine slack instead of ahead of a conversation that is still warm.
@@ -2524,9 +2529,9 @@ namespace Omnipotent.Services.Demiurge
             var resp = await llm.QueryToolSessionAsync(sessionId, new List<KliveLLM.HFWrapper.HFTool>(),
                 maxTokensOverride: maxTokens,
                 cancellationToken: ct,
-                compactAboveTokensOverride: contextPolicy?.CompactionTriggerTokens,
-                contextWindowTokensOverride: contextPolicy?.ContextWindowTokens,
-                enableOpenRouterContextCompression: contextPolicy != null,
+                compactAboveTokensOverride: contextPolicy?.OnOpenRouter?.CompactionTriggerTokens,
+                contextWindowTokensOverride: contextPolicy?.OnOpenRouter?.ContextWindowTokens,
+                enableOpenRouterContextCompression: contextPolicy?.OnOpenRouter != null,
                 // A council is a burst of related turns whose later rounds can reuse a prefix, so it
                 // earns residency -- but capped, so one council cannot evict the whole agent cohort.
                 workClass: KliveLLM.AIRouterWorkClass.Burst);
@@ -2542,8 +2547,9 @@ namespace Omnipotent.Services.Demiurge
         }
 
         /// <summary>
-        /// Resolves the dynamic OpenRouter window of the model a lane is routed to. Non-OpenRouter providers return
-        /// null and retain their existing caller-defined context behavior.
+        /// The window of the model a lane is routed to, whichever router serves it. Until the context limit went to a
+        /// million, models outside OpenRouter were trusted to hold whatever the limit said, which 180,000 tokens
+        /// nearly always was.
         /// </summary>
         internal async Task<StewardContextWindowPolicy?> ResolveContextPolicyAsync(
             KliveLLM.KliveLLM llm,
@@ -2552,19 +2558,107 @@ namespace Omnipotent.Services.Demiurge
             int configuredWorkSliceTokenBudget,
             CancellationToken ct)
         {
-            if (!await llm.IsOpenRouterActiveAsync(lane)) return null;
+            var (_, model) = await llm.ServedByAsync(lane, null, ct);
+            if (!await llm.IsOpenRouterActiveAsync(lane))
+            {
+                // Nobody has said how much some models hold. A guess would cut them down to 32,000 tokens; the limit they
+                // lived with until now is the better one, until the model refuses something.
+                int window = UnknownModelWindow, maxOutput = requestedMaxOutputTokens;
+                string served = model;
+                try
+                {
+                    var known = await llm.GetActiveModelContextAsync(ct: ct, caller: lane);
+                    (served, maxOutput) = (known.Model, Math.Max(known.MaxOutputTokens, requestedMaxOutputTokens));
+                    if (known.Source != "default") window = known.ContextWindowTokens;
+                }
+                // Not knowing a model's size is no reason for a wake to fail.
+                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                {
+                    if (contextUnknown.TryAdd(model, ex.Message)) ServiceLog($"Demiurge: the context window of {model} could not be read, so {window:N0} tokens are assumed: {ex.Message}");
+                }
+                return DemiurgeContextBudget.CreateContextWindowPolicy(
+                    ContextLimits(model, WithinRefused(model, WithinRefused(served, window)), maxOutput),
+                    requestedMaxOutputTokens, configuredWorkSliceTokenBudget) with { OpenRouter = false };
+            }
 
             // ServiceMain normally initializes this before any runner can wake. Keep a fail-safe
             // construction path for recovery/test-created service instances.
             ProviderContexts ??= new OpenRouterContextWindowResolver(
                 () => GetStringOmniSettingNullable("OpenRouterLLMToken"),
                 msg => ServiceLog(msg));
-            var (_, model) = await llm.ServedByAsync(lane, null, ct);
             var limits = await ProviderContexts.ResolveAsync(new[] { model }, ct);
             return DemiurgeContextBudget.CreateContextWindowPolicy(
-                limits,
+                limits with { ContextWindowTokens = WithinRefused(model, limits.ContextWindowTokens) },
                 requestedMaxOutputTokens,
                 configuredWorkSliceTokenBudget);
+        }
+
+        /// <summary>How long a conversation can get at most on the model a Steward runs on now, whatever its setting says; null
+        /// when that cannot be told quickly. For the settings page, which would otherwise promise a limit nobody reaches.</summary>
+        internal async Task<int?> ContextCeilingAsync(string? stewardID)
+        {
+            try
+            {
+                using var quick = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                var services = await GetServicesByType<KliveLLM.KliveLLM>();
+                if (services is not { Length: > 0 }) return null;
+                var lane = KliveLLM.LlmConsumerCatalog.Callers.DemiurgeCommander;
+                var policy = await ResolveContextPolicyAsync((KliveLLM.KliveLLM)services[0], stewardID == null ? lane : lane.For(stewardID),
+                    StewardSettings.Defaults.CommanderMaxOutputTokens, int.MaxValue, quick.Token).WaitAsync(quick.Token);
+                return policy?.WorkSliceTokenBudget;
+            }
+            catch (Exception) { return null; }
+        }
+
+        /// <summary>The next wake starts a new conversation, from the full brief.</summary>
+        internal async Task ForgetConversationAsync(string sessionId)
+        {
+            var services = await GetServicesByType<KliveLLM.KliveLLM>();
+            if (services is { Length: > 0 }) ((KliveLLM.KliveLLM)services[0]).ResetSession(sessionId);
+        }
+
+        /// <summary>
+        /// Screenshots stay in a conversation so its beginning can be served from the cache, and add up to megabytes:
+        /// AIRouter turned away one of 4.9 MB and took one of 3.9 MB. Before that the oldest go, all but the newest
+        /// few at once, so the beginning changes seldom. What an agent may look at is not limited by this.
+        /// </summary>
+        internal static void KeepRequestsSendable(KliveLLM.KliveLLM llm, string sessionId, long lastRequestBytes)
+        {
+            if (lastRequestBytes > 2_800_000)
+                llm.StripToolSessionImages(sessionId, "[This earlier screenshot was removed to keep the conversation small enough to send.]", keepRecent: 4);
+        }
+
+        /// <summary>80% of this is the 180,000 tokens every conversation could grow to before the limit became a million.</summary>
+        private const int UnknownModelWindow = 225_000;
+
+        private static OpenRouterRouteContextLimits ContextLimits(string model, int window, int maxOutput) =>
+            new(window, maxOutput, true, new[] { new OpenRouterModelContextLimit(model, model, window, maxOutput, true) });
+
+        // Models whose window could not be read, each written to the log once.
+        private readonly ConcurrentDictionary<string, string> contextUnknown = new(StringComparer.OrdinalIgnoreCase);
+
+        // Model → the conversation it refused as too long, and when. For a day: it may have been a smaller
+        // deployment that stood in, and nobody would ever find out.
+        private readonly ConcurrentDictionary<string, (int Tokens, DateTime At)> refusedAsTooLong = new(StringComparer.OrdinalIgnoreCase);
+
+        private int WithinRefused(string model, int window) =>
+            refusedAsTooLong.TryGetValue(model, out var refused) && DateTime.UtcNow - refused.At < TimeSpan.FromDays(1) ? Math.Min(window, refused.Tokens) : window;
+
+        /// <summary>
+        /// Whether a model refused a conversation because it had grown too long. What it holds is remembered, and the
+        /// wake is to go on in a new conversation: trying the same one again in fifteen minutes is refused again.
+        /// </summary>
+        internal bool RefusedAsTooLong(KliveLLM.RemoteLLMException ex, long liveContextTokens)
+        {
+            // A short conversation is not what was wrong, and a new one would not be shorter.
+            if (liveContextTokens < 40_000) return false;
+            if (ex.StatusCode == System.Net.HttpStatusCode.RequestEntityTooLarge) return true; // its megabytes, not its tokens: says nothing about the model
+            if (!KliveLLM.ModelContextRegistry.LooksLikeContextOverflow(ex.Message)) return false;
+            int holds = KliveLLM.ModelContextRegistry.ParseStatedLimit(ex.Message) is { } stated && stated >= 16_000
+                ? stated : (int)Math.Min(int.MaxValue, liveContextTokens);
+            refusedAsTooLong[ex.Model] = (holds, DateTime.UtcNow);
+            ServiceLog($"Demiurge: {ex.Model} refused a conversation of about {liveContextTokens:N0} tokens as too long. For a day its conversations are renewed at {holds * 0.8:N0}.");
+            return true;
         }
 
         /// <summary>OpenRouter token for the cost fetcher; null when unset (fetcher then no-ops to the estimate).</summary>
@@ -2671,6 +2765,10 @@ namespace Omnipotent.Services.Demiurge
                         "Desktops → open the agent's desktop → Take control. The agent is nudged automatically when you finish."),
                 ReplyToKlivesAsync = DiscordManager == null ? null
                     : message => DiscordManager.PostCommanderReplyAsync(steward, message),
+                SendFilesToKlivesAsync = DiscordManager == null ? null : files => DiscordManager.PostFilesAsync(steward, files),
+                HoldMoney = (usd, host, what) => HoldMoneyForApi(steward, actingAgentID, usd, host, what),
+                KeySent = (use, host) => NoteSecretTyped(steward, actingAgentID, use, host, null, "sent"),
+                WritesNeedOwnKey = Settings.Get(steward.StewardID).DesktopFirstWebsiteInteraction,
                 HookStore = Hooks,
                 RearmAdapters = () => Adapters.ArmAll(),
                 GetHookArmInfo = hookID => Adapters.GetArmInfo(hookID),
@@ -2768,7 +2866,7 @@ namespace Omnipotent.Services.Demiurge
         private StewardPurchaseLedger? purchaseLedger;
         /// <summary>Which desktop purchases the money budget already holds. Survives a service restart.</summary>
         private StewardPurchaseLedger PurchaseLedger => LazyInitializer.EnsureInitialized(ref purchaseLedger,
-            () => new StewardPurchaseLedger(Omnipotent.Data_Handling.OmniPaths.GetPath(Omnipotent.Data_Handling.OmniPaths.GlobalPaths.DemiurgeDirectory), msg => ServiceLog(msg)))!;
+            () => new StewardPurchaseLedger(Data_Handling.OmniPaths.GetPath(Data_Handling.OmniPaths.GlobalPaths.DemiurgeDirectory), msg => ServiceLog(msg)))!;
 
         // stewardID|agentID → when Klives' approval of that agent's next desktop action (computer_confirm_action) lapses.
         private readonly ConcurrentDictionary<string, DateTime> approvedNextAction = new(StringComparer.OrdinalIgnoreCase);
@@ -2798,6 +2896,37 @@ namespace Omnipotent.Services.Demiurge
             },
             DescribeBudget = Budget.DescribeState,
         };
+
+        /// <summary>
+        /// Room in the money budget for an API call that costs something, held while the call is on its way. Afterwards it is
+        /// charged like a purchase made on a page: once, under an ID the Commander can correct it by, and recognised when an
+        /// agent records it as well. Nobody is asked; what does not fit the budget is not sent.
+        /// </summary>
+        private (string? Refusal, Func<bool?, string?>? Settle) HoldMoneyForApi(Steward steward, string agentID, double usd, string host, string what)
+        {
+            string id = steward.StewardID;
+            bool commander = string.Equals(agentID, "commander", StringComparison.OrdinalIgnoreCase);
+            double Limit() => Store.GetSteward(id)?.MoneyBudgetUsd ?? 0;
+            bool held = PurchaseLedger.TryReserve(id, usd, () => Limit() - Budget.GetSpend(id).MoneySpendUsd, out double available);
+            if (!held && !PurchaseLedger.TakeApproval(id, agentID, usd, false, DateTime.UtcNow))
+                return ($"MONEY_BUDGET: nothing was sent. It would spend ${usd:0.00}, but only ${available:0.00} of the ${Limit():0.00} money budget is left. "
+                    + "Choose something the budget covers, or go on with work that needs no spending; "
+                    + (commander ? "request_budget_increase kind=money is there if this is essential." : "tell the commander with send_agent_message if this is essential."), null);
+            return (null, happened =>
+            {
+                if (held) PurchaseLedger.Release(id, usd);
+                if (happened == false) return null;
+                string description = "API call " + what;
+                // An order nobody can confirm stays open, so sending it again is not charged a second time.
+                var (charged, entry) = PurchaseLedger.Book(id, new StewardPurchaseLedger.Press(agentID, host, ""), usd, false, happened == true,
+                    description, DateTime.UtcNow, due => SpendMade(id, due, description), null, null);
+                double spent = Budget.GetSpend(id).MoneySpendUsd;
+                return (charged <= 0 ? $"MONEY: this ${usd:0.00} is already on the money budget (purchase {entry.ID}); it was not charged again."
+                        : $"MONEY: ${charged:0.00} was charged to the money budget (${spent:0.00} of ${Limit():0.00} used), so record_money_spend is not needed for it.")
+                    + $" If it cost less{(happened == null ? " or did not go through" : "")}, {(commander ? "correct it once" : "the commander can correct it once")}: "
+                    + $"record_money_spend with purchase={entry.ID} and the exact amount.";
+            });
+        }
 
         /// <summary>Puts money that is already spent on the budget. Over the budget it is recorded all the same, and
         /// Klives is told once.</summary>
@@ -2829,7 +2958,7 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>A vault secret, which belongs to no site, a login typed on the site its account's notes
         /// name, or either typed into an application's window: all go through, and the Steward's log says where
         /// they went.</summary>
-        private void NoteSecretTyped(Steward steward, string agentID, StewardSensitiveInputPolicy.SecretUse use, string? host, string? app)
+        private void NoteSecretTyped(Steward steward, string agentID, StewardSensitiveInputPolicy.SecretUse use, string? host, string? app, string how = "typed")
         {
             DateTime now = DateTime.UtcNow;
             string key = steward.StewardID + "|" + use.Token + "|" + (app ?? host);
@@ -2837,9 +2966,10 @@ namespace Omnipotent.Services.Demiurge
             bool first = !secretUseLogged.ContainsKey(key);
             secretUseLogged[key] = now;
             string where = app != null ? $"the application window '{app}'" : host ?? "a window with no identifiable web page";
+            string on = how == "sent" ? "to the API at" : "on";
             string text = use.ServiceKey == null
-                ? $"{agentID} typed the vault secret {use.Token} on {where}."
-                : $"{agentID} typed the login {use.Token} on {where}" + (app == null ? ", the site given in that account's notes." : ".");
+                ? $"{agentID} {how} the vault secret {use.Token} {on} {where}."
+                : $"{agentID} {how} the login {use.Token} {on} {where}" + (app == null ? ", the site given in that account's notes." : ".");
             EventLog.Append(new StewardEvent
             {
                 StewardID = steward.StewardID, AgentID = agentID, Type = StewardEventTypes.Status, Author = "system", Text = text,
@@ -3269,6 +3399,7 @@ namespace Omnipotent.Services.Demiurge
                 readiness = await EnsureDesktopReadyWindowsAsync(steward, actingAgentID, settings.DesktopImage, ct);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (DesktopCapacityException ex) { return new CommanderToolResult(ex.Message) { Succeeded = false, Deferred = true }; }
             catch (Exception ex)
             {
                 // Mirror the computer-tool path: an opaque desktop failure is usually Docker being
@@ -3324,6 +3455,41 @@ namespace Omnipotent.Services.Demiurge
             catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: failed to record desktop-ready fact"); }
 
             return new CommanderToolResult(readiness.Summary + (readiness.Ok ? TakeBackRestartCards(steward.StewardID, actingAgentID) : "")) { Succeeded = readiness.Ok };
+        }
+
+        /// <summary>Connects who has a computer and who waits for one with the agents' work periods.</summary>
+        [SupportedOSPlatform("windows")]
+        private void ShareComputers(ContainerDesktopManager manager)
+        {
+            manager.Usage = new ComputerUsage(Path.Combine(Data_Handling.OmniPaths.GetPath(Data_Handling.OmniPaths.GlobalPaths.DemiurgeDirectory), "computer-use.json"), msg => ServiceLog("Demiurge: " + msg));
+            manager.StillWanted = (stewardID, agentID) =>
+                ExternalDesktopOwners.IsExternal(stewardID)
+                || Store.GetSteward(stewardID) is { Status: StewardStatus.Active or StewardStatus.Planning } && FleetAdmissionRefusal() == null
+                    && Settings.Get(stewardID).ContainersEnabled
+                    && (agentID == "commander" || SubAgents.Get(stewardID, agentID) is { Retired: false });
+            manager.TellAgent = (record, text) =>
+                !ExternalDesktopOwners.IsExternal(record.StewardID)
+                && (record.AgentID is null or "commander" ? CommanderRunner.TellRunningWake(record.StewardID, text)
+                    : SubAgentRunner.TellRunningWake(record.StewardID, record.AgentID, text));
+            manager.ComputerReady = (stewardID, agentID, text) =>
+            {
+                if (ExternalDesktopOwners.IsExternal(stewardID) || Store.GetSteward(stewardID) is not { } steward) return;
+                try
+                {
+                    text = "[computer ready] " + text;
+                    if (agentID == "commander") CommanderRunner.DeliverNotice(steward, text);
+                    else if (SubAgents.Get(stewardID, agentID) is { } agent) SubAgentRunner.Wake(steward, agent, text);
+                }
+                catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: {agentID} of {stewardID} could not be told that its computer runs"); }
+            };
+        }
+
+        /// <summary>An agent's work period is over, so another may have its computer.</summary>
+        internal void ComputerTurnEnded(string stewardID, string agentID)
+        {
+            if (!OperatingSystem.IsWindows()) return;
+            try { Desktops?.AgentTurnEnded(stewardID, agentID); }
+            catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: the turn of {agentID} in {stewardID} at its computer could not be ended"); }
         }
 
         /// <summary>When a Steward last restarted a computer itself, whether that worked or not.</summary>
@@ -3597,14 +3763,12 @@ namespace Omnipotent.Services.Demiurge
                             ArtifactIDs = new List<string> { art.ArtifactID },
                         });
                 }
-                return new CommanderToolResult(result.Text)
+                string notes = Desktops!.TakeNotes((Desktops.Registry.ResolveForAgent(steward.StewardID, actingAgentID) ?? record)?.ContainerID ?? "");
+                return new CommanderToolResult(notes.Length == 0 ? result.Text : notes + "\n" + result.Text)
                 {
                     Succeeded = result.Success,
-                    AuditText = result.Success && toolName is
-                        "computer_browser_inspect" or "computer_browser_action" or "computer_cdp" or
-                        "computer_clipboard_get" or "computer_read_screen" or "computer_window_state"
-                        ? $"{toolName} succeeded; live contents were omitted from durable history because they may contain form values, verification codes, or credentials."
-                        : null,
+                    AuditText = result.Success ? StewardReadHistory.For(toolName, result.Text, SecretGuard,
+                        () => Vault.ListNames(steward.StewardID).Select(name => Vault.GetDecrypted(steward.StewardID, name) ?? "")) : null,
                     Jpeg = result.Jpeg,
                     Frames = result.Frames,
                     FrameWidth = result.Width,
@@ -3624,6 +3788,7 @@ namespace Omnipotent.Services.Demiurge
                 catch { }
                 throw;
             }
+            catch (DesktopCapacityException ex) { return new CommanderToolResult(ex.Message) { Succeeded = false, Deferred = true }; }
             catch (Exception ex)
             {
                 try
@@ -4549,6 +4714,7 @@ namespace Omnipotent.Services.Demiurge
                 });
             };
             manager.HostNotice = NotifyKlivesAsync;
+            ShareComputers(manager);
             Desktops = manager;
 
             // Screen-diff hooks need the desktop subsystem; hand it to the adapter manager and

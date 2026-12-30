@@ -341,6 +341,36 @@ namespace Omnipotent.Services.Demiurge.Discord
             catch (Exception ex) { log($"Commander reply post failed for {steward.StewardID}: {ex.Message}"); }
         }
 
+        /// <summary>What Discord takes from a bot in a server without boosts, with room to spare.</summary>
+        private const long MaxAttachmentBytes = 8L * 1024 * 1024;
+
+        /// <summary>Attaches files to the Steward's channel, each in a message of its own, so that one that fails takes no other
+        /// with it. Returns for each the reason it was not attached, or null.</summary>
+        public async Task<IReadOnlyList<string?>> PostFilesAsync(Steward steward, IReadOnlyList<(string Shown, string OnDisk)> files)
+        {
+            if (steward.DiscordChannelID == 0) return files.Select(_ => (string?)"this Steward has no Discord channel").ToList();
+            var problems = new List<string?>();
+            var channel = await discord.Client.GetChannelAsync(steward.DiscordChannelID);
+            foreach (var (shown, onDisk) in files)
+            {
+                try
+                {
+                    long size = new FileInfo(onDisk).Length;
+                    if (size > MaxAttachmentBytes) { problems.Add($"{size / (1024.0 * 1024):0.0} MB is more than Discord takes ({MaxAttachmentBytes / (1024 * 1024)} MB)"); continue; }
+                    if (size == 0) { problems.Add("the file is empty"); continue; }
+                    await using var stream = new FileStream(onDisk, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    await channel.SendMessageAsync(new DiscordMessageBuilder().AddFile(Path.GetFileName(onDisk), stream));
+                    problems.Add(null);
+                }
+                catch (Exception ex)
+                {
+                    log($"Attaching {shown} for {steward.StewardID} failed: {ex.Message}");
+                    problems.Add(ex.Message);
+                }
+            }
+            return problems;
+        }
+
         /// <summary>
         /// Posts a verified directive result to Klives and attaches small Steward files directly
         /// to the Steward channel. Larger files remain downloadable from Steward Files, with their
@@ -363,7 +393,7 @@ namespace Omnipotent.Services.Demiurge.Discord
                     {
                         var entry = parent.Files.Stat(steward.StewardID, path);
                         if (entry?.Kind != StewardFileKind.File) continue;
-                        if (entry.Size > 8L * 1024 * 1024)
+                        if (entry.Size > MaxAttachmentBytes)
                         {
                             await channel.SendMessageAsync($"`/project/{path}` is {entry.Size:N0} bytes, so it is ready in Steward Files rather than attached here.");
                             continue;

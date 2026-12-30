@@ -334,6 +334,8 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>How many recently resolved approvals the wake seed recalls.</summary>
         private const int SeededResolvedGates = 4;
+        private const int SeededRefusals = 10;
+        private static readonly TimeSpan RefusalsRemembered = TimeSpan.FromDays(60);
 
         /// <summary>
         /// Identity of the request being asked, so the same question opens one gate rather than several.
@@ -386,11 +388,20 @@ namespace Omnipotent.Services.Demiurge
                         : "; no response from Klives yet"));
                 sb.AppendLine("  → Do NOT re-open this request. Address his comment, or work another step and use reply_to_klives.");
             }
-            foreach (var gate in gates.Where(g => g.Resolved)
-                .OrderByDescending(g => g.ResolvedAt ?? g.CreatedAt).Take(SeededResolvedGates))
+            var recent = gates.Where(g => g.Resolved).OrderByDescending(g => g.ResolvedAt ?? g.CreatedAt).ToList();
+            foreach (var gate in recent.Take(SeededResolvedGates))
             {
                 sb.AppendLine($"RESOLVED: \"{gate.Title}\" — {gate.Decision} {TemporalFormat.StampMinute(gate.ResolvedAt ?? gate.CreatedAt)}" +
                     (string.IsNullOrWhiteSpace(gate.Comment) ? "" : $": \"{gate.Comment}\""));
+            }
+            // What he agreed to is done and forgotten. What he refused stays refused, and four approvals later nothing
+            // said so any more.
+            foreach (var gate in recent.Skip(SeededResolvedGates)
+                .Where(g => g.Decision == nameof(GateDecision.Deny) && now - (g.ResolvedAt ?? g.CreatedAt) < RefusalsRemembered)
+                .DistinctBy(g => g.Title, StringComparer.OrdinalIgnoreCase).Take(SeededRefusals))
+            {
+                sb.AppendLine($"KLIVES SAID NO: \"{gate.Title}\" on {TemporalFormat.StampMinute(gate.ResolvedAt ?? gate.CreatedAt)}" +
+                    (string.IsNullOrWhiteSpace(gate.Comment) ? "" : $": \"{gate.Comment}\"") + ". That stands until he says otherwise.");
             }
             return sb.ToString().TrimEnd();
         }

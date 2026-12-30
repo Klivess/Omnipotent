@@ -272,7 +272,8 @@ namespace Omnipotent.Services.Demiurge
                 lock (WakeGate(key))
                 {
                     activeWakes.TryRemove(new KeyValuePair<string, ActiveWake>(key, active));
-                    if (steerQueue.TryRemove(key, out var pending)) missed = pending.Distinct().ToList();
+                    if (steerQueue.TryRemove(key, out var pending))
+                        missed = pending.Where(m => !m.StartsWith(StewardCommanderRunner.ComputerNotePrefix, StringComparison.Ordinal)).Distinct().ToList();
                     // Released inside the gate: a Wake arriving now must find either this wake (and queue
                     // its trigger) or no lease at all. Outside it, a Wake in between saw no active wake,
                     // failed on this lease, and was handed this dead wake's ID as its receipt.
@@ -332,6 +333,7 @@ namespace Omnipotent.Services.Demiurge
             finally
             {
                 active.Cancellation.Dispose();
+                if (!activeWakes.ContainsKey(key)) parent.ComputerTurnEnded(steward.StewardID, agent.AgentID);
                 // Outside the wake gate: resuming a held-back wake re-enters this runner, and a
                 // deferral belonging to this same agent would otherwise recurse through its own lock.
                 try { parent.ResumeDeferredWakes(promoted); } catch { }
@@ -341,6 +343,18 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>Whether this agent currently holds an in-flight wake. The heartbeat uses it to
         /// avoid stacking a redundant nudge behind work that is already running.</summary>
         public bool IsAwake(string stewardID, string agentID) => activeWakes.ContainsKey(Key(stewardID, agentID));
+
+        /// <summary>Puts a word about its computer into the agent's running wake; see the Commander's.</summary>
+        public bool TellRunningWake(string stewardID, string agentID, string text)
+        {
+            string key = Key(stewardID, agentID);
+            lock (WakeGate(key))
+            {
+                if (!activeWakes.TryGetValue(key, out var current) || current.Ended) return false;
+                steerQueue.GetOrAdd(key, _ => new ConcurrentQueue<string>()).Enqueue(StewardCommanderRunner.ComputerNotePrefix + text);
+                return true;
+            }
+        }
 
         /// <summary>True when the wake this agent is in would refuse a stimulus from the queue, which offers it again.
         /// Asked before the Steward's state is read, as for the Commander.</summary>
@@ -474,6 +488,7 @@ namespace Omnipotent.Services.Demiurge
             string? outcomePayloadJson = null;
             string? finalReport = null;
             bool endedAtWorkSlice = false;
+            var handover = new StewardHandoverNote();
             bool assignmentNeedsCommanderFollowup = false;
             bool reportedToCommander = false;
             // The worker reported a checkpoint but still owns the mission, so the wake ends while the
@@ -664,9 +679,9 @@ namespace Omnipotent.Services.Demiurge
                                 maxTokensOverride: maxOutputTokens,
                                 cancellationToken: cts.Token,
                                 onToken: activitySink,
-                                compactAboveTokensOverride: contextPolicy?.CompactionTriggerTokens ?? 0,
-                                contextWindowTokensOverride: contextPolicy?.ContextWindowTokens,
-                                enableOpenRouterContextCompression: contextPolicy != null,
+                                compactAboveTokensOverride: contextPolicy?.OnOpenRouter?.CompactionTriggerTokens ?? 0,
+                                contextWindowTokensOverride: contextPolicy?.OnOpenRouter?.ContextWindowTokens,
+                                enableOpenRouterContextCompression: contextPolicy?.OnOpenRouter != null,
                                 compactProtectPrefixMessages: protectedBriefMessages);
                                 if (!response.Success)
                                     throw StewardProviderFailure.FromUnsuccessfulResponse(response.ErrorMessage, response.Model ?? model, maxOutputTokens);
@@ -698,6 +713,8 @@ namespace Omnipotent.Services.Demiurge
                             start.Finish(true, restStage: "model");
                         }
                         finalModel = model = resp.Model ?? model;
+                        Demiurge.KeepRequestsSendable(llm, sessionId, resp.RequestBytes);
+                        handover.Hear(resp.Response);
 
                     if (resp.PromptTokens > 0 || resp.CompletionTokens > 0)
                     {
@@ -811,7 +828,7 @@ namespace Omnipotent.Services.Demiurge
                             {
                                 Kind = "work-slice",
                                 Summary = StewardWorkSliceBoundary.ResumeSummary(sliceBoundary!,
-                                    Array.Empty<string?>(), lastCommittedTool, lastCommittedResult, final),
+                                    Array.Empty<string?>(), lastCommittedTool, lastCommittedResult, final, handover),
                                 RecordedBy = agent.AgentID,
                                 ToolName = "resume",
                             });
@@ -1022,7 +1039,7 @@ namespace Omnipotent.Services.Demiurge
                         //
                         // Saved together with the success itself, if that is new: one write of the state file. The
                         // success is judged on the result alone, the ledger keeps it with the message note.
-                        bool inLedger = attemptLedgerEnabled && !StewardAttemptKey.IsDeliberatelyRepeatable(toolName);
+                        bool inLedger = attemptLedgerEnabled && !result.Deferred && !StewardAttemptKey.IsDeliberatelyRepeatable(toolName);
                         var (novel, repeatWarning) = StewardWorkProgress.RecordOutcome(parent.RuntimeState, stewardID, agent.AgentID,
                             toolName, argsJson, result, inLedger ? DescribeCall(toolName, argsJson) : null,
                             result.ResultText + messageBudgetNote, wakeID);
@@ -1082,7 +1099,7 @@ namespace Omnipotent.Services.Demiurge
                             Kind = "work-slice",
                             Summary = StewardWorkSliceBoundary.ResumeSummary(sliceBoundary!,
                                 resp.ToolCalls.Select(x => x.function?.name), lastCommittedTool,
-                                lastCommittedResult, resp.Response),
+                                lastCommittedResult, resp.Response, handover),
                             RecordedBy = agent.AgentID,
                             ToolName = "resume",
                         });
@@ -1091,6 +1108,8 @@ namespace Omnipotent.Services.Demiurge
                         outcomeText = rollover;
                         break;
                     }
+                    if (handover.Ask(liveContextTokens, sliceTokenBudget) is { } question)
+                        llm.AppendUserMessageToToolSession(sessionId, question);
                 }
                 done: ;
             }
@@ -1131,6 +1150,22 @@ namespace Omnipotent.Services.Demiurge
                     { provider = "OpenRouter", status = 402, code = failure.Code, remainingUsd = ex.Check.RemainingUsd });
                 outcome = StewardEventTypes.WakeDeferred;
                 outcomeText = $"Agent {agent.AgentID} wake deferred before model dispatch: {ex.Message} Automatic retry after {retryAt:O}.";
+            }
+            catch (RemoteLLMException ex) when (parent.RefusedAsTooLong(ex, liveContextTokens))
+            {
+                // The model holds less than it was thought to. Ended like any full conversation: the work goes straight on.
+                endedAtWorkSlice = true;
+                await parent.ForgetConversationAsync($"demiurge-agent-{stewardID}-{agent.AgentID}");
+                parent.RuntimeState.SetAgentResumeAction(stewardID, agent.AgentID, new StewardResumeAction
+                {
+                    Kind = "work-slice",
+                    Summary = StewardWorkSliceBoundary.ResumeSummary("the model refused the conversation as too long",
+                        Array.Empty<string?>(), lastCommittedTool, lastCommittedResult, null, handover),
+                    RecordedBy = agent.AgentID,
+                    ToolName = "resume",
+                });
+                outcomeText = "WORK_SLICE_ROLLOVER: the model refused the conversation as too long. Every result so far was committed.";
+                parent.EventLog.Append(Evt(stewardID, wakeID, agent.AgentID, StewardEventTypes.Status, outcomeText));
             }
             catch (RemoteLLMException ex)
             {
@@ -1262,8 +1297,8 @@ namespace Omnipotent.Services.Demiurge
             string perception = visionEnabled
                 ? "Screenshots are available as an extra observation channel for genuinely visual content; prefer structured browser controls and full-screen OCR for exact targets."
                 : "RAW SCREENSHOTS ARE NOT VISIBLE TO THIS MODEL. This is not a blocker: use desktop op=window_state/read_screen for OCR text and bounds, browser op=inspect mode=controls for cross-frame/shadow-DOM refs, and terminal/structured action results. Never wait for or claim to inspect a screenshot/grid.";
-            string desktopNote = @"
-- YOUR DESKTOP is a real computer that's yours — use it. desktop op=terminal runs reliable CLI work inside this isolated Linux desktop and defaults to /project; keep Linux virtualenvs/node_modules under $KLIVE_AGENT_RUNTIME (/agent-runtime). Browser and desktop are folded tools with an op selector; canonical computer_* names remain accepted.
+            string desktopNote = $@"
+- YOUR DESKTOP is a real computer that's yours — use it. It stays awake from your first use until your work period ends; when more agents need one than can run, turns last {Containers.ComputerSlots.Usual.TurnLength.TotalMinutes:0} minutes, you are told five minutes before yours ends, and a call that finds none free gets you a place in line: go on with other work, you are told when yours runs. Commands in /agent-runtime/on-start.sh run each time it starts (hosts, DNS, services; output in /tmp/on-start.log). desktop op=terminal runs reliable CLI work inside this isolated Linux desktop and defaults to /project; keep Linux virtualenvs/node_modules under $KLIVE_AGENT_RUNTIME (/agent-runtime). Browser and desktop are folded tools with an op selector; canonical computer_* names remain accepted.
 - WEBSITE WORK: use the first-party browser tool against the same persistent visible Chromium: open/navigate/inspect/click/fill/type/select/check/hover/scroll/wait/history/tab actions, with script as a bounded last resort. It returns text postconditions and can run without a framebuffer. Raw Playwright/Selenium/headless/CDP/xdotool automation remains blocked.
 - UPLOADS: browser op=upload accepts /project paths and handles both native GTK choosers and hidden file inputs. A file dialog is never a human blocker.
 - TABS: browser op=navigate reuses the active tab and prunes blank/duplicate/cold tabs. Inspect/activate the intended tab before acting.";
@@ -1399,7 +1434,7 @@ THE STEWARD'S GOAL (context, not your whole job): {steward.Goal}";
                 {
                     sb.BeginSection("resume","── EXACT RESUME ACTION (durable checkpoint) ──");
                     sb.AppendLine(DemiurgeContextBudget.TruncateToTokens(
-                        StewardPromptHygiene.ScrubState(resume.Summary), 500));
+                        StewardPromptHygiene.ScrubState(resume.Summary), 1800)); // what it wrote down for itself is in there
                 }
             }
             catch { }
@@ -1511,6 +1546,14 @@ THE STEWARD'S GOAL (context, not your whole job): {steward.Goal}";
             string teamActivity = StewardCommanderPrompts.RenderHistoryBlock(
                 "── WHAT THE REST OF THE TEAM HAS BEEN DOING ──", teamEvents, DemiurgeContextBudget.TaskForceBudget, teamEntries);
             sb.AppendJournal("team-activity", teamActivity, teamEntries);
+
+            string timers = "";
+            try { timers = parent.WakeCycle.DescribeTimers?.Invoke(steward.StewardID, agent.AgentID) ?? ""; } catch { }
+            if (timers.Length > 0)
+            {
+                sb.BeginSection("timers", StewardCommanderPrompts.TimersHeading);
+                sb.AppendLine(DemiurgeContextBudget.TruncateToTokens(timers, DemiurgeContextBudget.TimersBudget));
+            }
 
             // The worker's own desktop as it stands, so it resumes on the page it left. Volatile, so it
             // sits next to the trigger at the end of the seed.

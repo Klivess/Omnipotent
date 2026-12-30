@@ -131,6 +131,8 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>stewardID → Klives' autonomy limits for the Steward ("" when none are set).</summary>
         public Func<string, string>? DescribeAutonomyPolicy;
+        /// <summary>The timers due within a day: of the whole Steward, or of the agent named.</summary>
+        public Func<string, string?, string>? DescribeTimers { get; set; }
 
         /// <summary>
         /// Builds the full seed message for one Commander wake, triggered by
@@ -273,11 +275,17 @@ namespace Omnipotent.Services.Demiurge
                 try { autonomy = DescribeAutonomyPolicy(steward.StewardID); } catch { autonomy = null; }
             }
 
+            string? timers = null;
+            if (DescribeTimers != null)
+            {
+                try { timers = DescribeTimers(steward.StewardID, null); } catch { timers = null; }
+            }
+
             return StewardCommanderPrompts.BuildWakeSeed(steward, digest, recent, hits,
                 StewardPromptHygiene.ScrubTrigger(triggerDescription),
                 knowledge, observables, grandPlan, accounts, files, runtimeState, kliveAgentContext, directives,
                 recentEventsBudget, chronologicalEvents, approvals, taskForce, externalActions,
-                tokensUnmetered, briefSections, computer, autonomy);
+                tokensUnmetered, briefSections, computer, autonomy, timers);
         }
 
         private static string Truncate(string s, int max) =>

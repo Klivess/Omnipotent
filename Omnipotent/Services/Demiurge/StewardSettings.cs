@@ -17,7 +17,12 @@ namespace Omnipotent.Services.Demiurge
 
         public int WorkSliceToolCalls { get; set; } = Defaults.WorkSliceToolCalls;
         public int WorkSliceModelTurns { get; set; } = Defaults.WorkSliceModelTurns;
+        /// <summary>The context limit: how large a conversation with the model may grow before it is renewed. The model's
+        /// own window bounds it further, see <see cref="Demiurge.ResolveContextPolicyAsync"/>.</summary>
         public int WorkSliceTokenBudget { get; set; } = Defaults.WorkSliceTokenBudget;
+        /// <summary>Which default for the context limit this file was saved under. Every file spells the limit out, so the
+        /// number alone does not say whether anybody chose it.</summary>
+        public int ContextLimitVersion { get; set; }
         public int MaxConvergenceTripsPerSlice { get; set; } = Defaults.MaxConvergenceTripsPerSlice;
 
         /// <summary>
@@ -189,6 +194,13 @@ namespace Omnipotent.Services.Demiurge
                 WorkSliceModelTurns = Defaults.WorkSliceModelTurns;
                 WorkSliceTokenBudget = Defaults.WorkSliceTokenBudget;
             }
+            // Klives raised the limit from 180,000 to a million on 30 December 2026, for the Stewards he has too. Once:
+            // whoever sets 180,000 after that keeps it.
+            if (ContextLimitVersion < 1)
+            {
+                if (WorkSliceTokenBudget == 180_000) WorkSliceTokenBudget = Defaults.WorkSliceTokenBudget;
+                ContextLimitVersion = 1;
+            }
         }
 
         public bool TrySet(string key, string value) => TrySet(key, new JValue(value));
@@ -208,7 +220,9 @@ namespace Omnipotent.Services.Demiurge
                 case "workslicemodelturns": case "maxmodelturnsperwake":
                     WorkSliceModelTurns = Math.Clamp(ParseInt(Text(value), Defaults.WorkSliceModelTurns), 0, 1_000); break;
                 case "workslicetokenbudget":
-                    WorkSliceTokenBudget = Math.Clamp(ParseInt(Text(value), Defaults.WorkSliceTokenBudget), 16_000, 2_000_000); break;
+                    WorkSliceTokenBudget = Math.Clamp(ParseInt(Text(value), Defaults.WorkSliceTokenBudget), 16_000, 2_000_000);
+                    ContextLimitVersion = 1; // chosen, whatever the number is
+                    break;
                 case "maxconvergencetripsperslice": case "maxlooptripsperwake":
                     MaxConvergenceTripsPerSlice = Math.Clamp(ParseInt(Text(value), Defaults.MaxConvergenceTripsPerSlice), 1, 20); break;
                 case "toolresultkeeprecent":
@@ -265,9 +279,8 @@ namespace Omnipotent.Services.Demiurge
             // boundary; convergence, budget and cancellation guards still stop unproductive work.
             public const int WorkSliceToolCalls = 0;
             public const int WorkSliceModelTurns = 0;
-            // Leaves an output/tool-result reserve for common 200k-class routes while retaining far
-            // more history than the legacy 64k setting. Larger-window routes can opt higher per Steward.
-            public const int WorkSliceTokenBudget = 180_000;
+            // Klives' choice. A model with a smaller window is held to 80% of its own.
+            public const int WorkSliceTokenBudget = 1_000_000;
             public const int MaxConvergenceTripsPerSlice = 5;
             // Matches KliveLLM's own long-standing AppendToolResult default. Lower values prune harder
             // but make the agent re-run tools to recover detail, which costs a whole extra round trip.

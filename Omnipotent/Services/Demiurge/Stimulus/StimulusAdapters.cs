@@ -239,20 +239,10 @@ namespace Omnipotent.Services.Demiurge.Stimulus
         // ── timer ──
         private IDisposable ArmTimer(StimulusHookRecord hook)
         {
-            var spec = ParseSpec(hook.SourceSpecJson);
-            int seconds = spec["intervalSeconds"]?.Value<int?>() ?? 3600;
-            seconds = Math.Clamp(seconds, 5, 365 * 24 * 60 * 60);
-            DateTime firstRunUtc = hook.CreatedAt.ToUniversalTime().AddSeconds(seconds);
-            if (spec["firstRunUtc"] is JToken firstToken)
-            {
-                if (firstToken.Type != JTokenType.String
-                    || !DateTimeOffset.TryParse(firstToken.Value<string>(), System.Globalization.CultureInfo.InvariantCulture,
-                        System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
-                        out var parsed))
-                    return SetArm(hook, HookArmState.Error,
-                        "timer firstRunUtc must be an ISO-8601 timestamp, e.g. 2026-07-14T09:00:00Z.");
-                firstRunUtc = parsed.UtcDateTime;
-            }
+            if (!UpcomingTimers.TryReadSpec(hook, out DateTime firstRunUtc, out TimeSpan period))
+                return SetArm(hook, HookArmState.Error,
+                    "timer firstRunUtc must be an ISO-8601 timestamp, e.g. 2026-07-14T09:00:00Z.");
+            int seconds = (int)period.TotalSeconds;
 
             var ledger = timerLedger ??= new TimerFireLedger(TimerLedgerPath ?? Path.Combine(
                 OmniPaths.GetPath(OmniPaths.GlobalPaths.DemiurgeStimulusDirectory), "timer-last-fired.json"), log);

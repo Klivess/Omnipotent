@@ -531,6 +531,7 @@ namespace Omnipotent.Tests.Demiurge
             public string UpdateBody = "";
             public string? ImageHash = "current";
             public volatile bool Down;
+            public long MemoryBytes = 8L << 30;
             public bool RefuseArchives, BuildFails;
             /// <summary>How many more looks at a running container show no published ports.</summary>
             public int InspectsWithoutPorts;
@@ -555,7 +556,7 @@ namespace Omnipotent.Tests.Demiurge
                 string route = Uri.UnescapeDataString(path[at..]);
                 lock (Requests) Requests.Add(request.Method + " " + route);
                 if (route == "/_ping") return Reply("OK");
-                if (route == "/info") return Reply(new { MemTotal = 8L << 30 });
+                if (route == "/info") return Reply(new { MemTotal = MemoryBytes });
                 if (route == "/networks" ) return Reply("[]");
                 if (route == "/networks/create") return Reply(new { Id = "net1" });
                 if (route == "/images/json")

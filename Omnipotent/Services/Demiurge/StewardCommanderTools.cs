@@ -22,6 +22,9 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>Optional redacted text for the durable event log. ResultText still reaches the
         /// live model; short-lived codes and bearer tokens must not be persisted in CSV/history.</summary>
         public string? AuditText { get; init; }
+        /// <summary>Nothing was tried, because the agent has to wait for something others are using. No failed attempt,
+        /// and nothing is broken.</summary>
+        public bool Deferred { get; init; }
         /// <summary>When set, the wake ends after this tool (e.g. a denied gate the Commander must respect).</summary>
         public bool EndWake { get; init; }
         /// <summary>record_money_spend put the amount on the money budget.</summary>
@@ -45,7 +48,7 @@ namespace Omnipotent.Services.Demiurge
     /// adapter and tier gating). Stimulus-hook and inter-agent-message tools are wired to
     /// delegates so P4 can supply the bus without this class depending on it.
     /// </summary>
-    public class StewardCommanderTools
+    public partial class StewardCommanderTools
     {
         private readonly Steward steward;
         private readonly StewardEventLogStore eventLog;
@@ -64,6 +67,16 @@ namespace Omnipotent.Services.Demiurge
         public Func<string, Task>? RequestHumanAsync { get; set; }
         /// <summary>Mirrors a mid-wake reply to Klives onto Discord (the website reads the event log).</summary>
         public Func<string, Task>? ReplyToKlivesAsync { get; set; }
+        /// <summary>Attaches files (as shown to the agent, and on disk) to the Steward's Discord channel. Returns for each
+        /// the reason it was not attached, or null.</summary>
+        public Func<IReadOnlyList<(string Shown, string OnDisk)>, Task<IReadOnlyList<string?>>>? SendFilesToKlivesAsync { get; set; }
+        /// <summary>Holds money for an API call that costs some (amount, host, what for): why not, or how to settle it once the
+        /// outcome is known (true it happened, false it did not, null nobody can tell), which returns what to tell the agent.</summary>
+        public Func<double, string, string, (string? Refusal, Func<bool?, string?>? Settle)>? HoldMoney { get; set; }
+        /// <summary>A key went to a host nothing but the agent's word ties it to.</summary>
+        internal Action<StewardSensitiveInputPolicy.SecretUse, string>? KeySent { get; set; }
+        /// <summary>Klives' browser-first rule: writes over HTTP only to an official API with an own key.</summary>
+        public bool WritesNeedOwnKey { get; set; }
         /// <summary>Stimulus hook CRUD (null-safe: tools report unavailable when unset).</summary>
         public StimulusHookStore? HookStore { get; set; }
         /// <summary>Re-arms adapters after a hook mutation.</summary>
@@ -152,8 +165,13 @@ namespace Omnipotent.Services.Demiurge
         /// address it was checked against: loopback, private, link-local and other internal targets are
         /// refused, so text an agent reads cannot point it at this server's own routes or the home network.
         /// </summary>
-        private static readonly HttpClient publicHttp = new(new SocketsHttpHandler
+        private static readonly HttpClient publicHttp = PublicClient(followRedirects: true);
+        /// <summary>For a request that carries a key: a redirect would take the key along to wherever it points.</summary>
+        private static readonly HttpClient keyedHttp = PublicClient(followRedirects: false);
+
+        private static HttpClient PublicClient(bool followRedirects) => new(new SocketsHttpHandler
         {
+            AllowAutoRedirect = followRedirects,
             UseProxy = false,
             UseCookies = false,
             MaxAutomaticRedirections = 5,
@@ -229,8 +247,13 @@ namespace Omnipotent.Services.Demiurge
         /// one <paramref name="budget"/>: a server that trickles or never ends its body would otherwise
         /// hold the agent's wake. What arrived before the limit is returned, marked as cut.
         /// </summary>
-        internal static async Task<CommanderToolResult> SendBoundedAsync(
-            HttpClient client, HttpRequestMessage msg, TimeSpan budget, CancellationToken ct)
+        internal static Task<CommanderToolResult> SendBoundedAsync(
+            HttpClient client, HttpRequestMessage msg, TimeSpan budget, CancellationToken ct) => SendBoundedAsync(client, msg, budget, null, ct);
+
+        /// <param name="readAnswer">Sees the status (0 when nothing came back in time), the headers and the text before
+        /// they become the tool's result. It returns the text to show and a line of its own to put above it.</param>
+        private static async Task<CommanderToolResult> SendBoundedAsync(HttpClient client, HttpRequestMessage msg, TimeSpan budget,
+            Func<int, System.Net.Http.Headers.HttpResponseHeaders?, string, (string Text, string? Note)>? readAnswer, CancellationToken ct)
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
             deadline.CancelAfter(budget);
@@ -238,12 +261,15 @@ namespace Omnipotent.Services.Demiurge
             try { resp = await client.SendAsync(msg, HttpCompletionOption.ResponseHeadersRead, deadline.Token); }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             {
-                return FailedResult($"HTTP request failed: no response within {budget.TotalSeconds:0} seconds.");
+                string? unknown = readAnswer?.Invoke(0, null, "").Note;
+                return FailedResult($"HTTP request failed: no response within {budget.TotalSeconds:0} seconds." + (unknown == null ? "" : "\n" + unknown));
             }
             using (resp)
             {
                 var (text, cut) = await ReadBoundedTextAsync(resp.Content, HttpResponseMaxBytes, budget, deadline.Token, ct);
-                return new CommanderToolResult($"HTTP {(int)resp.StatusCode} {resp.StatusCode}{cut}\n" +
+                string? note = null;
+                if (readAnswer != null) (text, note) = readAnswer((int)resp.StatusCode, resp.Headers, text);
+                return new CommanderToolResult($"HTTP {(int)resp.StatusCode} {resp.StatusCode}{cut}\n" + (note == null ? "" : note + "\n") +
                     FenceUntrusted("http response",
                         DemiurgeContextBudget.TruncateToTokens(text, DemiurgeContextBudget.ToolResultBudget)))
                 { Succeeded = resp.IsSuccessStatusCode };
@@ -390,11 +416,15 @@ namespace Omnipotent.Services.Demiurge
                     else if (args["secrets"] != null) args["secrets"] = "[redacted]";
                     if (args["addSecretValue"] != null) args["addSecretValue"] = "[redacted]";
                 }
-                else if (toolName == "http_request" && args["body"] is JToken body)
+                else if (toolName == "http_request")
                 {
-                    string value = body.Type == JTokenType.String ? body.Value<string>() ?? "" : body.ToString(Formatting.None);
-                    string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
-                    args["body"] = $"[omitted {value.Length} chars; sha256={hash}]";
+                    if (args["body"] is JToken body)
+                    {
+                        string value = body.Type == JTokenType.String ? body.Value<string>() ?? "" : body.ToString(Formatting.None);
+                        string hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
+                        args["body"] = $"[omitted {value.Length} chars; sha256={hash}]";
+                    }
+                    StewardApiRequest.HideKeys(args);
                 }
                 else if (StewardAutonomyPolicy.HostShellTools.Contains(toolName))
                 {
@@ -507,14 +537,18 @@ namespace Omnipotent.Services.Demiurge
                 {
                     string message = ((string?)a["message"] ?? "").Trim();
                     if (message.Length == 0) return FailedResult("Provide 'message' — what Klives should read.");
-                    eventLog.Append(Evt(StewardEventTypes.CommanderMessage, "commander", message));
+                    var (files, filesError) = FilesToSend(a["files"]);
+                    if (filesError != null) return FailedResult(filesError + " Nothing was sent.");
+                    eventLog.Append(Evt(StewardEventTypes.CommanderMessage, "commander", message
+                        + (files.Count == 0 ? "" : "\n\n📎 " + string.Join(", ", files.Select(x => x.Shown)))));
                     if (ReplyToKlivesAsync != null)
                     {
                         try { await ReplyToKlivesAsync(message); }
                         catch { /* the event log already carries it to the website */ }
                     }
+                    string sent = await SendFilesAsync(files);
                     return new CommanderToolResult(
-                        "Delivered to Klives (Steward chat + Discord). Your wake is still running — continue working now; " +
+                        "Delivered to Klives (Steward chat + Discord). " + sent + "Your wake is still running — continue working now; " +
                         "only stop if you are genuinely blocked on his answer.");
                 }
 
@@ -1392,6 +1426,15 @@ namespace Omnipotent.Services.Demiurge
                             return FailedResult(
                                 $"HUMAN_REQUEST_ALREADY_OPEN: the same request was delivered at event #{prior.Sequence} and Klives has not replied. " +
                                 "Keep it as an open thread and make progress elsewhere; do not send another notification.");
+                        string whatsNew = ((string?)a["whats_new"] ?? "").Trim();
+                        if (whatsNew.Length == 0 && StewardAskedBefore.Find(humanThreadEvents, what, DateTime.UtcNow) is { } before)
+                            return FailedResult(
+                                $"KLIVES_WAS_ASKED_BEFORE, so this was not sent. On {Data_Handling.TemporalFormat.StampMinute(before.Request.Timestamp)} he was asked: \"{Trunc(before.Request.Text ?? "", 600)}\". " +
+                                (before.Answer == null
+                                    ? "He has not written since. Leave it as it is and work on something else."
+                                    : $"The first thing he wrote after that, on {Data_Handling.TemporalFormat.StampMinute(before.Answer.Timestamp)}: \"{Trunc(before.Answer.Text ?? "", 800)}\". If that answers it, act on it. ") +
+                                " If something has changed since and you do need him, send it again with whats_new saying what.");
+                        if (whatsNew.Length > 0) what += "\nNew since he was last asked: " + whatsNew;
                         await RequestHumanAsync(what);
                         var requestEvent = Evt(StewardEventTypes.HumanAssistanceRequested, "commander", $"Human assistance requested: {what}");
                         requestEvent.PayloadJson = JsonConvert.SerializeObject(new { requestFingerprint = fingerprint });
@@ -2036,25 +2079,7 @@ namespace Omnipotent.Services.Demiurge
 
                 // ── work tools: scripts / HTTP / files on the Steward volume ──
 
-                case "http_request":
-                {
-                    string url = (string?)a["url"] ?? "";
-                    string method = ((string?)a["method"] ?? "GET").ToUpperInvariant();
-                    string? body = (string?)a["body"];
-                    if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || (uri.Scheme != "http" && uri.Scheme != "https"))
-                        return new CommanderToolResult("Provide an absolute http(s) 'url'.") { Succeeded = false };
-                    if (PrivateTargetRefusal(uri) is { } privateTarget) return FailedResult(privateTarget);
-                    try
-                    {
-                        using var msg = new HttpRequestMessage(new HttpMethod(method), uri);
-                        if (body != null && method != "GET") msg.Content = new StringContent(body, Encoding.UTF8,
-                            (string?)a["contentType"] ?? "application/json");
-                        return await SendBoundedAsync(publicHttp, msg, HttpRequestBudget, ct);
-                    }
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                    catch (Exception ex) when (FindPrivateTargetRefusal(ex) is { } refused) { return FailedResult(refused.Message); }
-                    catch (Exception ex) { return new CommanderToolResult($"HTTP request failed: {ex.Message}") { Succeeded = false }; }
-                }
+                case "http_request": return await HttpRequestAsync(a, ct);
 
                 case "read_file":
                 {

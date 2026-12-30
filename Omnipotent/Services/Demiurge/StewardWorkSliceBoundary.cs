@@ -68,7 +68,7 @@ public static class StewardWorkSliceBoundary
         $"call{(completedCalls == 1 ? "" : "s")}) was executed and every result was committed before rollover.";
 
     public static string ResumeSummary(string reason, IEnumerable<string?> toolNames,
-        string? lastToolName = null, string? lastResult = null, string? modelStatus = null)
+        string? lastToolName = null, string? lastResult = null, string? modelStatus = null, StewardHandoverNote? handover = null)
     {
         string batch = string.Join(", ", toolNames.Where(x => !string.IsNullOrWhiteSpace(x)).Distinct());
         var parts = new List<string>
@@ -77,7 +77,8 @@ public static class StewardWorkSliceBoundary
             (batch.Length == 0 ? "" : $" ({batch})") +
             " and continue the active assignment now from current external state."
         };
-        if (!string.IsNullOrWhiteSpace(modelStatus)
+        if (handover?.Text is { } note) parts.Add("What you wrote down for yourself a moment ago:\n" + Clip(note, 4000) + "\n");
+        else if (!string.IsNullOrWhiteSpace(modelStatus)
             && !StewardPromptHygiene.ContainsContextBookkeeping(modelStatus))
             parts.Add("Agent's last stated status/plan: " + Clip(modelStatus, 1200));
         if (!string.IsNullOrWhiteSpace(lastResult))
@@ -88,4 +89,37 @@ public static class StewardWorkSliceBoundary
 
     private static string Clip(string text, int max) =>
         text.Length <= max ? text.Trim() : text[..max].TrimEnd() + "…";
+}
+
+/// <summary>
+/// What an agent wants its next conversation to know. A conversation used to end without a word at its limit, and the
+/// next one had the last result and one sentence to go by. Now it is asked shortly before, while it can still say.
+/// </summary>
+public sealed class StewardHandoverNote
+{
+    private const string Marker = "HANDOVER:";
+    private bool asked;
+
+    public string? Text { get; private set; }
+
+    /// <summary>The question, once, when the conversation has reached 85% of its limit; null otherwise.</summary>
+    public string? Ask(long liveTokens, long limit)
+    {
+        if (asked || limit <= 0 || liveTokens < limit * 0.85) return null;
+        asked = true;
+        return "NOTE TO SELF NEEDED: this conversation is nearly full. A new one takes over by itself, and your work goes straight on in it, " +
+            "but it knows only your brief and what you write down now. In your next message write " + Marker + " followed by what is finished, " +
+            "what you were in the middle of, the exact next action, and every detail you would otherwise have to look up again " +
+            "(addresses, file paths, names of buttons, which account, numbers found). It is carried over word for word. " +
+            "Then keep working in the same message; do not stop, report or wrap up because of this.";
+    }
+
+    /// <summary>Reads an answer of the model after it was asked. What it says last counts.</summary>
+    public void Hear(string? response)
+    {
+        if (!asked || string.IsNullOrWhiteSpace(response)) return;
+        int at = response.LastIndexOf(Marker, StringComparison.OrdinalIgnoreCase);
+        if (at >= 0) Text = response[(at + Marker.Length)..].Trim();
+        else Text ??= response.Trim(); // it answered without the word
+    }
 }

@@ -53,6 +53,14 @@ namespace Omnipotent.Services.Demiurge
         };
         internal static string Json(object o) => JsonConvert.SerializeObject(o, CamelCase);
 
+        /// <summary>The settings as they are, with how much the model behind them holds at most.</summary>
+        private async Task<JObject> WithContextCeilingAsync(StewardSettings settings, string? stewardID)
+        {
+            var answer = JObject.FromObject(settings, JsonSerializer.Create(CamelCase));
+            answer["contextLimitCeiling"] = await parent.ContextCeilingAsync(stewardID);
+            return answer;
+        }
+
         /// <summary>The request's JSON body as an object, or null when there isn't one.</summary>
         private static Newtonsoft.Json.Linq.JObject? ParseBody(Services.KliveAPI.KliveAPI.UserRequest req)
         {
@@ -1673,7 +1681,7 @@ namespace Omnipotent.Services.Demiurge
                 try
                 {
                     if (!RequireSteward(req, out var steward)) return;
-                    await req.ReturnResponse(Json(parent.Settings.Get(steward!.StewardID)));
+                    await req.ReturnResponse(Json(await WithContextCeilingAsync(parent.Settings.Get(steward!.StewardID), steward.StewardID)));
                 }
                 catch (Exception ex) { await Err(req, ex); }
             }, HttpMethod.Get, DemiurgePerms.DetailsRead);
@@ -1724,7 +1732,7 @@ namespace Omnipotent.Services.Demiurge
                         Author = "klives",
                         Text = $"Settings updated: {string.Join(", ", applied)}." + (unknown.Count > 0 ? $" Unknown keys ignored: {string.Join(", ", unknown)}." : ""),
                     });
-                    await req.ReturnResponse(Json(new { applied, unknown, settings, desktopAllocation = steward.DesktopAllocation }));
+                    await req.ReturnResponse(Json(new { applied, unknown, settings = await WithContextCeilingAsync(settings, steward.StewardID), desktopAllocation = steward.DesktopAllocation }));
                 }
                 catch (Exception ex) { await Err(req, ex); }
             }, HttpMethod.Post, DemiurgePerms.LifecycleManage);
@@ -1732,7 +1740,7 @@ namespace Omnipotent.Services.Demiurge
             // ── System default settings (what NEW Stewards inherit) — Demiurge's own config, not OmniSettings ──
             await parent.RegisterHttpRouteAsync("/demiurge/system/settings", async req =>
             {
-                try { await req.ReturnResponse(Json(parent.Settings.GetSystemDefaults())); }
+                try { await req.ReturnResponse(Json(await WithContextCeilingAsync(parent.Settings.GetSystemDefaults(), null))); }
                 catch (Exception ex) { await Err(req, ex); }
             }, HttpMethod.Get, DemiurgePerms.FleetControl);
 
@@ -1751,7 +1759,7 @@ namespace Omnipotent.Services.Demiurge
                             (saved.TrySet(kv.Name, kv.Value) ? applied : unknown).Add(kv.Name);
                         }
                     });
-                    await req.ReturnResponse(Json(new { applied, unknown, settings = defaults }));
+                    await req.ReturnResponse(Json(new { applied, unknown, settings = await WithContextCeilingAsync(defaults, null) }));
                 }
                 catch (Exception ex) { await Err(req, ex); }
             }, HttpMethod.Post, DemiurgePerms.FleetControl);

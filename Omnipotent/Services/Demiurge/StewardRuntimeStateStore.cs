@@ -1727,12 +1727,20 @@ namespace Omnipotent.Services.Demiurge
             string stepLedger = DescribeSteps(state.Checkpoint.Steps);
             if (stepLedger.Length > 0) sb.AppendLine(stepLedger);
 
-            sb.AppendLine($"runtime revision: {state.Revision}; disposition: {state.Disposition}; health: {state.Health.Status}");
+            // What went wrong more than a day ago and never again since is no news: a warning only goes away by itself
+            // when the same thing is used again and works, which for a site or a mailbox may be never.
+            var degraded = state.Health.Dependencies.Values.Where(x => !x.Healthy
+                && (now - Utc(x.CheckedAt) < WarningsLast || x.RetryAt is { } retry && Utc(retry) > now))
+                .OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase).ToList();
+            var health = state.Health.Status == StewardExecutionHealthStatus.Degraded && degraded.Count == 0
+                && state.Health.ConsecutiveFailures == 0 && state.Health.Circuit.Status == StewardCircuitStatus.Closed
+                ? StewardExecutionHealthStatus.Healthy : state.Health.Status;
+            sb.AppendLine($"runtime revision: {state.Revision}; disposition: {state.Disposition}; health: {health}");
             if (state.Health.Circuit.Status != StewardCircuitStatus.Closed)
                 sb.AppendLine($"provider circuit: {state.Health.Circuit.Status}; reason={state.Health.Circuit.ReasonCode ?? "unknown"}; retryAt={state.Health.Circuit.RetryAt?.ToString("O") ?? "manual"}");
             if (state.Health.LastFailure != null)
                 sb.AppendLine($"last execution failure [{state.Health.LastFailure.Category}/{state.Health.LastFailure.Code}]: {state.Health.LastFailure.Summary}");
-            foreach (var dependency in state.Health.Dependencies.Values.Where(x => !x.Healthy).OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
+            foreach (var dependency in degraded)
                 sb.AppendLine($"dependency degraded [{dependency.Key}/{dependency.Code}]: {dependency.Summary}; checked={dependency.CheckedAt:O}" +
                     (dependency.RetryAt.HasValue ? $"; retryAt={dependency.RetryAt:O}" : ""));
             if (state.Blocker != null)
@@ -1759,7 +1767,7 @@ namespace Omnipotent.Services.Demiurge
             {
                 sb.AppendLine("worker resume actions:");
                 foreach (var entry in state.Checkpoint.AgentResumeActions.Take(24))
-                    sb.AppendLine($"- {entry.Key}: {entry.Value.Summary}");
+                    sb.AppendLine($"- {entry.Key}: {(entry.Value.Summary.Length <= 400 ? entry.Value.Summary : entry.Value.Summary[..400] + "… (the agent has the rest)")}");
             }
 
             AppendStewardKnowledge(sb, state.Checkpoint, now);
@@ -1788,16 +1796,22 @@ namespace Omnipotent.Services.Demiurge
             return sb.ToString().TrimEnd();
         }
 
+        private const int SeededFacts = 32;
+        private static readonly TimeSpan WarningsLast = TimeSpan.FromDays(1);
+
         /// <summary>
         /// Verified facts, curated dead ends and the automatic attempt ledger — the three things that must
         /// reach every agent on every wake, because a fresh context has no other way to know them.
         /// </summary>
         private static void AppendStewardKnowledge(System.Text.StringBuilder sb, StewardRuntimeCheckpoint checkpoint, DateTime now)
         {
-            var facts = checkpoint.VerifiedFacts.Where(f => f.IsFreshAt(now)).Take(32).ToList();
+            var fresh = checkpoint.VerifiedFacts.Where(f => f.IsFreshAt(now)).OrderByDescending(f => f.VerifiedAt).ToList();
+            var facts = fresh.Take(SeededFacts).ToList();
             if (facts.Count > 0)
             {
-                sb.AppendLine("verified facts (fresh):");
+                sb.AppendLine(fresh.Count > facts.Count
+                    ? $"verified facts (the {facts.Count} newest of {fresh.Count}, newest first; read the others with your checkpoint tool):"
+                    : "verified facts (fresh, newest first):");
                 foreach (var fact in facts)
                     sb.AppendLine($"- {fact.Key} = {fact.Value}; verified={fact.VerifiedAt:O}" +
                         (fact.ValidUntil.HasValue ? $"; validUntil={fact.ValidUntil:O}" : "") +
@@ -2149,6 +2163,11 @@ namespace Omnipotent.Services.Demiurge
             StewardRuntimeState state, DateTime utcNow)
         {
             if (trigger.ExpiresAt.HasValue && trigger.ExpiresAt.Value <= utcNow)
+                return StewardWakeTriggerApplicability.Stale;
+            // "You have done nothing for 40 minutes" is over once the agent has worked again: not in the wake the alarm
+            // stopped, which ends within a minute or two, but in one after it. It used to be answered days later.
+            if (trigger.Payload.StartsWith(StewardWatchdog.AlarmPrefix, StringComparison.Ordinal)
+                && state.Checkpoint.LastSuccessfulAction?.RecordedAt is { } worked && Utc(worked) > Utc(trigger.CreatedAt).AddMinutes(10))
                 return StewardWakeTriggerApplicability.Stale;
             if (trigger.NotBefore.HasValue && trigger.NotBefore.Value > utcNow)
                 return StewardWakeTriggerApplicability.Deferred;

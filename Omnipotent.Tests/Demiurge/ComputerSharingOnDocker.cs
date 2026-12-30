@@ -1,0 +1,191 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text.Json;
+using Omnipotent.Services.Demiurge;
+using Omnipotent.Services.Demiurge.Containers;
+using Xunit.Abstractions;
+
+namespace Omnipotent.Tests.Demiurge
+{
+    /// <summary>
+    /// More agents than computers on this machine's Docker, through the code Demiurge itself uses. Opt-in: set
+    /// DEMIURGE_SHARE_COMPUTERS=1. The first run builds the desktop image. Its computers are removed at the end.
+    /// </summary>
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
+    public class ComputerSharingOnDocker(ITestOutputHelper output)
+    {
+        private const string Page = "http://127.0.0.1:8123/form.html";
+        private readonly ConcurrentQueue<string> log = new();
+        private readonly Stopwatch clock = Stopwatch.StartNew();
+        private void Say(string text) => log.Enqueue($"{clock.Elapsed.TotalSeconds,7:0.0}  {text}");
+
+        private static bool Off => Environment.GetEnvironmentVariable("DEMIURGE_SHARE_COMPUTERS") != "1";
+
+        private ContainerDesktopManager Manager(string dir, ComputerSlots.Times times, long memory)
+        {
+            var registry = new ContainerRegistry(Say, Path.Combine(dir, "containers.json"));
+            var orchestrator = new ContainerOrchestrator(registry, Say, _ => StewardSettings.Defaults.DesktopImage, StewardContainerConfig.ResolveDockerUri(), "127.0.0.1");
+            return new ContainerDesktopManager(registry, orchestrator, times: times, log: Say)
+            {
+                MemoryForSlots = memory, Usage = new ComputerUsage(null), SlotWait = TimeSpan.FromSeconds(20), SlotPoll = TimeSpan.FromSeconds(1),
+            };
+        }
+
+        private static long MemoryFor(int slots) => 1024L * 1024 * 1024 + slots * DesktopCapacityPolicy.DesktopMemoryLimitBytes + 1024;
+
+        private async Task<string> Run(ContainerDesktopManager manager, Steward steward, string agent, string tool, object args, CancellationToken ct, bool mustWork = true)
+        {
+            var adapter = await manager.GetAdapterForAgentAsync(steward, agent, requireVisualReady: false, ct: ct);
+            var result = await adapter.ExecuteAsync(tool, JsonSerializer.Serialize(args), ct);
+            if (mustWork) Assert.True(result.Success, $"{agent} {tool}: {result.Text}");
+            return result.Text ?? "";
+        }
+
+        /// <summary>A page to work on, served from inside the computer by a program its start-up script brings back.</summary>
+        private const string Setup = """
+            mkdir -p /agent-runtime/site && cd /agent-runtime/site
+            cat > form.html <<'H'
+            <title>Form</title><label>Name <input id=name aria-label=Name></label><button onclick="document.title='Saved '+document.getElementById('name').value">Save</button>
+            <p id=c></p><script>if(!document.cookie.includes('login='))document.cookie='login=yes';document.getElementById('c').textContent='cookie '+document.cookie;
+            if(location.search.includes('ask'))addEventListener('beforeunload',e=>{e.preventDefault();e.returnValue='x'})</script>
+            H
+            cat > /agent-runtime/on-start.sh <<'H'
+            cd /agent-runtime/site && nohup python3 -m http.server 8123 --bind 127.0.0.1 >/tmp/site.log 2>&1 &
+            echo started >> /agent-runtime/starts
+            H
+            bash /agent-runtime/on-start.sh; sleep 1; curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8123/form.html
+            """;
+
+        [Fact]
+        public async Task ASleepingComputerComesBackWithItsPagesCookiesAndStartUpScript()
+        {
+            if (Off) return;
+            string dir = Directory.CreateTempSubdirectory("sharing-docker").FullName;
+            var manager = Manager(dir, ComputerSlots.Usual, MemoryFor(2));
+            var steward = new Steward { StewardID = "sleep-" + Guid.NewGuid().ToString("N")[..8], Name = "Sleep test" };
+            using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(12));
+            try
+            {
+                Assert.Null(await manager.TryBootstrapAsync(StewardSettings.Defaults.DesktopImage, limit.Token));
+                Assert.Contains("200", await Run(manager, steward, "a", "computer_terminal", new { command = Setup }, limit.Token));
+                foreach (string url in new[] { Page, Page + "?two", Page + "?ask" })
+                    await Run(manager, steward, "a", "computer_navigate", new { url, newTab = true }, limit.Token);
+                Say(await Run(manager, steward, "a", "computer_browser_inspect", new { mode = "tabs" }, limit.Token));
+                Say("typed: " + await Run(manager, steward, "a", "computer_browser_action", new { action = "fill", label = "Name", value = "half done" }, limit.Token, mustWork: false));
+
+                var record = manager.Registry.ForSteward(steward.StewardID).Single();
+                var stopping = Stopwatch.StartNew();
+                await manager.SleepForTests(record, "someone else needed it", limit.Token);
+                Say($"asleep after {stopping.Elapsed.TotalSeconds:0.0} s");
+                stopping.Restart();
+                string starts = await Run(manager, steward, "a", "computer_terminal", new { command = "cat /agent-runtime/starts; cat /tmp/on-start.log; ls -a $OMNIPOTENT_BROWSER_PROFILE | grep klive; echo end" }, limit.Token);
+                Say($"woken after {stopping.Elapsed.TotalSeconds:0.0} s: {starts}");
+                Say("notes: " + manager.TakeNotes(record.ContainerID));
+                string tabs = "";
+                for (int i = 0; i < 40 && !(tabs.Contains("?two") && tabs.Contains("?ask")); i++)
+                {
+                    await Task.Delay(1500, limit.Token);
+                    tabs = await Run(manager, steward, "a", "computer_browser_inspect", new { mode = "tabs" }, limit.Token, mustWork: false);
+                }
+                Say($"pages back after {stopping.Elapsed.TotalSeconds:0.0} s: {tabs}");
+                string page = await Run(manager, steward, "a", "computer_browser_inspect", new { mode = "text" }, limit.Token, mustWork: false);
+                Say("page: " + page);
+                Assert.Contains("?two", tabs);
+                Assert.Contains("?ask", tabs);
+                Assert.Equal(2, starts.Split("started").Length - 1);
+            }
+            finally { await CleanUp(manager, steward, dir); }
+        }
+
+        /// <summary>Five agents and two computers. Each works in periods: a few actions with thinking in between, then an
+        /// end, and again. None may lose its computer inside a period unless it was told first.</summary>
+        [Fact]
+        public async Task FiveAgentsShareTwoComputers_AndNoneLosesItsOwnMidTask()
+        {
+            if (Off) return;
+            const int agents = 5, slots = 2, periods = 2, actions = 6;
+            string dir = Directory.CreateTempSubdirectory("sharing-docker").FullName;
+            var manager = Manager(dir, new ComputerSlots.Times
+            {
+                TurnLength = TimeSpan.FromSeconds(60), Notice = TimeSpan.FromSeconds(15), QuietMoment = TimeSpan.FromSeconds(3),
+                QuietMomentWithin = TimeSpan.FromSeconds(40), AfterTurn = TimeSpan.FromSeconds(4), UnusedWhileOthersWait = TimeSpan.FromSeconds(45), OfferLasts = TimeSpan.FromSeconds(40),
+            }, MemoryFor(slots));
+            var steward = new Steward { StewardID = "share-" + Guid.NewGuid().ToString("N")[..8], Name = "Sharing test" };
+            var ready = new ConcurrentDictionary<string, SemaphoreSlim>();
+            var warned = new ConcurrentDictionary<string, bool>();
+            var sentAway = new ConcurrentDictionary<string, int>();
+            manager.ComputerReady = (_, agent, _) => ready.GetOrAdd(agent, _ => new(0)).Release();
+            manager.TellAgent = (record, text) => { warned[record.AgentID] = true; Say($"told {record.AgentID}: {text}"); return true; };
+            using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(14));
+            int most = 0, unwarned = 0;
+            using var watching = CancellationTokenSource.CreateLinkedTokenSource(limit.Token);
+            var watcher = Task.Run(async () =>
+            {
+                while (!watching.IsCancellationRequested)
+                {
+                    int running = manager.Registry.ForSteward(steward.StewardID).Count(r => !r.Suspended && !r.Lost);
+                    if (running > most) most = running;
+                    try { await Task.Delay(500, watching.Token); } catch (OperationCanceledException) { }
+                }
+            });
+
+            async Task Agent(int n)
+            {
+                string agent = "a" + n;
+                for (int period = 0; period < periods; period++)
+                {
+                    string? boot = null;
+                    warned[agent] = false;
+                    for (int action = 0; action < actions; action++)
+                    {
+                        string said;
+                        while (true)
+                            try
+                            {
+                                said = await Run(manager, steward, agent, "computer_terminal",
+                                    new { command = $"mkdir -p /agent-runtime/w; echo {period}.{action} >> /agent-runtime/w/done; sleep 2; stat -c %Y /proc/1; echo ok" }, limit.Token);
+                                break;
+                            }
+                            catch (DesktopCapacityException ex)
+                            {
+                                sentAway.AddOrUpdate(agent, 1, (_, c) => c + 1);
+                                Say($"{agent} was sent away: {ex.Message}");
+                                await ready.GetOrAdd(agent, _ => new(0)).WaitAsync(TimeSpan.FromMinutes(3), limit.Token);
+                            }
+                        string now = manager.Registry.ForSteward(steward.StewardID).Single(r => r.AgentID == agent).ContainerID + "/" + said.Split('\n').FirstOrDefault(l => long.TryParse(l.Trim(), out _));
+                        if (boot != null && boot != now && !warned[agent]) { Interlocked.Increment(ref unwarned); Say($"!!! {agent} lost its computer without a word in period {period}, action {action}"); }
+                        boot = now;
+                        string note = manager.TakeNotes(now.Split('/')[0]);
+                        if (note.Length > 0) Say($"{agent} read: {note}");
+                        await Task.Delay(TimeSpan.FromSeconds(4 + (n + action) % 3 * 3), limit.Token); // the model thinks
+                    }
+                    Say($"{agent} finished period {period}");
+                    manager.AgentTurnEnded(steward.StewardID, agent);
+                    await Task.Delay(TimeSpan.FromSeconds(6), limit.Token);
+                }
+            }
+
+            try
+            {
+                Assert.Null(await manager.TryBootstrapAsync(StewardSettings.Defaults.DesktopImage, limit.Token));
+                await Task.WhenAll(Enumerable.Range(0, agents).Select(n => Task.Run(() => Agent(n))));
+                var day = manager.Usage!.Days(1).SingleOrDefault() ?? new ComputerUsage.Day();
+                Say($"RESULT most at once {most} of {slots}; waited {day.Waited} (average {(day.Waited == 0 ? 0 : day.WaitedSeconds / day.Waited):0} s); places in line {day.WaitedInVain}; "
+                    + $"handed over after a warning {day.HandedOver}; stopped mid-work {day.StoppedMidWork}; lost without a word {unwarned}; sent away {string.Join(", ", sentAway.Select(x => x.Key + " " + x.Value))}");
+                Assert.Equal(0, day.StoppedMidWork);
+                Assert.Equal(0, unwarned);
+                Assert.True(most <= slots, $"{most} computers ran at once");
+            }
+            finally { watching.Cancel(); await watcher; await CleanUp(manager, steward, dir); }
+        }
+
+        private async Task CleanUp(ContainerDesktopManager manager, Steward steward, string dir)
+        {
+            foreach (var record in manager.Registry.ForSteward(steward.StewardID).ToList())
+                try { await manager.Orchestrator.StopContainerAsync(record.ContainerID, CancellationToken.None); }
+                catch (Exception ex) { Say($"Could not remove a test computer: {ex.Message}"); }
+            foreach (string line in log) output.WriteLine(line);
+            try { Directory.Delete(dir, true); } catch (IOException) { }
+        }
+    }
+}

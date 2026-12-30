@@ -37,40 +37,6 @@ public class DockerComputerHardeningTests
     }
 
     [Fact]
-    public void AdmissionWithAFreeSlotEvictsNothing()
-    {
-        var running = new[] { Desktop("1", 60), Desktop("2", 60) };
-        var evictions = DesktopCapacityPolicy.ChooseEvictions(running, 3, null, DateTime.UtcNow, _ => false);
-        Assert.NotNull(evictions);
-        Assert.Empty(evictions!);
-    }
-
-    [Fact]
-    public void AdmissionEvictsTheLeastRecentlyUsedIdleDesktop()
-    {
-        var running = new[] { Desktop("recent", 1), Desktop("oldest", 90), Desktop("older", 30) };
-        var evictions = DesktopCapacityPolicy.ChooseEvictions(running, 3, null, DateTime.UtcNow, _ => false);
-        Assert.Equal(new[] { "oldest" }, evictions!.Select(e => e.ContainerID));
-    }
-
-    [Fact]
-    public void AdmissionNeverEvictsARecentlyUsedOrPinnedDesktop()
-    {
-        var running = new[] { Desktop("recent", 1), Desktop("pinned", 90) };
-        var evictions = DesktopCapacityPolicy.ChooseEvictions(running, 2, null, DateTime.UtcNow,
-            r => r.ContainerID == "pinned");
-        Assert.Null(evictions); // refuse to start rather than overcommit or stop a desktop in use
-    }
-
-    [Fact]
-    public void ResumingDesktopDoesNotCountAgainstItself_AndStoppedOnesAreFree()
-    {
-        var running = new[] { Desktop("me", 60, suspended: true), Desktop("other", 60), Desktop("asleep", 60, suspended: true) };
-        var evictions = DesktopCapacityPolicy.ChooseEvictions(running, 2, "me", DateTime.UtcNow, _ => false);
-        Assert.Empty(evictions!);
-    }
-
-    [Fact]
     public void IdleMeansUnusedPastTheWindowAndStillRunning()
     {
         var window = TimeSpan.FromMinutes(20);

@@ -34,7 +34,8 @@ namespace Omnipotent.Services.Demiurge.Containers
         public const long DesktopOomScoreAdj = 500;
         public const long DesktopPidsLimit = 4096;
 
-        /// <summary>A desktop used more recently than this is never evicted to admit another.</summary>
+        /// <summary>A desktop nobody has used since this program started, and that was used more recently than this, is
+        /// never stopped to admit another. For the rest see <see cref="ComputerSlots"/>.</summary>
         public static readonly TimeSpan MinIdleBeforeEviction = TimeSpan.FromMinutes(3);
         /// <summary>Default idle time after which a desktop is stopped in place to release its RAM.</summary>
         public static readonly TimeSpan DefaultIdleSuspendAfter = TimeSpan.FromMinutes(20);
@@ -48,32 +49,6 @@ namespace Omnipotent.Services.Demiurge.Containers
             if (daemonMemoryTotalBytes <= 0) return 1; // unknown: admit one rather than none
             long usable = daemonMemoryTotalBytes - DaemonReserveBytes;
             return (int)Math.Max(1, usable / DesktopMemoryLimitBytes);
-        }
-
-        /// <summary>
-        /// Chooses which running desktops to stop so that one more can start. Least recently used
-        /// first; a desktop that is pinned (an action in flight, Klives watching or controlling it,
-        /// busy CPU) or used within <see cref="MinIdleBeforeEviction"/> is never chosen. Returns
-        /// null when the request cannot be admitted even after every eligible eviction.
-        /// </summary>
-        public static IReadOnlyList<DesktopContainerRecord>? ChooseEvictions(
-            IEnumerable<DesktopContainerRecord> running, int slots, string? requesterContainerID,
-            DateTime nowUtc, Func<DesktopContainerRecord, bool> isPinned)
-        {
-            var others = running
-                .Where(r => !r.Lost && !r.Suspended
-                    && !string.Equals(r.ContainerID, requesterContainerID, StringComparison.Ordinal))
-                .ToList();
-            int excess = others.Count + 1 - Math.Max(1, slots);
-            if (excess <= 0) return Array.Empty<DesktopContainerRecord>();
-
-            var eligible = others
-                .Where(r => nowUtc - r.LastUsedAt >= MinIdleBeforeEviction && !isPinned(r))
-                .OrderBy(r => r.LastUsedAt)
-                .ThenBy(r => r.CreatedAt)
-                .Take(excess)
-                .ToList();
-            return eligible.Count == excess ? eligible : null;
         }
 
         /// <summary>Whether a desktop has been unused long enough to stop in place.</summary>

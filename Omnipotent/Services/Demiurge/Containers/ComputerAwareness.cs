@@ -92,7 +92,8 @@ namespace Omnipotent.Services.Demiurge.Containers
             if (record.Lost)
                 return $"Desktop {id} is missing (its container is gone). Your next computer tool provisions a fresh one; files in /project are intact.";
             if (record.Suspended)
-                return $"Desktop {id} is asleep (stopped while idle to save memory). Your next computer tool wakes it with its apps, files and browser sign-ins intact.";
+                return $"Desktop {id} is asleep{(record.SleptAt is { } slept ? $" since {slept:yyyy-MM-dd HH:mm} UTC, because {record.SleepReason}" : "")}. Your next computer tool wakes it with its apps, files and browser sign-ins intact."
+                    + ListPages(record.SleepPages, " Its browser had these pages open and opens them again:");
             if (daemon == null || !daemon.Configured)
                 return $"Desktop {id} is running ({record.Width}x{record.Height}).";
 
@@ -131,6 +132,24 @@ namespace Omnipotent.Services.Demiurge.Containers
             if (events.Length > 0) sb.AppendLine(events);
             return sb.ToString().TrimEnd();
         }
+
+        /// <summary>What an agent reads with its first result from a computer that was asleep.</summary>
+        internal static string DescribeSleep(DesktopContainerRecord record, DateTime nowUtc)
+        {
+            string when = record.SleptAt is { } slept
+                ? $"YOUR COMPUTER WAS ASLEEP from {slept:HH:mm} to {nowUtc:HH:mm} UTC{(nowUtc - slept > TimeSpan.FromHours(20) ? $" ({(nowUtc - slept).TotalDays:0.#} days)" : "")}, because {record.SleepReason}."
+                : "YOUR COMPUTER WAS ASLEEP and has just been started again.";
+            return when + " Files, installed programs and sign-ins are as you left them; programs that were running were closed."
+                + ListPages(record.SleepPages, " The browser is opening these pages again, without what was typed into them:");
+        }
+
+        private static string ListPages(List<OpenPage>? pages, string heading) => pages is not { Count: > 0 } ? ""
+            : heading + string.Concat(pages.Take(8).Select(p => $"\n  · {Truncate(p.Title, 70)} — {Truncate(p.Url, 140)}"));
+
+        /// <summary>The web pages in a browser's own list of its tabs.</summary>
+        internal static List<OpenPage> OpenPages(string? browserState) =>
+            ParseTabs(browserState, out _).Where(t => t.Url.StartsWith("http", StringComparison.OrdinalIgnoreCase))
+                .Select(t => new OpenPage(Truncate(t.Title, 100), Truncate(t.Url, 300))).Take(12).ToList();
 
         private sealed record Tab(string ID, string Title, string Url);
 

@@ -41,7 +41,15 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// <summary>Which build's start script and helpers this computer has. Another build's are written
         /// into it before its next start.</summary>
         public string ScriptsHash { get; set; } = "";
+        /// <summary>When it was last put to sleep, why, and what its browser had open then, so that its agent is
+        /// told on waking instead of finding an empty screen.</summary>
+        public DateTime? SleptAt { get; set; }
+        public string? SleepReason { get; set; }
+        public List<OpenPage>? SleepPages { get; set; }
     }
+
+    /// <summary>A page the browser of a computer had open.</summary>
+    public sealed record OpenPage(string Title, string Url);
 
     /// <summary>
     /// Result of a desktop-readiness preflight: whether the container is up with the baked

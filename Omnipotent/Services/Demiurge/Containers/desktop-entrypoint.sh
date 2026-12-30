@@ -89,6 +89,15 @@ start_browser_service() {
 
 start_browser_service
 
+# What an agent wants set again on every start: Docker writes /etc/hosts and /etc/resolv.conf anew each time,
+# and programs it left running are gone. Beside everything else, so that a script that hangs delays nothing.
+if [ -f /agent-runtime/on-start.sh ]; then
+    (cd "$HOME" && . /tmp/desktop-session.env 2>/dev/null
+     echo "on-start.sh began $(date -u +%FT%TZ)"
+     timeout -k 10 300 bash /agent-runtime/on-start.sh
+     echo "on-start.sh ended with $? $(date -u +%FT%TZ)") >/tmp/on-start.log 2>&1 &
+fi
+
 # Bring up the desktop shell, then keep it usable if an individual component exits. Readiness checks
 # the components, so a persistently broken shell is reported and rebuilt instead of being mistaken
 # for a healthy black framebuffer.
@@ -147,8 +156,27 @@ fi
 x11vnc -display :1 -rfbport 5901 -shared -forever "${VNC_AUTH[@]}" -noxdamage \
     -noscrollcopyrect -nowireframe -pointer_mode 1 -wait 10 -defer 10 -xkb -repeat -ncache 0 -o /tmp/x11vnc.log &
 VNC_PID=$!
+
+# Chromium writes cookies and open pages to disk when it is asked to close. It used to be killed with the
+# computer instead, and sign-ins of the last half minute were lost. Only its first process is asked: the
+# others belong to it, and one that is ended by itself shows up as a crashed page.
+browser_process() {
+    ps -C chromium -o pid=,stat=,args= 2>/dev/null | awk '$2 !~ /^Z/ && !/ --type=/ { print $1; exit }'
+}
+close_browser() {
+    local pid
+    pid="$(browser_process)"
+    [ -n "$pid" ] || return 0
+    kill -TERM "$pid" 2>/dev/null
+    for i in $(seq 1 40); do
+        [ "$(browser_process)" = "$pid" ] || return 0
+        # A page may hold up the first request with a question of its own.
+        if [ "$i" = 16 ]; then kill -TERM "$pid" 2>/dev/null; fi
+        sleep 0.25
+    done
+}
 # Process 1 gets no default signal handling, so without this "docker stop" would wait out its grace period.
-trap 'kill -TERM "$VNC_PID" 2>/dev/null' TERM INT
+trap 'close_browser; kill -TERM "$VNC_PID" 2>/dev/null' TERM INT
 wait "$VNC_PID"
 code=$?
 # A signal ends that wait early, while x11vnc is still closing.

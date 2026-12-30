@@ -224,6 +224,7 @@ public sealed class KliveAgentComputer
         {
             return ComputerToolResult.Fail("Action cancelled (run stopped).");
         }
+        catch (DesktopCapacityException ex) { return ComputerToolResult.Fail(ex.Message); } // no fault: every computer is in use
         catch (Exception ex)
         {
             try { await agent.ServiceLogError(ex, $"[KliveAgent] computer tool {toolName} failed.", false); } catch { }

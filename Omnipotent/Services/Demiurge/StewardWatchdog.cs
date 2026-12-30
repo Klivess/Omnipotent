@@ -27,6 +27,8 @@
         /// <summary>How long a Commander with nothing left to do but wait for an approval sleeps between check-ins.</summary>
         internal static readonly TimeSpan ApprovalIdleFloor = TimeSpan.FromMinutes(60);
         private static readonly TimeSpan TickInterval = TimeSpan.FromMinutes(2);
+        /// <summary>How an alarm that restarts the Commander begins, in its inbox and in its brief.</summary>
+        internal const string AlarmPrefix = "[watchdog recovery]";
         private static readonly TimeSpan ForceWakePacing = TimeSpan.FromMinutes(15); // min gap between self-heals
         private static readonly TimeSpan HealWindow = TimeSpan.FromHours(3);         // window for "it keeps happening"
         private const int HealsBeforeEscalation = 3;                                 // heals in window before pinging Klives
@@ -378,7 +380,7 @@
                 // Only the diagnosed worker was cancelled. Its healthy commander keeps its
                 // conversation and in-flight actions, and receives the recovery report in place.
                 if (!parent.CommanderRunner.NudgeActiveWake(current, recoveryAdvice))
-                    parent.CommanderRunner.Wake(current, $"[watchdog recovery] {recoveryAdvice}");
+                    parent.CommanderRunner.Wake(current, $"{AlarmPrefix} {recoveryAdvice}");
             }
             else
                 parent.CommanderRunner.ForceWake(current, recoveryAdvice);

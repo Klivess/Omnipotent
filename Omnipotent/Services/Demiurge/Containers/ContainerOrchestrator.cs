@@ -585,6 +585,12 @@ namespace Omnipotent.Services.Demiurge.Containers
               "--lang=${OMNIPOTENT_BROWSER_LANG:-en-US}" --start-maximized \
               --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 "--remote-allow-origins=*" \
               --user-data-dir="$OMNIPOTENT_BROWSER_PROFILE")
+            # After a sleep the browser comes back with the pages it had. Not after a crash or a restart: the page
+            # that caused it would do so again. The mark is used up first, for the same reason.
+            if [ -e "$OMNIPOTENT_BROWSER_PROFILE/.klive-reopen" ]; then
+              rm -f "$OMNIPOTENT_BROWSER_PROFILE/.klive-reopen"
+              common_args+=(--restore-last-session)
+            fi
             # In a session of its own, so that the limit on this script cannot end the browser with it.
             if [ -n "$url" ]; then
               setsid nohup chromium "${common_args[@]}" "${fp_args[@]}" "$url" >/tmp/chromium.log 2>&1 </dev/null &
@@ -612,6 +618,10 @@ namespace Omnipotent.Services.Demiurge.Containers
         internal event Action<string, TimeSpan, string?>? BrowserStarted;
 
         internal static string BrowserLaunchScriptForExec => NormalizeLinuxShellScript(BrowserLaunchScript);
+
+        /// <summary>Run before a computer sleeps: marks that its browser, if one runs, is to open its pages again.</summary>
+        internal static string MarkPagesForReopening => NormalizeLinuxShellScript(AliveShellFunction +
+            "alive chromium && touch \"$OMNIPOTENT_BROWSER_PROFILE/.klive-reopen\" && echo marked\n");
 
         internal static string ApplicationLaunchScriptForExec => NormalizeLinuxShellScript(ApplicationLaunchScript);
         private const string ApplicationLaunchScript = """
@@ -1536,10 +1546,11 @@ namespace Omnipotent.Services.Demiurge.Containers
                 await WithDeadlineAsync(async token =>
                 {
                     var docker = await GetClientAsync(token);
+                    // The computer closes its browser first, which takes up to ten seconds.
                     await docker.Containers.StopContainerAsync(record.ContainerID,
-                        new ContainerStopParameters { WaitBeforeKillSeconds = 15 }, token);
+                        new ContainerStopParameters { WaitBeforeKillSeconds = 20 }, token);
                     return true;
-                }, TimeSpan.FromSeconds(30), "desktop suspension", ct);
+                }, TimeSpan.FromSeconds(40), "desktop suspension", ct);
             }
             catch (Exception ex) when (ex is not ContainerDaemonTimeoutException and not OperationCanceledException)
             {

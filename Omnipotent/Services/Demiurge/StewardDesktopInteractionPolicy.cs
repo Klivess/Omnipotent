@@ -119,8 +119,11 @@ public static class StewardDesktopInteractionPolicy
                 var request = JObject.Parse(string.IsNullOrWhiteSpace(argumentsJson) ? "{}" : argumentsJson);
                 string method = ((string?)request["method"] ?? "GET").Trim().ToUpperInvariant();
                 string url = (string?)request["url"] ?? "";
-                if (method is not ("GET" or "HEAD" or "OPTIONS") && IsPublicUrl(url))
-                    return ViolationText("a direct mutating HTTP request to a public website");
+                if (StewardApiRequest.IsWrite(method) && IsPublicUrl(url) && Uri.TryCreate(url, UriKind.Absolute, out var target)
+                    && StewardApiRequest.WhyInBrowser(request, target) is { } why)
+                    return $"DESKTOP_INTERACTION_REQUIRED: nothing was sent, because {why}. Websites are used in the browser on your computer. "
+                        + "A service's official API may be written to with http_request when the call carries your own API key: "
+                        + ApiHowTo;
             }
             catch { }
             return null;
@@ -578,13 +581,17 @@ public static class StewardDesktopInteractionPolicy
         return null;
     }
 
+    /// <summary>How an agent writes to an official API, for a refusal that has to say it.</summary>
+    internal const string ApiHowTo = "create the key in the service's own developer settings, store it with account_update (or vault_save), and put its token in 'headers', "
+        + "for example {\"Authorization\": \"Bearer {account:service/api_key}\"}.";
+
     private static string ViolationText(string reason) =>
         $"DESKTOP_INTERACTION_REQUIRED: the browser-first policy blocked {reason}. " +
                "Operate the live account through the first-party browser tool (open/navigate/inspect/click/fill/" +
                "type/select/check/scroll/wait/history/tabs; script is the bounded last resort on that same visible tab) " +
                "and the desktop OCR/input tool. These structured operations work without model vision. Shells are for " +
                "installs, files, diagnostics and ordinary CLI work, not a second Playwright/Selenium/headless/raw-CDP " +
-               "browser. Retrieve email codes with klivemail op=wait_for_code, then enter them through the audited browser/desktop input path.";
+               "browser. To write to a service's official API with your own key, use http_request (headers, body, form). Retrieve email codes with klivemail op=wait_for_code, then enter them through the audited browser/desktop input path.";
 
     private static string ExtractScript(string toolName, string? argumentsJson)
     {

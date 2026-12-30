@@ -8,7 +8,14 @@ namespace Omnipotent.Services.Demiurge
         int MaxOutputTokens,
         int CompactionTriggerTokens,
         int WorkSliceTokenBudget,
-        bool CatalogComplete);
+        bool CatalogComplete)
+    {
+        /// <summary>False for a model another router serves. Only its limit counts then: OpenRouter's own trimming does
+        /// not exist there, and ours, which goes by an estimate that runs high, would cut into a conversation
+        /// before it reaches the limit.</summary>
+        public bool OpenRouter { get; init; } = true;
+        public StewardContextWindowPolicy? OnOpenRouter => OpenRouter ? this : null;
+    }
 
     /// <summary>
     /// Token budget management for Commander/sub-agent wake prompts, cloned from
@@ -98,8 +105,11 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>Known accounts from the global shared registry (reuse before creating duplicates).</summary>
         public const int AccountsBudget = 1000;
 
-        /// <summary>The agent's own desktop: awake/asleep, open browser tabs, recent crashes.</summary>
-        public const int ComputerBudget = 450;
+        /// <summary>The timers that go off within a day.</summary>
+        public const int TimersBudget = 900;
+
+        /// <summary>The agent's own desktop: awake/asleep and why, open browser tabs, recent crashes.</summary>
+        public const int ComputerBudget = 900;
 
         /// <summary>
         /// Shared steward-file summary (important inputs/assets, recent changes and a compact tree).

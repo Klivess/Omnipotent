@@ -44,7 +44,8 @@ namespace Omnipotent.Services.Demiurge
             bool tokensUnmetered = false,
             List<ToolSessionBriefSection>? briefSections = null,
             string? computerBlock = null,
-            string? autonomyBlock = null)
+            string? autonomyBlock = null,
+            string? timersBlock = null)
         {
             var sb = new ToolSessionBriefBuilder();
 
@@ -226,6 +227,12 @@ namespace Omnipotent.Services.Demiurge
                     sb.AppendLine(DescribeEvent(x.evt));
             }
 
+            if (!string.IsNullOrWhiteSpace(timersBlock))
+            {
+                sb.BeginSection("timers", TimersHeading);
+                sb.AppendLine(DemiurgeContextBudget.TruncateToTokens(timersBlock, DemiurgeContextBudget.TimersBudget));
+            }
+
             // Live and volatile, so it sits with the trigger at the end where it cannot disturb the
             // cached prefix of everything above it.
             if (!string.IsNullOrWhiteSpace(computerBlock))
@@ -244,6 +251,8 @@ namespace Omnipotent.Services.Demiurge
             briefSections?.AddRange(sb.Build());
             return sb.ToString();
         }
+
+        internal const string TimersHeading = "── YOUR TIMERS DUE WITHIN A DAY (they wake you by themselves; do not set the same one again or wait up for it) ──";
 
         /// <summary>One-line rendering of an event for the recent-events window.</summary>
         public static string DescribeEvent(StewardEvent e)
