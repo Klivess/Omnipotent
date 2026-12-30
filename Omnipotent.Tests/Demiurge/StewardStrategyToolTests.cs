@@ -333,7 +333,14 @@ namespace Omnipotent.Tests.Demiurge
                 Author = "klives",
                 Text = "I handled it.",
             });
-            var followUp = await s.Tools.DispatchAsync("request_human", args, CancellationToken.None);
+            // He has answered. The agent is shown what he said before he is asked the same thing again.
+            var answered = await s.Tools.DispatchAsync("request_human", args, CancellationToken.None);
+            Assert.False(answered.Succeeded);
+            Assert.Contains("I handled it.", answered.ResultText);
+            Assert.Equal(1, deliveries);
+
+            string again = JsonConvert.SerializeObject(new { title = "Captcha", description = "Complete the visible challenge", whats_new = "A second one came up." });
+            var followUp = await s.Tools.DispatchAsync("request_human", again, CancellationToken.None);
             Assert.True(followUp.Succeeded);
             Assert.Equal(2, deliveries);
         }

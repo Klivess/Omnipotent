@@ -46,7 +46,52 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Equal("I was filling in the address.", note.Text);
         }
 
+        [Fact]
+        public void ANoteFromBeforeTheConversationWasShortenedIsDropped_AndItIsAskedAgain()
+        {
+            var note = new StewardHandoverNote();
+            note.Ask(900_000, 1_000_000);
+            note.Hear("HANDOVER: the old state");
+            note.ConversationWasShortened();
+            Assert.Null(note.Text);
+            Assert.NotNull(note.Ask(900_000, 1_000_000));
+            note.Hear("HANDOVER: the new state");
+            Assert.Equal("the new state", note.Text);
+        }
+
+        [Fact]
+        public void ANoteIsKeptAsLongAsPromised_WithWhatWasSaidSince_AndWhatNobodyHasRead()
+        {
+            var note = new StewardHandoverNote();
+            Assert.Contains(StewardHandoverNote.Kept.ToString("N0"), note.Ask(900_000, 1_000_000));
+            note.Hear("HANDOVER: " + new string('n', StewardHandoverNote.Kept - 20) + "THE-END");
+            string resume = StewardWorkSliceBoundary.ResumeSummary("full", Array.Empty<string?>(), null, null, "Now on step 7.", note, new[] { "Klives: use the blue logo" });
+            Assert.Contains("THE-END", resume);
+            Assert.Contains("Now on step 7.", resume);
+            Assert.Contains("use the blue logo", resume);
+            Assert.DoesNotContain("a moment ago", resume);
+        }
+
         // ── facts, warnings and alarms ──
+
+        [Fact]
+        public void AskingForTheCheckpointShowsEveryFact()
+        {
+            for (int i = 0; i < 40; i++)
+                store.UpsertVerifiedFact("s", new StewardVerifiedFact { Key = $"fact{i:00}", Value = "v", VerifiedAt = Now.AddMinutes(-i) }, nowUtc: Now);
+            Assert.DoesNotContain("fact39", store.DescribeForWake("s", Now));
+            Assert.Contains("op=get", store.DescribeForWake("s", Now));
+            Assert.Contains("fact39", store.DescribeForWake("s", Now, everyFact: true));
+        }
+
+        [Fact]
+        public void AlarmsAboutDifferentWorkersAreKeptApart_AndTheNewestOfOneCounts()
+        {
+            string Key(string alarm) => StewardWatchdog.CoalescingKey(alarm);
+            Assert.Equal(Key("[watchdog recovery] About worker writer: stuck for 20 min"), Key("[watchdog recovery] About worker writer: stuck for 40 min"));
+            Assert.NotEqual(Key("[watchdog recovery] About worker writer: stuck"), Key("[watchdog recovery] About worker artist: stuck"));
+            Assert.Equal("watchdog", Key("[watchdog recovery] The last wake was stuck: twice."));
+        }
 
         [Fact]
         public void TheNewestFactsAreShownFirst_AndHowManyThereAre()
@@ -124,6 +169,17 @@ namespace Omnipotent.Tests.Demiurge
         }
 
         [Fact]
+        public void AStartWithoutAZoneIsUtc_WhereverTheServerStands()
+        {
+            StimulusHookRecord Timer(string start) => new() { SourceKind = "timer", RecognitionCriterion = "x", CreatedAt = Now.AddDays(-2), Enabled = true,
+                SourceSpecJson = "{\"intervalSeconds\":86400,\"firstRunUtc\":\"" + start + "\"}" };
+            string said = UpcomingTimers.Describe(new[] { Timer("2026-12-20T18:00:00") }, Now);
+            Assert.Contains("18:00", said);
+            Assert.Equal(UpcomingTimers.Describe(new[] { Timer("2026-12-20T18:00:00Z") }, Now), said);
+            Assert.Equal(said, UpcomingTimers.Describe(new[] { Timer("2026-12-20T20:00:00+02:00") }, Now)); // and a named one is honoured
+        }
+
+        [Fact]
         public void NothingChangesInTheListUntilATimerGoesOff()
         {
             var hooks = new[] { new StimulusHookRecord { SourceKind = "timer", SourceSpecJson = "{\"intervalSeconds\":7200}", RecognitionCriterion = "x", CreatedAt = Now.AddMinutes(-30) } };
@@ -165,6 +221,39 @@ namespace Omnipotent.Tests.Demiurge
             foreach (string useful in new[] { "Anna", "1,240 followers", "1999 USD" }) Assert.Contains(useful, kept);
         }
 
+        [Theory]
+        [InlineData("Client secret\nGq7-xPl2vRt9sKd", "Gq7-xPl2vRt9sKd")]                                   // the word above, the secret below
+        [InlineData("[{\"tag\":\"input\",\"label\":\"Client secret\",\"value\":\"plainwordsecret\"}]", "plainwordsecret")]
+        [InlineData("[{\"value\":\"plainwordsecret\",\"label\":\"API key\"}]", "plainwordsecret")]             // the label may come second
+        [InlineData("password: correcthorsebattery", "correcthorsebattery")]
+        [InlineData("Recovery codes\n8f3k-22md-qp01\nKeep them safe", "8f3k-22md-qp01")]
+        [InlineData("Your code is G7K2QP. It lasts ten minutes.", "G7K2QP")]
+        [InlineData("Enter the code WDJB-MJHT on your phone", "WDJB-MJHT")]
+        [InlineData("Signed in as anna. ya29a0AfH6SMBx7Qz31LkP9dT2 is active", "ya29a0AfH6SMBx7Qz31LkP9dT2")]    // no word says what it is
+        [InlineData("Open https://example.com/confirm?t=9fK2mPq7Xz4LbT8wRc3Vn6 to go on", "9fK2mPq7Xz4LbT8wRc3Vn6")]
+        [InlineData("saved: p\\\"ss w\u00f6rd1 in the file", "ss w\u00f6rd1")]                                       // as JSON writes the vault's own
+        [InlineData("https://example.com/?x=p%22ss%20w%C3%B6rd1", "p%22ss")]
+        public void SecretsInOtherShapesAreMaskedToo(string page, string secret)
+        {
+            string kept = StewardReadHistory.For("computer_browser_inspect", page, KliveAgentSecretGuard.WithKnown(), () => new[] { "p\"ss w\u00f6rd1" })!;
+            Assert.DoesNotContain(secret, kept);
+            Assert.Contains("[masked:", kept);
+        }
+
+        [Theory]
+        [InlineData("https://www.example.com/watch/UCx7Kq29LmZp31TtRv8WbQ4d")]   // which page it is
+        [InlineData("How to make 10 dollars a day in 2026: how-to-make-10-dollars-a-day-in-2026-step-by-step")]
+        [InlineData("Forgot password? Reset it. Password rules: at least 8")]
+        [InlineData("[{\"tag\":\"input\",\"label\":\"Shop name\",\"value\":\"Paper Garden\"}]")]
+        [InlineData("The Galaxy S24 costs 799 EUR, the iPhone15 899 EUR")]
+        [InlineData("Upload failed for /workspace/downloads/report-2026-q4-final-version.pdf")]
+        public void WhatOpensNoDoorIsKeptAsItWas(string page) =>
+            Assert.Equal(page, StewardReadHistory.For("computer_browser_inspect", page, KliveAgentSecretGuard.WithKnown(), () => Array.Empty<string>()));
+
+        [Fact]
+        public void WhatTheDevtoolsAnsweredIsNotKept() => // cookies and storage come out of there
+            Assert.Null(StewardReadHistory.For("computer_cdp", "{\"name\":\"session\"}", KliveAgentSecretGuard.WithKnown(), () => Array.Empty<string>()));
+
         [Fact]
         public void LongPagesAreCut_ClipboardsAreNotKept_AndOtherToolsAreLeftAlone()
         {
@@ -204,6 +293,19 @@ namespace Omnipotent.Tests.Demiurge
                 8_192, new StewardSettings().WorkSliceTokenBudget) with { OpenRouter = false };
             Assert.Equal(expected, policy.WorkSliceTokenBudget);
             Assert.Null(policy.OnOpenRouter);
+        }
+
+        /// <summary>A shortened conversation loses its older half without a word; a renewed one is asked for a note first.</summary>
+        [Theory]
+        [InlineData(1_000_000, 65_000)]
+        [InlineData(400_000, 32_000)]
+        [InlineData(128_000, 8_192)]
+        public void AConversationIsRenewedBeforeItWouldBeShortened(int window, int output)
+        {
+            var policy = DemiurgeContextBudget.CreateContextWindowPolicy(new OpenRouterRouteContextLimits(window, output, true, Array.Empty<OpenRouterModelContextLimit>()),
+                output, new StewardSettings().WorkSliceTokenBudget);
+            Assert.True(policy.CompactionTriggerTokens > policy.WorkSliceTokenBudget, $"{policy.CompactionTriggerTokens} against {policy.WorkSliceTokenBudget}");
+            Assert.True(policy.CompactionTriggerTokens < window);
         }
     }
 }

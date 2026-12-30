@@ -185,6 +185,43 @@ public class ToolCallArgumentsTests
     }
 
     [Fact]
+    public void NothingAtAll_IsAnEmptyCall_UnlessTheAnswerWasCutOff()
+    {
+        Assert.True(ToolCallArguments.Read("", "tool_calls").CanRun);
+        var cut = ToolCallArguments.Read("", "length");
+        Assert.False(cut.CanRun);
+        Assert.False(string.IsNullOrWhiteSpace(cut.Problem));
+    }
+
+    [Theory] // an argument that stands outside the object is not thrown away
+    [InlineData("timeout=5 {\"path\":\"a.txt\"}")]
+    [InlineData("path: /tmp/x {\"content\":\"y\"}")]
+    public void AnArgumentOutsideTheObject_IsNotDropped(string raw) => Assert.False(ToolCallArguments.Read(raw).CanRun);
+
+    /// <summary>The estimate counts a third too much. A conversation within its limit was shortened because of it.</summary>
+    [Fact]
+    public async Task OnceMeasured_AConversationIsShortenedByItsRealSize()
+    {
+        int real = 30_000;
+        var provider = new FakeProvider((_, _) => LlmSendingKit.Json(new JObject
+        {
+            ["id"] = "g", ["model"] = "m",
+            ["choices"] = new JArray(new JObject { ["index"] = 0, ["finish_reason"] = "stop", ["message"] = new JObject { ["role"] = "assistant", ["content"] = "ok" } }),
+            ["usage"] = new JObject { ["prompt_tokens"] = real, ["completion_tokens"] = 5, ["total_tokens"] = real + 5 },
+        }.ToString()));
+        var service = LlmSendingKit.Service(provider, LlmSendingKit.OnAddedRouter());
+        service.StartToolSession("measured", "SYSTEM", LlmConsumerCatalog.Callers.DemiurgeCommander);
+        void Say(int messages) { for (int i = 0; i < messages; i++) service.AppendUserMessageToToolSession("measured", new string('w', 6_000)); }
+        Say(20); // some 40,000 by the estimate, 30,000 in truth
+        Assert.False((await service.QueryToolSessionAsync("measured", Tools(), maxTokensOverride: 50, compactAboveTokensOverride: 50_000, contextWindowTokensOverride: 62_000)).ContextWasCompacted);
+        Say(8); // some 56,000 by the estimate, 42,000 in truth
+        real = 42_000;
+        Assert.False((await service.QueryToolSessionAsync("measured", Tools(), maxTokensOverride: 50, compactAboveTokensOverride: 50_000, contextWindowTokensOverride: 62_000)).ContextWasCompacted);
+        Say(8); // some 72,000 and 54,000: now it is too long
+        Assert.True((await service.QueryToolSessionAsync("measured", Tools(), maxTokensOverride: 50, compactAboveTokensOverride: 50_000, contextWindowTokensOverride: 62_000)).ContextWasCompacted);
+    }
+
+    [Fact]
     public void ARefusedConversation_StartsAfreshOncePerHalfHour()
     {
         var refused = new StewardWakeRecovery.RefusedConversations();

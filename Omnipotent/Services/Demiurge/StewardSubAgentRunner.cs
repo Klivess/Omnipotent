@@ -1165,7 +1165,7 @@ namespace Omnipotent.Services.Demiurge
             {
                 // The model holds less than it was thought to. Ended like any full conversation: the work goes straight on.
                 endedAtWorkSlice = true;
-                await parent.ForgetConversationAsync($"demiurge-agent-{stewardID}-{agent.AgentID}");
+                await parent.DropConversationAsync($"demiurge-agent-{stewardID}-{agent.AgentID}");
                 parent.RuntimeState.SetAgentResumeAction(stewardID, agent.AgentID, new StewardResumeAction
                 {
                     Kind = "work-slice",

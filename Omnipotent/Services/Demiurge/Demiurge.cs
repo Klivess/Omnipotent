@@ -2681,13 +2681,6 @@ namespace Omnipotent.Services.Demiurge
             catch (Exception) { return null; }
         }
 
-        /// <summary>The next wake starts a new conversation, from the full brief.</summary>
-        internal async Task ForgetConversationAsync(string sessionId)
-        {
-            var services = await GetServicesByType<KliveLLM.KliveLLM>();
-            if (services is { Length: > 0 }) ((KliveLLM.KliveLLM)services[0]).ResetSession(sessionId);
-        }
-
         /// <summary>
         /// Screenshots stay in a conversation so its beginning can be served from the cache, and add up to megabytes:
         /// AIRouter turned away one of 4.9 MB and took one of 3.9 MB. Before that the oldest go, all but the newest
@@ -3432,7 +3425,7 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>Ends an agent's LLM conversation, so its next wake opens a new one from the durable state.</summary>
         internal async Task DropConversationAsync(string sessionID)
         {
-            try { (await GetKliveLLM())?.ResetSession(sessionID); }
+            try { if (await GetServicesByType<KliveLLM.KliveLLM>() is { Length: > 0 } services) ((KliveLLM.KliveLLM)services[0]).ResetSession(sessionID); }
             catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: could not end the conversation {sessionID}"); }
         }
 
