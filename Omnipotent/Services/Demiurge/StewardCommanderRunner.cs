@@ -52,6 +52,7 @@ namespace Omnipotent.Services.Demiurge
         private readonly ConcurrentDictionary<string, ConcurrentQueue<InstantReplyNote>> instantReplies = new(StringComparer.Ordinal);
 
         private readonly StewardStimulusReceipts stimulusReceipts = new();
+        private readonly StewardWakeRecovery.RefusedConversations refusedConversations = new();
         private readonly StewardTimerTurns timerTurns = new();
         /// <summary>Stewards he resumed whose next wake has not started yet: that one never goes to a timer.</summary>
         private readonly ConcurrentDictionary<string, bool> resumeWaits = new(StringComparer.Ordinal);
@@ -1125,7 +1126,7 @@ namespace Omnipotent.Services.Demiurge
                         var contract = unfolded.IsValid
                             ? StewardToolContract.ValidateAndNormalize(toolName, argsJson, canonicalToolDefs)
                             : null;
-                        string? rejection = unfolded.ErrorText ?? (contract!.IsValid ? null : contract.ErrorText);
+                        string? rejection = StewardToolContract.UnreadableArguments(call) ?? unfolded.ErrorText ?? (contract!.IsValid ? null : contract.ErrorText);
                         if (rejection == null) argsJson = contract!.NormalizedArgumentsJson!;
                         // A rejected name is whatever the model wrote, so it stays out of the log.
                         using var watched = parent.ToolCallWatch?.Begin(rejection == null ? toolName : "a rejected tool", stewardID);
@@ -1427,6 +1428,13 @@ namespace Omnipotent.Services.Demiurge
                 string providerDetail = StewardProviderFailure.Describe(ex);
                 outcomePayloadJson = StewardProviderFailure.ToPayloadJson(ex);
                 DateTime retryAt = StewardWakeRecovery.AutomaticRetryAt(ex, flatFeeProvider);
+                // The model answered earlier in this wake, so it is this conversation the provider refuses. The
+                // next wake opens a new one from the durable state; nothing is gained by resting first.
+                if (modelResponses > 0 && refusedConversations.StartsAfresh(ex, stewardID, DateTime.UtcNow))
+                {
+                    retryAt = DateTime.UtcNow.AddSeconds(30);
+                    await parent.DropConversationAsync(SessionOf(stewardID));
+                }
                 // A provider failure is telemetry, never an autonomous Steward veto. Keep the
                 // circuit finite so a restored provider or adjusted route can recover itself.
                 failure.Retryable = true;

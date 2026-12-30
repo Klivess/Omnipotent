@@ -22,7 +22,7 @@ namespace Omnipotent.Services.Demiurge
         {
             "http_request",
             "grep", "search_code", "read_code_file", "list_code_directory", "get_global_path",
-            "read_file", "write_file", "list_files", "stat_file", "resolve_steward_path", "make_directory", "move_file", "copy_file", "delete_file", "mark_file_important",
+            "read_file", "write_file", "list_files", "stat_file", "resolve_steward_path", "make_directory", "move_file", "copy_file", "convert_to_pdf", "delete_file", "mark_file_important",
             "send_agent_message", "spawn_sub_agent",
             "create_stimulus_hook", "list_stimulus_hooks", "delete_stimulus_hook",
             "request_user_approval", "request_budget_increase", "record_money_spend",
@@ -36,7 +36,7 @@ namespace Omnipotent.Services.Demiurge
             "klivemail_list_mailboxes", "klivemail_create_mailbox", "klivemail_list_messages", "klivemail_get_message", "klivemail_wait_for_code", "klivemail_send",
             "recall_memories", "recall_memories_by_tag", "save_memory", "save_shortcut", "get_shortcuts", "delete_memory",
             "search_knowledge", "read_knowledge_doc", "web_search", "web_fetch",
-            "query_events", "cross_steward_search",
+            "query_events", "cross_steward_search", "background_jobs",
             "playbook_get", "playbook_save", "playbook_list",
         };
 

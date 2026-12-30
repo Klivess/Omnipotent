@@ -195,6 +195,8 @@ namespace Omnipotent.Data_Handling
             public static string DemiurgeDigestsDirectory => $"{DemiurgeDirectory}/Digests";
             public static string DemiurgeVaultsDirectory => $"{DemiurgeDirectory}/Vaults";
             public static string DemiurgeStimulusDirectory => $"{DemiurgeDirectory}/Stimulus";
+            /// <summary>Commands agents left running: one folder per command, with its record and, on the host, its output.</summary>
+            public static string DemiurgeBackgroundJobsDirectory => $"{DemiurgeDirectory}/BackgroundJobs";
             public static string DemiurgeContainersFile => $"{DemiurgeDirectory}/containers.json";
             /// <summary>The last picture of every agent computer, one JPEG per container ID.</summary>
             public static string DemiurgeScreensDirectory => $"{DemiurgeDirectory}/Screens";

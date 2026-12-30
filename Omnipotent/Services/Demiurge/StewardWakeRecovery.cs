@@ -105,6 +105,25 @@ internal sealed class StewardWakeRecovery
             ? DateTime.UtcNow.AddSeconds(ex.Kind == RemoteLLMFailureKind.RateLimited ? 60 : 30)
             : StewardProviderFailure.AutomaticRetryAt(ex, flatFeeProvider: flatFeeProvider);
 
+    /// <summary>
+    /// Conversations a provider refused, by agent. A 400 after answers in the same wake is about what the
+    /// conversation holds, and a new one starts within a minute instead of after the quarter of an hour a
+    /// wrong setting gets. Once per agent per half hour: a wake that breaks its conversation again rests as before.
+    /// </summary>
+    internal sealed class RefusedConversations
+    {
+        private static readonly TimeSpan Apart = TimeSpan.FromMinutes(30);
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTime> last = new(StringComparer.Ordinal);
+
+        public bool StartsAfresh(RemoteLLMException ex, string agent, DateTime now)
+        {
+            if (ex.Kind != RemoteLLMFailureKind.InvalidRequest) return false;
+            if (last.TryGetValue(agent, out var before) && now - before < Apart) return false;
+            last[agent] = now;
+            return true;
+        }
+    }
+
     internal static DateTime? BlockedUntil(StewardRuntimeState runtime, string agentID, DateTime now)
     {
         var circuit = runtime.Health.Circuit;

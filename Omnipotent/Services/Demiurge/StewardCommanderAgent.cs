@@ -557,12 +557,15 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
                     Obj(new { key = Str("GlobalPaths field name.") }, "key")),
 
                 Tool("run_powershell", "Run a PowerShell script on the HOST machine (where Omnipotent runs), in its security context (elevated if Omnipotent is). Use for real host operations: installs, service/process control, git, filesystem, diagnostics. This is the host, NOT your desktop container. Returns exit code + stdout + stderr.",
-                    Obj(new { script = Str("PowerShell script body."), timeoutSeconds = Num("Max seconds before the process tree is killed (default 120)."),  workingDirectory = Str("Optional directory under the shared /project volume; defaults to its root."), detach = Bool("Set true to launch DETACHED: the call returns immediately with the child PID (no wait, no stdout/stderr capture) and the child is not killed by this call's timeout (CREATE_BREAKAWAY_FROM_JOB). The caller is responsible for reaping (sentinel-file contract).") }, "script")),
+                    Obj(new { script = Str("PowerShell script body."), timeoutSeconds = Num("Max seconds before the process tree is killed (default 120)."),  workingDirectory = Str("Optional directory under the shared /project volume; defaults to its root."), detach = Bool("true for anything longer than a few minutes: the script goes on in the background, no timeout ends it, and you are woken once when it ends, with its exit code and last output.") }, "script")),
 
                 Tool("run_bash", "Run a Bash script on the HOST machine (WSL/Git Bash), in Omnipotent's security context. The host, NOT your desktop container. Returns exit code + stdout + stderr; says so if bash isn't installed.",
-                    Obj(new { script = Str("Bash script body."), timeoutSeconds = Num("Max seconds before the process tree is killed (default 120)."),  workingDirectory = Str("Optional directory under the shared /project volume; defaults to its root."), detach = Bool("Set true to launch DETACHED: the call returns immediately with the child PID (no wait, no stdout/stderr capture) and the child is not killed by this call's timeout (CREATE_BREAKAWAY_FROM_JOB). The caller is responsible for reaping (sentinel-file contract).") }, "script")),
+                    Obj(new { script = Str("Bash script body."), timeoutSeconds = Num("Max seconds before the process tree is killed (default 120)."),  workingDirectory = Str("Optional directory under the shared /project volume; defaults to its root."), detach = Bool("true for anything longer than a few minutes: the script goes on in the background, no timeout ends it, and you are woken once when it ends, with its exit code and last output.") }, "script")),
 
-                Tool("http_request", "Make an HTTP request; returns status + body (truncated). Reading any public address is free. To change something, use the service's OFFICIAL API with your OWN key: far quicker and steadier than its website where one exists (listings, posts, products, mail lists, ads). Create the key in the service's developer settings, store it with account_update or vault_save, and name it here as a token; it is filled in for you and only sent to its own service. Websites themselves are used in the browser.",
+                Tool("background_jobs", "The commands you left running with run_shell detach:true or computer_terminal background:true. You are woken when one ends, so this is never needed to wait for one: use it to see which run, to read the output so far, or to stop one.",
+                    Obj(new { action = new { type = "string", @enum = new[] { "list", "output", "stop" }, description = "list (default), output or stop." }, job = Str("The command's id, for output and stop.") }, Array.Empty<string>())),
+
+                Tool("http_request", "Make an HTTP request; returns status + body. A long body is shown as its start and end and kept whole in a file. Reading any public address is free. To change something, use the service's OFFICIAL API with your OWN key: far quicker and steadier than its website where one exists (listings, posts, products, mail lists, ads). Create the key in the service's developer settings, store it with account_update or vault_save, and name it here as a token; it is filled in for you and only sent to its own service. Websites themselves are used in the browser.",
                     Obj(new
                     {
                         url = Str("Absolute http(s) URL."),
@@ -577,8 +580,8 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
                         costUsd = Num("What this call costs in US dollars when it orders or pays for something; taken from the money budget. 0 when such a call costs nothing."),
                     }, "url")),
 
-                Tool("read_file", "Read a text file from the Steward volume (shared with your desktop containers at /project).",
-                    Obj(new { path = Str("Path relative to the volume root."), startLine = Num("Optional 1-based first line; default 1."), maxLines = Num("Optional maximum lines; default 400, cap 4000.") }, "path")),
+                Tool("read_file", "Read a text file from the Steward volume (shared with your desktop containers at /project), or from your own computer's /agent-runtime.",
+                    Obj(new { path = Str("Path relative to the volume root, or /agent-runtime/..."), startLine = Num("Optional 1-based first line; default 1."), maxLines = Num("Optional maximum lines; default 400, cap 4000.") }, "path")),
 
                 Tool("write_file", "Write a text file to the Steward volume. Creates directories as needed.",
                     Obj(new { path = Str("Path relative to the volume root."), content = Str("File content.") }, "path", "content")),
@@ -754,6 +757,16 @@ Token budget: ${steward.TokenBudgetUsd:0.##}. Real-money budget: ${steward.Money
             {
                 tools.RemoveAll(t => t.function.name == name);
                 tools.Add(replacement);
+            }
+            // The shared terminal tool, which here can also leave a command running and wake the agent for its end.
+            if (tools.Find(t => t.function.name == "computer_terminal") is { } terminal)
+            {
+                var schema = Newtonsoft.Json.Linq.JObject.FromObject(terminal.function.parameters);
+                schema["properties"]!["background"] = Newtonsoft.Json.Linq.JObject.FromObject(StewardBool(
+                    "true for anything longer than a few minutes (builds, downloads, renders, long tests): the call returns at once, your computer stays awake while the command runs, and you are woken once when it ends, with its exit code and last output."));
+                schema["properties"]!["timeoutSeconds"] = Newtonsoft.Json.Linq.JObject.FromObject(StewardNum(
+                    "Time limit. 1 to 900 seconds, default 120; with background:true up to 43200 (12 hours), default 7200."));
+                terminal.function.parameters = schema;
             }
             tools.Add(Tool("computer_window_state",
                 "Read the isolated desktop's active window and all visible window titles/classes as text. This does not require model image input or a working framebuffer and is the first diagnostic when focus is uncertain.",

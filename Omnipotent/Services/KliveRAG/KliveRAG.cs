@@ -436,11 +436,20 @@ namespace Omnipotent.Services.KliveRAG
 
         /// <summary>web_search tool: SearXNG results, optionally fetching+indexing the top results so
         /// their full text becomes searchable knowledge. Returns a formatted, cited block.</summary>
-        public async Task<string> WebSearchAsync(string query, int maxResults, int fetchTop, string? timeRange)
+        public async Task<string> WebSearchAsync(string query, int maxResults, int fetchTop, string? timeRange) =>
+            (await SearchWebAsync(query, maxResults, fetchTop, timeRange)).Text;
+
+        /// <summary>The same search, telling an answer (also "no results") from a search that did not work.</summary>
+        public async Task<(bool Answered, string Text)> SearchWebAsync(string query, int maxResults, int fetchTop, string? timeRange)
         {
-            if (string.IsNullOrWhiteSpace(query)) return "Error: empty query.";
+            if (string.IsNullOrWhiteSpace(query)) return (true, "Error: empty query.");
             var resp = await searxngClient.SearchAsync(query, Math.Clamp(maxResults, 1, 15), timeRange, cts.Token);
-            if (resp.Error != null && resp.Results.Count == 0) return resp.Error;
+            if (resp.Failed)
+                return (false, resp.Error ?? $"The search engines did not answer ({string.Join(", ", resp.UnresponsiveEngines)}). "
+                    + "This says nothing about whether there are results.");
+            if (resp.Results.Count == 0)
+                return (true, $"No results for \"{query}\". The search engines answered and found nothing for these words: try fewer or different ones"
+                    + (string.IsNullOrWhiteSpace(timeRange) ? "." : ", or no timeRange."));
 
             var sb = new StringBuilder();
             sb.AppendLine($"Web results for \"{query}\":");
@@ -461,7 +470,7 @@ namespace Omnipotent.Services.KliveRAG
             }
             if (resp.UnresponsiveEngines.Count > 0)
                 sb.AppendLine($"[note: unresponsive engines: {string.Join(", ", resp.UnresponsiveEngines)}]");
-            return sb.ToString().TrimEnd();
+            return (true, sb.ToString().TrimEnd());
         }
 
         /// <summary>web_fetch tool: fetch+index one URL and return its extracted text (token-capped).</summary>

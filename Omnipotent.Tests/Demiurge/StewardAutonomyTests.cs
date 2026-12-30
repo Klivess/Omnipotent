@@ -187,11 +187,19 @@ public sealed class StewardAutonomyTests
     }
 
     [Theory]
-    [InlineData("No results found.", true)]
-    [InlineData("0 results", true)]
-    [InlineData("1. How to earn on Hackforums — a long, genuinely useful result line about the topic", false)]
-    public void EmptySearchesAreFlaggedRatherThanBelieved(string body, bool empty)
-        => Assert.Equal(empty, StewardWebResearch.LooksEmpty(body));
+    [InlineData("Unfortunately, bots use DuckDuckGo too. Please complete the following challenge.", true)]
+    [InlineData("Our systems have detected unusual traffic from your computer network.", true)]
+    [InlineData("1. How to earn on Hackforums: a long, genuinely useful result line about the topic", false)]
+    public void ASearchPageThatAsksForAHumanIsNoAnswer(string body, bool wall)
+        => Assert.Equal(wall, StewardWebResearch.LooksLikeSearchWall(body));
+
+    [Fact]
+    public void ABrowserSearchCarriesTheWordsAndTheAge()
+    {
+        var searches = StewardWebResearch.BrowserSearches("c# \"a & b\"", "week");
+        Assert.EndsWith("?q=c%23%20%22a%20%26%20b%22&df=w", searches[0].Url);
+        Assert.All(searches, s => Assert.True(Uri.TryCreate(s.Url, UriKind.Absolute, out _)));
+    }
 
     [Fact]
     public void CloudflareObfuscatedEmailsAreRecovered()

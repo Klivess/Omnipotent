@@ -320,7 +320,9 @@ namespace Omnipotent.Services.Demiurge.Containers
             var body = new Dictionary<string, object?>
             {
                 ["timeoutSeconds"] = seconds,
-                ["maxOutputBytes"] = 64 * 1024,
+                // A command's output is saved whole for the agent when it is long. Programs run by argv are the
+                // harness's own helpers, which answer in a few KB.
+                ["maxOutputBytes"] = argv != null ? 64 * 1024 : 1024 * 1024,
                 ["cwd"] = workingDirectory,
             };
             if (argv != null) body["argv"] = argv; else body["command"] = command;

@@ -123,6 +123,9 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>Per-tool-result truncation inside a wake.</summary>
         public const int ToolResultBudget = 2400;
 
+        /// <summary>One computer_terminal result: a command's status, both its streams and the errors in them.</summary>
+        public const int TerminalResultBudget = 4000;
+
         /// <summary>
         /// Verbatim excerpt of how the PREVIOUS wake ended, replayed at the top of the next one. Each wake
         /// starts a fresh session, so this is the only fine-grained carry-over; everything else is

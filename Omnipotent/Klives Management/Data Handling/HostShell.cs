@@ -1,5 +1,7 @@
 ﻿using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace Omnipotent.Data_Handling
 {
@@ -35,17 +37,22 @@ namespace Omnipotent.Data_Handling
 
         private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(120);
 
+        /// <summary>Characters kept from the start of each stream; the last 64K are kept besides. A caller
+        /// that saves long output to a file asks for more.</summary>
+        private const int DefaultKeptChars = 64 * 1024;
+
         /// <summary>
         /// Runs a PowerShell script. Prefers PowerShell 7 (pwsh) and falls back to Windows
         /// PowerShell (powershell.exe). Runs with -NoProfile -NonInteractive and ExecutionPolicy
         /// Bypass so an unsigned throwaway script isn't blocked.
         /// </summary>
-        public static Task<ShellResult> RunPowerShellAsync(string script, TimeSpan? timeout = null, string? workingDir = null, CancellationToken ct = default)
+        public static Task<ShellResult> RunPowerShellAsync(string script, TimeSpan? timeout = null, string? workingDir = null, CancellationToken ct = default,
+            int keptChars = DefaultKeptChars)
         {
             string exe = ResolveOnPath("pwsh.exe") ?? ResolveOnPath("pwsh") ?? "powershell.exe";
             return RunWithScriptFileAsync(exe,
                 file => $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{file}\"",
-                ".ps1", WrapPowerShell(script), timeout, workingDir, "powershell", ct);
+                ".ps1", WrapPowerShell(script), timeout, workingDir, "powershell", ct, keptChars);
         }
 
         /// <summary>PowerShell itself exits zero after many failed native commands. Capture the
@@ -66,7 +73,8 @@ namespace Omnipotent.Data_Handling
         /// Runs a Bash script. Resolves bash from PATH (WSL/Git Bash on Windows). Returns a clear
         /// error result if no bash is installed rather than throwing.
         /// </summary>
-        public static async Task<ShellResult> RunBashAsync(string script, TimeSpan? timeout = null, string? workingDir = null, CancellationToken ct = default)
+        public static async Task<ShellResult> RunBashAsync(string script, TimeSpan? timeout = null, string? workingDir = null, CancellationToken ct = default,
+            int keptChars = DefaultKeptChars)
         {
             string? bash = ResolveOnPath("bash.exe") ?? ResolveOnPath("bash");
             if (bash == null)
@@ -77,7 +85,7 @@ namespace Omnipotent.Data_Handling
             try
             {
                 return await RunProcessAsync(bash, "--noprofile --norc -s", timeout ?? DefaultTimeout,
-                    workingDir, "bash", ct, script.Replace("\r\n", "\n"));
+                    workingDir, "bash", ct, script.Replace("\r\n", "\n"), keptChars);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
@@ -88,13 +96,13 @@ namespace Omnipotent.Data_Handling
 
         private static async Task<ShellResult> RunWithScriptFileAsync(
             string exe, Func<string, string> argsFor, string ext, string script,
-            TimeSpan? timeout, string? workingDir, string label, CancellationToken ct)
+            TimeSpan? timeout, string? workingDir, string label, CancellationToken ct, int keptChars)
         {
             string tempFile = Path.Combine(Path.GetTempPath(), "omni-shell-" + Guid.NewGuid().ToString("N") + ext);
             try
             {
                 await File.WriteAllTextAsync(tempFile, script, ct);
-                return await RunProcessAsync(exe, argsFor(tempFile), timeout ?? DefaultTimeout, workingDir, label, ct);
+                return await RunProcessAsync(exe, argsFor(tempFile), timeout ?? DefaultTimeout, workingDir, label, ct, keptChars: keptChars);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex)
@@ -108,7 +116,7 @@ namespace Omnipotent.Data_Handling
         }
 
         private static async Task<ShellResult> RunProcessAsync(string exe, string arguments, TimeSpan timeout, string? workingDir, string label, CancellationToken ct,
-            string? standardInput = null)
+            string? standardInput = null, int keptChars = DefaultKeptChars)
         {
             var psi = new ProcessStartInfo
             {
@@ -127,8 +135,8 @@ namespace Omnipotent.Data_Handling
             // Output is kept as a bounded head and tail, never whole: a script printing gigabytes
             // (a huge Get-Content, an endless loop) used to grow inside the shared process until
             // the timeout, which can run to 15 minutes.
-            var stdout = new BoundedCapture();
-            var stderr = new BoundedCapture();
+            var stdout = new BoundedCapture(keptChars);
+            var stderr = new BoundedCapture(keptChars);
 
             if (!proc.Start())
                 return new ShellResult(-1, "", $"Failed to start {exe}.", false, label);
@@ -195,12 +203,11 @@ namespace Omnipotent.Data_Handling
         }
 
         /// <summary>
-        /// Keeps the first and last 64K characters of a stream plus a count of what was dropped
+        /// Keeps the first characters of a stream and its last 64K, plus a count of what was dropped
         /// between them. Callers cap the text far lower than this before an agent sees it.
         /// </summary>
-        private sealed class BoundedCapture
+        private sealed class BoundedCapture(int headChars)
         {
-            private const int HeadChars = 64 * 1024;
             private const int TailChars = 64 * 1024;
             private readonly object gate = new();
             private readonly StringBuilder head = new();
@@ -215,7 +222,7 @@ namespace Omnipotent.Data_Handling
                 lock (gate)
                 {
                     total += data.Length;
-                    int toHead = Math.Min(HeadChars - head.Length, data.Length);
+                    int toHead = Math.Min(headChars - head.Length, data.Length);
                     if (toHead > 0)
                     {
                         head.Append(data[..toHead]);
@@ -257,167 +264,207 @@ namespace Omnipotent.Data_Handling
             }
         }
 
-        /// <summary>Resolves an executable name against PATH (and PATHEXT-less direct hit), else null.</summary>
-        /// <summary>Result of a detached launch: the child PID and its interpreter. No output
-        /// capture and no waiting happen; the caller owns the reap (sentinel-file contract).</summary>
-        public sealed record DetachedShellResult(int Pid, string Interpreter)
-        {
-            /// <summary>Agent-facing block: the launch is fire-and-forget.</summary>
-            public string Format(int maxChars = 16000)
-            {
-                string s = $"[{Interpreter}] DETACHED - pid {Pid}. The child runs independently: no stdout/stderr capture, not killed by any timeout. Use the sentinel-file contract to detect completion.";
-                return s.Length <= maxChars ? s : s[..maxChars];
-            }
-        }
+        // ── background scripts ──
 
-        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
-        private struct DetachStartupInfo
-        {
-            public uint cb;
-            public IntPtr lpReserved;
-            public string? lpDesktop;
-            public string? lpTitle;
-            public int dwX;
-            public int dwY;
-            public int dwXSize;
-            public int dwYSize;
-            public int dwXCountChars;
-            public int dwYCountChars;
-            public int dwFillAttribute;
-            public uint dwFlags;
-            public short wShowWindow;
-            public short cbReserved2;
-            public IntPtr lpReserved2;
-            public IntPtr hStdInput;
-            public IntPtr hStdOutput;
-            public IntPtr hStdError;
-        }
+        /// <summary>The script's stdout and stderr, in the folder it was started in.</summary>
+        public const string BackgroundOutputFile = "output.log";
+        /// <summary>The script's exit code. It is there once the script has ended, whoever is still watching.</summary>
+        public const string BackgroundExitFile = "exit";
 
-        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
-        private struct DetachProcessInfo
-        {
-            public IntPtr hProcess;
-            public IntPtr hThread;
-            public uint dwProcessId;
-            public uint dwThreadId;
-        }
-
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
-        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
-        private static extern bool CreateProcessW(
-            string? lpApplicationName,
-            System.Text.StringBuilder lpCommandLine,
-            IntPtr lpProcessAttributes,
-            IntPtr lpThreadAttributes,
-            [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)] bool bInheritHandles,
-            uint dwCreationFlags,
-            IntPtr lpEnvironment,
-            string? lpCurrentDirectory,
-            ref DetachStartupInfo lpStartupInfo,
-            out DetachProcessInfo lpProcessInformation);
-
-        [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
-        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
-        private static extern bool CloseHandle(IntPtr hObject);
-
-        const uint CREATE_NO_WINDOW = 0x08000000;
-        // NOTE: do NOT add DETACHED_PROCESS (0x08) here. It tells the OS the child is a
-        // console process with no console that cannot use std/console handles; PowerShell
-        // and bash expect a console, so the child initializes and self-exits 0 before it
-        // ever reads its script. CREATE_NO_WINDOW gives a hidden-but-valid console instead,
-        // and CREATE_BREAKAWAY_FROM_JOB already keeps the child out of any job object.
-        const uint CREATE_BREAKAWAY_FROM_JOB = 0x01000000;
+        /// <summary>A script running on its own. The start time tells the process from a later one with the same pid.</summary>
+        public sealed record BackgroundShell(int Pid, DateTime StartedUtc, string Interpreter);
 
         /// <summary>
-        /// Launches a PowerShell job DETACHED: returns the child PID immediately, capturing
-        /// nothing and waiting on nothing. CREATE_BREAKAWAY_FROM_JOB keeps the child out of
-        /// any job object the host runs under, so the caller's timeout or death cannot kill
-        /// the job. The temp script file is left in place for the lifetime of the child; the
-        /// OS reclaims it. The caller owns completion detection (sentinel-file contract).
+        /// Starts a PowerShell script that outlives this call and this process: its output and its exit code go to
+        /// files in <paramref name="folder"/>, so whoever asks later finds them, also after a restart.
         /// </summary>
-        public static async Task<DetachedShellResult> RunPowerShellDetachedAsync(string script, string? workingDir = null, CancellationToken ct = default)
+        public static Task<BackgroundShell> StartPowerShellAsync(string script, string folder, string? workingDir = null, CancellationToken ct = default)
         {
             string exe = ResolveOnPath("pwsh.exe") ?? ResolveOnPath("pwsh") ?? "powershell.exe";
-            string tempFile = Path.Combine(Path.GetTempPath(), "omni-shell-" + Guid.NewGuid().ToString("N") + ".ps1");
+            // With a byte order mark: Windows PowerShell reads a script without one in the system's code page.
+            return StartInBackgroundAsync(folder, "script.ps1", new UTF8Encoding(true).GetPreamble().Concat(Encoding.UTF8.GetBytes(WrapPowerShell(script))).ToArray(),
+                $"\"{exe}\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%~dp0script.ps1\"", workingDir, "powershell", ct);
+        }
+
+        /// <summary>Starts a Bash script the same way (see <see cref="StartPowerShellAsync"/>). It is read from stdin,
+        /// for the reason <see cref="RunBashAsync"/> gives.</summary>
+        public static Task<BackgroundShell> StartBashAsync(string script, string folder, string? workingDir = null, CancellationToken ct = default)
+        {
+            string bash = ResolveOnPath("bash.exe") ?? ResolveOnPath("bash")
+                ?? throw new FileNotFoundException("bash is not installed or not on PATH on this host (install WSL or Git Bash, or use PowerShell).");
+            // Git Bash writes nothing to a file it may only append to. It gets the plain right to write, and opens the
+            // file again for appending itself. The bash in Windows' own folder is WSL, which writes like any program.
+            bool gitBash = !bash.StartsWith(Environment.GetFolderPath(Environment.SpecialFolder.Windows), StringComparison.OrdinalIgnoreCase);
+            return StartInBackgroundAsync(folder, "script.sh",
+                Encoding.UTF8.GetBytes((gitBash ? "exec >>/proc/self/fd/1 2>&1; " : "") + (script ?? "").Replace("\r\n", "\n")),
+                $"\"{bash}\" --noprofile --norc -s < \"%~dp0script.sh\"", workingDir, "bash", ct, appendOnly: !gitBash);
+        }
+
+        private static async Task<BackgroundShell> StartInBackgroundAsync(string folder, string scriptFile, byte[] script,
+            string command, string? workingDir, string label, CancellationToken ct, bool appendOnly = true)
+        {
+            folder = Path.GetFullPath(folder);
+            Directory.CreateDirectory(folder);
+            await File.WriteAllBytesAsync(Path.Combine(folder, scriptFile), script, ct);
+            // cmd waits for the interpreter and writes its exit code, also when the script ends itself with exit.
+            // The rename makes the code appear whole.
+            await File.WriteAllTextAsync(Path.Combine(folder, "run.cmd"),
+                "@echo off\r\nchcp 65001 >nul\r\n" + command + "\r\n" +
+                $">\"%~dp0{BackgroundExitFile}.tmp\" echo %ERRORLEVEL%\r\n" +
+                $"move /y \"%~dp0{BackgroundExitFile}.tmp\" \"%~dp0{BackgroundExitFile}\" >nul\r\n", new UTF8Encoding(false), ct);
+            string dir = string.IsNullOrWhiteSpace(workingDir) || !Directory.Exists(workingDir) ? Path.GetTempPath() : workingDir;
+            string cmd = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+            int pid = await Task.Run(() => StartDetached($"\"{cmd}\" /d /s /c \"\"{Path.Combine(folder, "run.cmd")}\"\"", dir,
+                Path.Combine(folder, BackgroundOutputFile), appendOnly), ct);
+            return new BackgroundShell(pid, StartTimeOf(pid) ?? DateTime.UtcNow, label);
+        }
+
+        /// <summary>When the process with this pid started, or null when there is none.</summary>
+        public static DateTime? StartTimeOf(int pid)
+        {
             try
             {
-                await File.WriteAllTextAsync(tempFile, WrapPowerShell(script), ct);
+                using var process = Process.GetProcessById(pid);
+                return process.HasExited ? null : process.StartTime.ToUniversalTime();
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            return await StartDetachedAsync(exe, $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{tempFile}\"", workingDir, "powershell");
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception) { return null; }
         }
+
+        /// <summary>Whether this very process still runs, not a later one that got its pid.</summary>
+        public static bool IsRunning(int pid, DateTime startedUtc) =>
+            StartTimeOf(pid) is { } started && (started - startedUtc).Duration() < TimeSpan.FromSeconds(5);
+
+        /// <summary>Ends a background script and everything it started. False when it is not running.</summary>
+        public static bool Stop(int pid, DateTime startedUtc)
+        {
+            if (!IsRunning(pid, startedUtc)) return false;
+            try
+            {
+                using var process = Process.GetProcessById(pid);
+                process.Kill(entireProcessTree: true);
+                return true;
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { return false; }
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct StartupInfoEx
+        {
+            public uint cb;
+            public IntPtr lpReserved, lpDesktop, lpTitle;
+            public int dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute;
+            public uint dwFlags;
+            public short wShowWindow, cbReserved2;
+            public IntPtr lpReserved2, hStdInput, hStdOutput, hStdError;
+            public IntPtr lpAttributeList;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ProcessInfo
+        {
+            public IntPtr hProcess, hThread;
+            public uint dwProcessId, dwThreadId;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct SecurityAttributes
+        {
+            public int nLength;
+            public IntPtr lpSecurityDescriptor;
+            [MarshalAs(UnmanagedType.Bool)] public bool bInheritHandle;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CreateProcessW(string? lpApplicationName, StringBuilder lpCommandLine, IntPtr lpProcessAttributes,
+            IntPtr lpThreadAttributes, [MarshalAs(UnmanagedType.Bool)] bool bInheritHandles, uint dwCreationFlags, IntPtr lpEnvironment,
+            string? lpCurrentDirectory, ref StartupInfoEx lpStartupInfo, out ProcessInfo lpProcessInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern SafeFileHandle CreateFileW(string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+            ref SecurityAttributes lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool InitializeProcThreadAttributeList(IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool UpdateProcThreadAttribute(IntPtr lpAttributeList, uint dwFlags, IntPtr attribute, IntPtr lpValue,
+            IntPtr cbSize, IntPtr lpPreviousValue, IntPtr lpReturnSize);
+
+        [DllImport("kernel32.dll")]
+        private static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        // NOTE: do NOT add DETACHED_PROCESS (0x08) here. It tells the OS the child is a console process with no
+        // console that cannot use std/console handles; PowerShell and bash expect a console, so the child
+        // initializes and self-exits 0 before it ever reads its script. CREATE_NO_WINDOW gives a hidden-but-valid
+        // console instead, and CREATE_BREAKAWAY_FROM_JOB already keeps the child out of any job object.
+        private const uint CREATE_NO_WINDOW = 0x08000000, CREATE_BREAKAWAY_FROM_JOB = 0x01000000, EXTENDED_STARTUPINFO_PRESENT = 0x00080000;
+        private const uint STARTF_USESTDHANDLES = 0x100, FILE_APPEND_DATA = 0x4, GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000, SYNCHRONIZE = 0x100000;
+        private const uint ShareAll = 0x7, OPEN_EXISTING = 3, OPEN_ALWAYS = 4;
+        private static readonly IntPtr PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002;
 
         /// <summary>
-        /// Launches a Bash job DETACHED (see <see cref="RunPowerShellDetachedAsync"/>). The
-        /// script goes to a temp file the child reads; the caller owns completion detection
-        /// (sentinel-file contract).
+        /// Starts a process that nothing of ours waits for or kills, with its output going to a file. It gets
+        /// exactly its three standard handles: passing on every inheritable one would hand it the pipes of a
+        /// script another agent is running, which then never sees the end of its output.
         /// </summary>
-        public static async Task<DetachedShellResult> RunBashDetachedAsync(string script, string? workingDir = null, CancellationToken ct = default)
+        private static int StartDetached(string commandLine, string workingDirectory, string outputFile, bool appendOnly)
         {
-            string? bash = ResolveOnPath("bash.exe") ?? ResolveOnPath("bash");
-            if (bash == null) throw new FileNotFoundException("bash is not installed or not on PATH on this host (install WSL or Git Bash, or use PowerShell).");
-            string tempFile = Path.Combine(Path.GetTempPath(), "omni-shell-" + Guid.NewGuid().ToString("N") + ".sh");
+            var inheritable = new SecurityAttributes { nLength = Marshal.SizeOf<SecurityAttributes>(), bInheritHandle = true };
+            // With append access only, every write goes to the end: a file cut short while the script runs stays short.
+            using var output = CreateFileW(outputFile, appendOnly ? FILE_APPEND_DATA | SYNCHRONIZE : GENERIC_WRITE, ShareAll, ref inheritable, OPEN_ALWAYS, 0, IntPtr.Zero);
+            if (output.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "The output file could not be opened.");
+            using var input = CreateFileW("NUL", GENERIC_READ, ShareAll, ref inheritable, OPEN_EXISTING, 0, IntPtr.Zero);
+            if (input.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+
+            IntPtr size = IntPtr.Zero;
+            InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
+            IntPtr attributes = Marshal.AllocHGlobal(size), handles = Marshal.AllocHGlobal(2 * IntPtr.Size);
+            bool initialized = false;
             try
             {
-                await File.WriteAllTextAsync(tempFile, (script ?? "").Replace("\r\n", "\n"), ct);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            return await StartDetachedAsync(bash, $"--noprofile --norc \"{tempFile}\"", workingDir, "bash");
-        }
-
-        private static async Task<DetachedShellResult> StartDetachedAsync(string exe, string arguments, string? workingDir, string label)
-        {
-            string? dir = string.IsNullOrWhiteSpace(workingDir) || !Directory.Exists(workingDir)
-                ? Path.GetTempPath() : workingDir;
-            // CreateProcessW wants the full command line; quote the image path because the
-            // temp working directory differs from the exe's own directory.
-            string commandLine = $"\"{exe}\" {arguments}";
-            var cmdLine = new System.Text.StringBuilder(commandLine);
-            var si = new DetachStartupInfo { cb = (uint)System.Runtime.InteropServices.Marshal.SizeOf<DetachStartupInfo>() };
-            var pi = new DetachProcessInfo();
-            // The last error is per thread: read it inside the lambda, on the thread that made the
-            // call, not after the await, which may resume elsewhere.
-            var (ok, winErr) = await Task.Run(() =>
-            {
-                bool started = CreateProcessW(
-                    null, cmdLine, IntPtr.Zero, IntPtr.Zero, false,
-                    CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB,
-                    IntPtr.Zero, dir, ref si, out pi);
-                return (started, started ? 0 : System.Runtime.InteropServices.Marshal.GetLastWin32Error());
-            });
-            if (!ok)
-            {
-                // ACCESS_DENIED (5) means this process is a NON-PRIMARY member of a job object, so the OS
-                // refuses CREATE_BREAKAWAY_FROM_JOB. Fall back to a plain no-window child: it still escapes
-                // the caller's timeout/kill via the sentinel-file contract, it just stays in the parent job
-                // (a host that closes its job with KILL_ON_JOB_CLOSE would take the child down with it).
-                if (winErr == 5)
+                Marshal.WriteIntPtr(handles, 0, output.DangerousGetHandle());
+                Marshal.WriteIntPtr(handles, IntPtr.Size, input.DangerousGetHandle());
+                initialized = InitializeProcThreadAttributeList(attributes, 1, 0, ref size);
+                if (!initialized || !UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles,
+                        2 * IntPtr.Size, IntPtr.Zero, IntPtr.Zero))
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+                var startup = new StartupInfoEx
                 {
-                    si = new DetachStartupInfo { cb = (uint)System.Runtime.InteropServices.Marshal.SizeOf<DetachStartupInfo>() };
-                    pi = new DetachProcessInfo();
-                    var (fallbackOk, fallbackErr) = await Task.Run(() =>
+                    cb = (uint)Marshal.SizeOf<StartupInfoEx>(), dwFlags = STARTF_USESTDHANDLES, lpAttributeList = attributes,
+                    hStdInput = input.DangerousGetHandle(), hStdOutput = output.DangerousGetHandle(), hStdError = output.DangerousGetHandle(),
+                };
+                // ACCESS_DENIED means a job object this process is in does not let a child leave it. Without
+                // leaving, the script still outlives the call; only a host that ends its whole job takes it along.
+                foreach (uint leave in new[] { CREATE_BREAKAWAY_FROM_JOB, 0u })
+                {
+                    if (CreateProcessW(null, new StringBuilder(commandLine), IntPtr.Zero, IntPtr.Zero, true,
+                            CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT | leave, IntPtr.Zero, workingDirectory, ref startup, out var started))
                     {
-                        bool started = CreateProcessW(
-                            null, cmdLine, IntPtr.Zero, IntPtr.Zero, false,
-                            CREATE_NO_WINDOW,
-                            IntPtr.Zero, dir, ref si, out pi);
-                        return (started, started ? 0 : System.Runtime.InteropServices.Marshal.GetLastWin32Error());
-                    });
-                    if (!fallbackOk)
-                        throw new System.ComponentModel.Win32Exception(
-                            fallbackErr, "Failed to start detached " + label + " (fallback).");
+                        CloseHandle(started.hThread);
+                        CloseHandle(started.hProcess);
+                        return (int)started.dwProcessId;
+                    }
+                    int error = Marshal.GetLastWin32Error();
+                    if (leave == 0 || error != 5) throw new System.ComponentModel.Win32Exception(error, $"The script could not be started (Windows error {error}).");
                 }
-                else
-                {
-                    throw new System.ComponentModel.Win32Exception(winErr, "Failed to start detached " + label + " (win32 err " + winErr + ").");
-                }
+                throw new InvalidOperationException("The script could not be started.");
             }
-            uint pid = pi.dwProcessId;
-            try { CloseHandle(pi.hProcess); } catch { }
-            try { CloseHandle(pi.hThread); } catch { }
-            return new DetachedShellResult((int)pid, label);
+            finally
+            {
+                if (initialized) DeleteProcThreadAttributeList(attributes);
+                Marshal.FreeHGlobal(attributes);
+                Marshal.FreeHGlobal(handles);
+            }
         }
 
+        /// <summary>Resolves an executable name against PATH (and PATHEXT-less direct hit), else null.</summary>
         private static string? ResolveOnPath(string exe)
         {
             try

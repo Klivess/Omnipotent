@@ -500,9 +500,28 @@ namespace Omnipotent.Services.Demiurge
                 catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: artifact retention sweep failed"); }
                 try { Files.CleanupExpiredUploads(); }
                 catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: expired shared-file upload cleanup failed"); }
+                try
+                {
+                    foreach (string stewardID in Store.ListStewards().Select(s => s.StewardID))
+                    {
+                        StewardToolOutput.Sweep(stewardID, DateTime.UtcNow);
+                        BackgroundJobs?.Sweep(stewardID, DateTime.UtcNow);
+                    }
+                }
+                catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: cleanup of saved tool output failed"); }
                 try { await ReapContainersAsync(); }
                 catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: container reap failed"); }
             }, null, TimeSpan.FromMinutes(10), TimeSpan.FromHours(1));
+
+            BackgroundJobs?.Dispose();
+            BackgroundJobs = new StewardBackgroundJobs(Data_Handling.OmniPaths.GetPath(Data_Handling.OmniPaths.GlobalPaths.DemiurgeBackgroundJobsDirectory),
+                ReportBackgroundJobAsync, msg => ServiceLog(msg),
+                text => StewardToolOutput.MaskInParts(text, GetKliveAgentService() is { } agent ? part => agent.SecretGuard.MaskText(part) : null))
+            {
+                // One that is missing was deleted, unless the whole index could not be read just now.
+                StewardIsOver = stewardID => Store.GetSteward(stewardID) is { } steward
+                    ? steward.Status is StewardStatus.Completed or StewardStatus.Archived : Store.ListStewards().Count > 0,
+            };
 
             // Phase 4: stimulus bus.
             Hooks = new StimulusHookStore(EventLog);
@@ -615,6 +634,9 @@ namespace Omnipotent.Services.Demiurge
             // Replay durable undelivered stimuli, then arm the source adapters.
             try { Bus.Replay(); Adapters.ArmAll(); }
             catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: stimulus replay/arm failed"); }
+            // Before the desktops: a computer with a command running in it must be known as busy when they start.
+            try { BackgroundJobs.Resume(); }
+            catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: background commands of the last run could not be taken up"); }
 
             try { await InitialiseDesktopsAsync(); }
             catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: desktop init failed (non-fatal)"); }
@@ -644,6 +666,7 @@ namespace Omnipotent.Services.Demiurge
             try { reportScheduler?.Stop(); } catch { }
             reportScheduler = null;
             try { Adapters?.Dispose(); } catch { }
+            try { BackgroundJobs?.Dispose(); } catch { }
             try { Desktops?.StopSupervision(); } catch { }
             // Before the wakes: cancelling one releases its stimuli, which the next start replays.
             try { StimulusQueue?.Stop(); } catch { }
@@ -718,7 +741,7 @@ namespace Omnipotent.Services.Demiurge
             if (steward.Status is not (StewardStatus.Active or StewardStatus.Planning)) return Task.FromResult<string?>(null);
 
             string trigger = StimulusTriggerText(env);
-            bool directed = env.SourceKind == "inter-agent";
+            bool directed = env.SourceKind is "inter-agent" or BackgroundJobSource;
             bool toCommander = string.IsNullOrEmpty(env.DestinationAgentID) || env.DestinationAgentID == "commander";
             var agent = toCommander ? null : SubAgents.ListActive(steward.StewardID)
                 .FirstOrDefault(a => string.Equals(a.AgentID, env.DestinationAgentID, StringComparison.OrdinalIgnoreCase));
@@ -767,6 +790,52 @@ namespace Omnipotent.Services.Demiurge
             // Other stimulus kinds remain queued until they can start their own bounded wake.
             return Task.FromResult(SubAgentRunner.Wake(steward, agent, trigger,
                 queueIfBusy: directed, fromStimulusQueue: true));
+        }
+
+        /// <summary>The end of a command an agent left running. It is addressed to that agent like a message: a wake that
+        /// is under way takes it up, otherwise it starts one.</summary>
+        private const string BackgroundJobSource = "background-job";
+
+        internal StewardBackgroundJobs? BackgroundJobs { get; private set; }
+
+        private async Task ReportBackgroundJobAsync(BackgroundJob job)
+        {
+            string verdict = $"Your background command {job.Ending}.";
+            var envelope = new StimulusEnvelope
+            {
+                StewardID = job.StewardID,
+                HookID = BackgroundJobSource,
+                SourceKind = BackgroundJobSource,
+                Verdict = verdict,
+                Payload = job.Report ?? "",
+            };
+            await StimulusQueue.EnqueueAsync(envelope, job.AgentID);
+            EventLog.Append(new StewardEvent
+            {
+                StewardID = job.StewardID,
+                AgentID = job.AgentID,
+                Type = StewardEventTypes.Stimulus,
+                Author = "stimulus",
+                Text = $"[{BackgroundJobSource}] {verdict}\n{job.Command}",
+                StimulusID = envelope.EnvelopeID,
+            });
+        }
+
+        /// <summary>
+        /// A computer_terminal call with background:true, rewritten into the short command that starts it. Null when
+        /// it is not one, or when the terminal tool itself refuses the command and says why.
+        /// </summary>
+        private (BackgroundJob Job, string ArgsJson)? PrepareBackgroundCommand(Steward steward, string agentID, string? containerID, string toolName, JObject args)
+        {
+            string command = (string?)args["command"] ?? "";
+            if (toolName != "computer_terminal" || (bool?)args["background"] != true
+                || string.IsNullOrWhiteSpace(command) || ContainerToolAdapter.UsesSharedPlatformRuntime(command)) return null;
+            if (BackgroundJobs == null || containerID == null)
+                throw new InvalidOperationException("Your computer is not ready for a background command yet. Try again in a moment.");
+            var (job, launch) = BackgroundJobs.PrepareInComputer(steward.StewardID, agentID,
+                StewardAgentRuntime.Segment(steward.DesktopAllocation, agentID), containerID, command, (string?)args["workingDirectory"],
+                (int?)args["timeoutSeconds"] ?? StewardBackgroundJobs.DefaultComputerSeconds);
+            return (job, new JObject { ["command"] = launch, ["timeoutSeconds"] = 60 }.ToString(Formatting.None));
         }
 
         /// <summary>What the woken agent reads. For an outside source the triage verdict is fenced with the
@@ -2818,7 +2887,10 @@ namespace Omnipotent.Services.Demiurge
                 SaveMemoryAsync = SaveKliveAgentMemoryAsync,
                 SearchKnowledgeAsync = RagSearchKnowledgeAsync,
                 ReadKnowledgeDocAsync = RagReadKnowledgeDocAsync,
-                WebSearchAsync = RagWebSearchAsync,
+                BackgroundJobs = BackgroundJobs,
+                RunInComputerAsync = (command, seconds, ct2) => DispatchComputerToolAsync(steward, actingAgentID, "computer_terminal",
+                    JsonConvert.SerializeObject(new { command, timeoutSeconds = seconds }), ct2),
+                WebSearchAsync = (query, maxResults, fetchTop, timeRange) => RagWebSearchAsync(query, maxResults, fetchTop, timeRange, steward, actingAgentID, ct),
                 WebFetchAsync = url => RagWebFetchAsync(url, steward, actingAgentID, ct),
             };
         /// <summary>
@@ -3240,28 +3312,60 @@ namespace Omnipotent.Services.Demiurge
             return Task.FromResult(rag.GetDoc(docId, maxTokens) ?? $"No document with id '{docId}'.");
         }
 
-        private async Task<string> RagWebSearchAsync(string query, int maxResults, int fetchTop, string? timeRange)
+        /// <summary>
+        /// Searches the web, and when the search service itself does not work, on a search engine's own page in the
+        /// agent's browser. An answer without results is an answer and is given as one: only a broken search falls back.
+        /// </summary>
+        private async Task<string> RagWebSearchAsync(string query, int maxResults, int fetchTop, string? timeRange,
+            Steward steward, string actingAgentID, CancellationToken ct)
         {
             var rag = GetRagService();
-            if (rag == null)
-                return "Web search unavailable (KliveRAG not running). Research on the desktop instead: "
-                    + "computer_navigate to a search engine, then computer_browser_inspect mode=dom.";
-            string result;
-            try { result = await rag.WebSearchAsync(query, maxResults, fetchTop, timeRange); }
-            catch (Exception ex)
+            string failure = "KliveRAG is not running.";
+            if (rag != null)
             {
-                return $"Web search failed: {ex.Message}. This is a backend failure, not an absence of "
-                    + "information: search from your desktop browser instead (computer_navigate to a search "
-                    + "engine, then computer_browser_inspect mode=dom) before concluding anything about the topic.";
+                try
+                {
+                    var (answered, text) = await rag.SearchWebAsync(query, maxResults, fetchTop, timeRange);
+                    if (answered) return text;
+                    failure = StewardWebResearch.Summarize(text, 400);
+                }
+                catch (Exception ex) { failure = ex.Message; }
             }
-            // Silent degradation is how a Steward concludes "there is nothing out there" from a broken
-            // backend. Say plainly that the search returned nothing and name the working alternative.
-            if (StewardWebResearch.LooksEmpty(result))
-                return result.TrimEnd() + "\n\nSEARCH_RETURNED_NOTHING: treat this as a tool failure, not as "
-                    + "evidence the topic has no sources. Repeat the search from your desktop browser "
-                    + "(computer_navigate to a search engine, then computer_browser_inspect mode=dom), or "
-                    + "fetch a known URL directly with web_fetch.";
-            return result;
+            foreach (var (engine, url) in StewardWebResearch.BrowserSearches(query, timeRange))
+            {
+                string? page = await ReadInNewTabAsync(steward, actingAgentID, url, ct);
+                if (page == null) break; // no computer to search with
+                if (StewardWebResearch.LooksLikeSearchWall(page)) continue;
+                return $"The search service did not work ({failure}), so your desktop browser asked {engine}. "
+                    + $"Open a result with web_fetch or in the browser.\n\n{page}";
+            }
+            return $"Web search failed: {failure} A search in your desktop browser did not work either.";
+        }
+
+        /// <summary>Reads a page in a tab of its own and closes the tab, so the page the agent has open stays as it is.</summary>
+        private async Task<string?> ReadInNewTabAsync(Steward steward, string actingAgentID, string url, CancellationToken ct)
+        {
+            if (!Settings.Get(steward.StewardID).ContainersEnabled || Desktops == null || !OperatingSystem.IsWindows()) return null;
+            Task<CommanderToolResult> Browser(string tool, object args) =>
+                DispatchComputerToolAsync(steward, actingAgentID, tool, JsonConvert.SerializeObject(args), ct);
+            try
+            {
+                if (!(await Browser("computer_navigate", new { url, newTab = true })).Succeeded) return null;
+                try
+                {
+                    CommanderToolResult dom = await Browser("computer_browser_inspect", new { mode = "dom", maxItems = 60 });
+                    // A new tab is handed over before its page is there.
+                    for (int i = 0; i < 2 && (!dom.Succeeded || dom.ResultText.Length < 1500); i++)
+                    {
+                        await Task.Delay(1500, ct);
+                        dom = await Browser("computer_browser_inspect", new { mode = "dom", maxItems = 60 });
+                    }
+                    return dom.Succeeded ? dom.ResultText : null;
+                }
+                finally { await Browser("computer_browser_action", new { op = "close_tab" }); }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch { return null; }
         }
 
         /// <summary>
@@ -3279,7 +3383,8 @@ namespace Omnipotent.Services.Demiurge
             {
                 try
                 {
-                    string fetched = await rag.WebFetchAsync(url);
+                    // More than fits: the tool shows its start and end and keeps the whole page in a file.
+                    string fetched = await rag.WebFetchAsync(url, WebFetchMaxTokens);
                     if (!StewardWebResearch.LooksBlocked(fetched))
                         return StewardWebResearch.DecodeObfuscatedEmails(fetched);
                     failure = StewardWebResearch.Summarize(fetched);
@@ -3294,6 +3399,8 @@ namespace Omnipotent.Services.Demiurge
             return $"Web fetch failed: {failure} The desktop-browser fallback was also unavailable. "
                 + "Open the URL yourself with computer_navigate and read it with computer_browser_inspect mode=dom.";
         }
+
+        private const int WebFetchMaxTokens = 250_000;
 
         /// <summary>Navigates the acting agent's desktop browser to a URL and returns its DOM text.</summary>
         private async Task<string?> FetchThroughDesktopBrowserAsync(
@@ -3315,6 +3422,13 @@ namespace Omnipotent.Services.Demiurge
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { return null; }
+        }
+
+        /// <summary>Ends an agent's LLM conversation, so its next wake opens a new one from the durable state.</summary>
+        internal async Task DropConversationAsync(string sessionID)
+        {
+            try { (await GetKliveLLM())?.ResetSession(sessionID); }
+            catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: could not end the conversation {sessionID}"); }
         }
 
         private async Task<CommanderToolResult> DispatchComputerToolAsync(
@@ -3462,6 +3576,7 @@ namespace Omnipotent.Services.Demiurge
         private void ShareComputers(ContainerDesktopManager manager)
         {
             manager.Usage = new ComputerUsage(Path.Combine(Data_Handling.OmniPaths.GetPath(Data_Handling.OmniPaths.GlobalPaths.DemiurgeDirectory), "computer-use.json"), msg => ServiceLog("Demiurge: " + msg));
+            manager.HasBackgroundWork = ComputerBackgroundJobs.IsRunning;
             manager.StillWanted = (stewardID, agentID) =>
                 ExternalDesktopOwners.IsExternal(stewardID)
                 || Store.GetSteward(stewardID) is { Status: StewardStatus.Active or StewardStatus.Planning } && FleetAdmissionRefusal() == null
@@ -3668,6 +3783,14 @@ namespace Omnipotent.Services.Demiurge
                     ct: ct);
                 var purchases = new StewardPurchaseGuard(PurchaseLedger);
                 var purchaseArgs = ReadArgs();
+                (BackgroundJob Job, string ArgsJson)? background;
+                try
+                {
+                    background = PrepareBackgroundCommand(steward, actingAgentID,
+                        Desktops!.Registry.ResolveForAgent(steward.StewardID, actingAgentID)?.ContainerID, toolName, purchaseArgs);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
+                { return new CommanderToolResult(ex.Message) { Succeeded = false }; }
                 StewardPurchaseGuard.Attempt? purchase = null;
                 string? earlier = null;
                 try
@@ -3696,12 +3819,28 @@ namespace Omnipotent.Services.Demiurge
                     }
                 }
                 ContainerToolAdapter.ContainerToolResult result;
-                try { result = await adapter.ExecuteAsync(toolName, argsJson, ct); }
+                try { result = await adapter.ExecuteAsync(toolName, background?.ArgsJson ?? argsJson, ct); }
                 catch
                 {
                     await SettleAsync(false, ContainerToolAdapter.ContainerToolFailureKind.Cancelled, null);
                     throw;
                 }
+                if (background is { } started && result.Success && result.Text.Contains(StewardBackgroundJobs.StartedMarker, StringComparison.Ordinal))
+                {
+                    BackgroundJobs!.StartedInComputer(started.Job);
+                    result = result with
+                    {
+                        Text = $"Background command {started.Job.JobID} is running in your computer, for at most "
+                            + $"{StewardBackgroundJobs.Spell(started.Job.EndsByUtc!.Value - started.Job.StartedUtc)}. {StewardCommanderTools.BackgroundStartedAdvice}",
+                    };
+                }
+                if (result.WholeText != null)
+                    result = result with
+                    {
+                        Text = (await StewardToolOutput.FitAsync(steward.StewardID,
+                            StewardAgentRuntime.Segment(steward.DesktopAllocation, actingAgentID), toolName, result.WholeText,
+                            DemiurgeContextBudget.TerminalResultBudget, ct)).ToString(),
+                    };
                 string? money = await SettleAsync(result.Success, result.FailureKind, result.Text);
                 if (earlier != null) result = result with { Text = result.Text + "\nEarlier press: " + earlier };
                 if (money != null) result = result with { Text = result.Text + "\n" + money };

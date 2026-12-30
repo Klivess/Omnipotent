@@ -66,7 +66,8 @@ namespace Omnipotent.Services.Demiurge
             try
             {
                 return await SendBoundedAsync(request.CarriesKey ? keyedHttp : publicHttp, request.Message,
-                    request.HasFiles ? HttpUploadBudget : request.Writes ? HttpWriteBudget : HttpRequestBudget, Read, ct);
+                    request.HasFiles ? HttpUploadBudget : request.Writes ? HttpWriteBudget : HttpRequestBudget, ct,
+                    text => FitAsync("http_request", text, ct), Read);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex) when (FindPrivateTargetRefusal(ex) is { } refused) { settle?.Invoke(false); settle = null; return FailedResult(refused.Message); }

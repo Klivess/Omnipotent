@@ -173,6 +173,7 @@ public static class StewardToolFacade
                 ("make_directory", "make_directory"),
                 ("move", "move_file"),
                 ("copy", "copy_file"),
+                ("to_pdf", "convert_to_pdf"),
                 ("delete", "delete_file"),
                 ("mark_important", "mark_file_important"),
             }),
@@ -188,7 +189,7 @@ public static class StewardToolFacade
             }),
 
         ("run_shell",
-            "Run a shell script on the HOST machine (where Omnipotent runs), in its security context — elevated if Omnipotent is. This is the host, NOT your desktop container; use computer_terminal for container work. Both ops accept detach:true for long host jobs (builds/tests): the call returns the child PID immediately and the child survives the caller being killed or timed out; the caller is responsible for reaping (sentinel-file contract).",
+            "Run a shell script on the HOST machine (where Omnipotent runs), in its security context — elevated if Omnipotent is. This is the host, NOT your desktop container; use computer_terminal for container work. Both ops accept detach:true for long host jobs (builds/tests): the script goes on in the background and you are woken when it ends, with its exit code and last output.",
             new[]
             {
                 ("powershell", "run_powershell"),
