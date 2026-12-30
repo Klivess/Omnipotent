@@ -180,6 +180,24 @@ namespace Omnipotent.Tests.Demiurge
             Assert.DoesNotContain("YOUR-TURN-ENDS-SOON", fresh); // that was about the turn of the wake that ended
         }
 
+        [Fact] // the agent was told not to ask again, so a call that is lost leaves it waiting for good
+        public void ACallToItsComputerThatCameAsTheWakeEnded_StartsTheNextOne()
+        {
+            int asked = 0;
+            var provider = Model((body, _) =>
+            {
+                if (JObject.Parse(body)["tools"] is JArray { Count: > 0 } && Interlocked.Increment(ref asked) == 1)
+                {
+                    svc.CommanderRunner.TellRunningWake(steward.StewardID, "YOUR-TURN-ENDS-SOON");
+                    svc.CommanderRunner.DeliverNotice(steward, StewardCommanderRunner.ComputerCallPrefix + "IT-RUNS-NOW");
+                }
+                return Answer(20_000, "Done.", callsATool: false);
+            });
+            Assert.NotNull(svc.CommanderRunner.Wake(steward, "Go on."));
+            Assert.True(SpinWait.SpinUntil(() => WithTools(provider).Any(b => b.Contains("IT-RUNS-NOW")), TimeSpan.FromSeconds(60)), Log());
+            Assert.False(StewardCommanderRunner.ComputerCallPrefix.StartsWith(StewardCommanderRunner.ComputerNotePrefix, StringComparison.Ordinal));
+        }
+
         [Fact]
         public void AWorkerIsToldAgainToo()
         {

@@ -3637,7 +3637,7 @@ namespace Omnipotent.Services.Demiurge
                 if (ExternalDesktopOwners.IsExternal(stewardID) || Store.GetSteward(stewardID) is not { } steward) return;
                 try
                 {
-                    text = "[computer] " + text;
+                    text = StewardCommanderRunner.ComputerCallPrefix + text;
                     if (agentID == "commander") CommanderRunner.DeliverNotice(steward, text);
                     else if (SubAgents.Get(stewardID, agentID) is { } agent) SubAgentRunner.Wake(steward, agent, text);
                 }

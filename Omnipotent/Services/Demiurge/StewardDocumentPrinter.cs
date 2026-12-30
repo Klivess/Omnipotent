@@ -78,7 +78,7 @@ internal static class StewardDocumentPrinter
         // The rules do not stop a page from sending the browser on to another one, which would have none. That takes an attribute
         // of this name; written like this it is none, and reads the same wherever it is part of the text.
         html = Regex.Replace(html, "http-equiv", found => found.Value.Replace("-", "&#45;"), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-                return Doctype.Match(html).Groups[1].Value + Rules + (Regex.IsMatch(html, @"<base\b", RegexOptions.IgnoreCase) ? "" : Base(volumePath))
+        return Doctype.Match(html).Groups[1].Value + Rules + (Regex.IsMatch(html, @"<base\b", RegexOptions.IgnoreCase) ? "" : Base(volumePath))
             + (landscape ? "<style>@page { size: A4 landscape; }</style>" : "") + html;
     }
 

@@ -1971,6 +1971,9 @@ namespace Omnipotent.Services.Demiurge
         }
 
         internal const string ComputerNotePrefix = "[computer] ";
+        /// <summary>What an agent has to hear, in this wake or the next: the computer it was told to wait for runs, or its
+        /// command there is about to be cut off. Marked apart from the notes above, which lapse with their wake.</summary>
+        internal const string ComputerCallPrefix = "[your computer] ";
 
         /// <summary>
         /// Hands the Commander a system notice it must not miss: into the running wake at its next turn, as a new
