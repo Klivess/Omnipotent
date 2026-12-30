@@ -113,8 +113,9 @@ namespace Omnipotent.Services.Demiurge.Containers
         {
             if (!holds.TryGetValue(containerID, out var hold))
                 holds[containerID] = hold = new Hold { ContainerID = containerID, Owner = owner, TurnStarted = now, WithoutTurns = withoutTurns };
-            else if (hold.Ended is { } ended && now - ended > times.AfterTurn || hold.Offered != null
-                || !hold.WithoutTurns && now - hold.LastUsed > times.ForgottenAfter && hold.Running == 0)
+            else if (hold.Offered != null || !SomeoneWaitedSince(hold)
+                && (hold.Ended is { } ended && now - ended > times.AfterTurn
+                    || !hold.WithoutTurns && now - hold.LastUsed > times.ForgottenAfter && hold.Running == 0))
             {
                 hold.TurnStarted = now;
                 hold.Warned = null;
@@ -129,6 +130,11 @@ namespace Omnipotent.Services.Demiurge.Containers
             if (hold.Warned != null && hold.WarnedUnused && now - hold.TurnStarted < times.TurnLength) hold.Warned = null;
             return hold;
         }
+
+        /// <summary>Whether another agent was already in line when this computer was last put down. Coming back to it then
+        /// goes on with the old turn: many short work periods would otherwise keep a computer from the others for good.</summary>
+        private bool SomeoneWaitedSince(Hold hold) =>
+            line.Any(w => w.Owner != hold.Owner && w.Since <= Later(hold.Ended ?? hold.LastUsed, hold.LastUsed));
 
         /// <summary>For as long as one action runs. The time of use is noted at its end too: a command that ran for
         /// ten minutes was use for ten minutes.</summary>

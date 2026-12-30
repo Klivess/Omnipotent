@@ -35,6 +35,25 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Equal(ComputerSlots.Stoppable.Free, MayStop("A"));
         }
 
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void ComingBackStartsANewTurn_UnlessSomeoneWaitedAllAlong(bool othersWaited)
+        {
+            Use("A", "ann");
+            Use("B", "bea");
+            Pass(20);
+            if (othersWaited) Ask("cat").Dispose();
+            slots.EndTurn("s/ann", "ann", now);
+            Pass(2);
+            Use("A", "ann"); // free for half a minute, but nobody had taken it yet
+            if (!othersWaited) Ask("cat").Dispose();
+            Pass(11);
+            Use("A", "ann");
+            Use("B", "bea");
+            Assert.Equal(othersWaited, Review().Any(note => note.ContainerID == "A"));
+        }
+
         [Fact]
         public void ALongCommandIsUseForAsLongAsItRuns()
         {

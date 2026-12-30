@@ -619,9 +619,11 @@ namespace Omnipotent.Services.Demiurge.Containers
 
         internal static string BrowserLaunchScriptForExec => NormalizeLinuxShellScript(BrowserLaunchScript);
 
-        /// <summary>Run before a computer sleeps: marks that its browser, if one runs, is to open its pages again.</summary>
+        /// <summary>Run before a computer sleeps: marks that its browser, if one runs, is to open its pages again.
+        /// Chromium writes the list of its open pages 2.5 seconds behind, and not at all when it is asked to close: a page
+        /// opened just before was missing after the sleep. Hence the wait.</summary>
         internal static string MarkPagesForReopening => NormalizeLinuxShellScript(AliveShellFunction +
-            "alive chromium && touch \"$OMNIPOTENT_BROWSER_PROFILE/.klive-reopen\" && echo marked\n");
+            "alive chromium && touch \"$OMNIPOTENT_BROWSER_PROFILE/.klive-reopen\" && echo marked && sleep 3\n");
 
         internal static string ApplicationLaunchScriptForExec => NormalizeLinuxShellScript(ApplicationLaunchScript);
         private const string ApplicationLaunchScript = """

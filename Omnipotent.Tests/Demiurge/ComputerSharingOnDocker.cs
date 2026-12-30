@@ -24,12 +24,15 @@ namespace Omnipotent.Tests.Demiurge
         private ContainerDesktopManager Manager(string dir, ComputerSlots.Times times, long memory)
         {
             var registry = new ContainerRegistry(Say, Path.Combine(dir, "containers.json"));
-            var orchestrator = new ContainerOrchestrator(registry, Say, _ => StewardSettings.Defaults.DesktopImage, StewardContainerConfig.ResolveDockerUri(), "127.0.0.1");
+            var orchestrator = new ContainerOrchestrator(registry, Say, _ => Image, StewardContainerConfig.ResolveDockerUri(), "127.0.0.1");
             return new ContainerDesktopManager(registry, orchestrator, times: times, log: Say)
             {
                 MemoryForSlots = memory, Usage = new ComputerUsage(null), SlotWait = TimeSpan.FromSeconds(20), SlotPoll = TimeSpan.FromSeconds(1),
             };
         }
+
+        /// <summary>DEMIURGE_SHARE_IMAGE names an image made from this build; otherwise the usual one is brought up to date.</summary>
+        private static string Image => Environment.GetEnvironmentVariable("DEMIURGE_SHARE_IMAGE") ?? StewardSettings.Defaults.DesktopImage;
 
         private static long MemoryFor(int slots) => 1024L * 1024 * 1024 + slots * DesktopCapacityPolicy.DesktopMemoryLimitBytes + 1024;
 
@@ -46,14 +49,17 @@ namespace Omnipotent.Tests.Demiurge
             mkdir -p /agent-runtime/site && cd /agent-runtime/site
             cat > form.html <<'H'
             <title>Form</title><label>Name <input id=name aria-label=Name></label><button onclick="document.title='Saved '+document.getElementById('name').value">Save</button>
-            <p id=c></p><script>if(!document.cookie.includes('login='))document.cookie='login=yes';document.getElementById('c').textContent='cookie '+document.cookie;
+            <p id=c></p><script>if(!document.cookie.includes('login='))document.cookie='login='+Date.now()+'; max-age=99999';
+            if(!document.cookie.includes('visit='))document.cookie='visit='+Date.now();document.getElementById('c').textContent=document.cookie;
             if(location.search.includes('ask'))addEventListener('beforeunload',e=>{e.preventDefault();e.returnValue='x'})</script>
             H
             cat > /agent-runtime/on-start.sh <<'H'
             cd /agent-runtime/site && nohup python3 -m http.server 8123 --bind 127.0.0.1 >/tmp/site.log 2>&1 &
-            echo started >> /agent-runtime/starts
+            echo "started $(date +%T.%N) by $(ps -o args= -p $PPID)" >> /agent-runtime/starts
             H
-            bash /agent-runtime/on-start.sh; sleep 1; curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8123/form.html
+            bash /agent-runtime/on-start.sh
+            for i in $(seq 40); do curl -s -o /dev/null http://127.0.0.1:8123/form.html && break; sleep 0.5; done
+            curl -sS -o /dev/null -w 'HTTP %{http_code}' http://127.0.0.1:8123/form.html || cat /tmp/site.log
             """;
 
         [Fact]
@@ -66,12 +72,16 @@ namespace Omnipotent.Tests.Demiurge
             using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(12));
             try
             {
-                Assert.Null(await manager.TryBootstrapAsync(StewardSettings.Defaults.DesktopImage, limit.Token));
-                Assert.Contains("200", await Run(manager, steward, "a", "computer_terminal", new { command = Setup }, limit.Token));
+                Assert.Null(await manager.TryBootstrapAsync(Image, limit.Token));
+                string served = await Run(manager, steward, "a", "computer_terminal", new { command = Setup.ReplaceLineEndings("\n") }, limit.Token);
+                Say("page served: " + served);
+                Assert.Contains("HTTP 200", served);
                 foreach (string url in new[] { Page, Page + "?two", Page + "?ask" })
                     await Run(manager, steward, "a", "computer_navigate", new { url, newTab = true }, limit.Token);
                 Say(await Run(manager, steward, "a", "computer_browser_inspect", new { mode = "tabs" }, limit.Token));
-                Say("typed: " + await Run(manager, steward, "a", "computer_browser_action", new { action = "fill", label = "Name", value = "half done" }, limit.Token, mustWork: false));
+                Say("typed: " + await Run(manager, steward, "a", "computer_browser_action", new { op = "fill", css = "#name", value = "half done" }, limit.Token));
+                string Cookies(string page) => string.Join("; ", System.Text.RegularExpressions.Regex.Matches(page, @"(login|visit)=\d+").Select(m => m.Value).Distinct().Order());
+                string before = Cookies(await Run(manager, steward, "a", "computer_browser_inspect", new { mode = "dom" }, limit.Token));
 
                 var record = manager.Registry.ForSteward(steward.StewardID).Single();
                 var stopping = Stopwatch.StartNew();
@@ -88,8 +98,11 @@ namespace Omnipotent.Tests.Demiurge
                     tabs = await Run(manager, steward, "a", "computer_browser_inspect", new { mode = "tabs" }, limit.Token, mustWork: false);
                 }
                 Say($"pages back after {stopping.Elapsed.TotalSeconds:0.0} s: {tabs}");
-                string page = await Run(manager, steward, "a", "computer_browser_inspect", new { mode = "text" }, limit.Token, mustWork: false);
+                string page = await Run(manager, steward, "a", "computer_browser_inspect", new { mode = "dom" }, limit.Token, mustWork: false);
                 Say("page: " + page);
+                Say($"cookies before: {before}; after: {Cookies(page)}");
+                Assert.Contains("visit=", before);
+                Assert.Equal(before, Cookies(page));
                 Assert.Contains("?two", tabs);
                 Assert.Contains("?ask", tabs);
                 Assert.Equal(2, starts.Split("started").Length - 1);
@@ -98,7 +111,8 @@ namespace Omnipotent.Tests.Demiurge
         }
 
         /// <summary>Five agents and two computers. Each works in periods: a few actions with thinking in between, then an
-        /// end, and again. None may lose its computer inside a period unless it was told first.</summary>
+        /// end, and again. A period is longer than a turn, so computers change hands inside one as well. None may lose its
+        /// computer there unless it was told first.</summary>
         [Fact]
         public async Task FiveAgentsShareTwoComputers_AndNoneLosesItsOwnMidTask()
         {
@@ -107,7 +121,7 @@ namespace Omnipotent.Tests.Demiurge
             string dir = Directory.CreateTempSubdirectory("sharing-docker").FullName;
             var manager = Manager(dir, new ComputerSlots.Times
             {
-                TurnLength = TimeSpan.FromSeconds(60), Notice = TimeSpan.FromSeconds(15), QuietMoment = TimeSpan.FromSeconds(3),
+                TurnLength = TimeSpan.FromSeconds(25), Notice = TimeSpan.FromSeconds(8), QuietMoment = TimeSpan.FromSeconds(3),
                 QuietMomentWithin = TimeSpan.FromSeconds(40), AfterTurn = TimeSpan.FromSeconds(4), UnusedWhileOthersWait = TimeSpan.FromSeconds(45), OfferLasts = TimeSpan.FromSeconds(40),
             }, MemoryFor(slots));
             var steward = new Steward { StewardID = "share-" + Guid.NewGuid().ToString("N")[..8], Name = "Sharing test" };
@@ -167,13 +181,14 @@ namespace Omnipotent.Tests.Demiurge
 
             try
             {
-                Assert.Null(await manager.TryBootstrapAsync(StewardSettings.Defaults.DesktopImage, limit.Token));
+                Assert.Null(await manager.TryBootstrapAsync(Image, limit.Token));
                 await Task.WhenAll(Enumerable.Range(0, agents).Select(n => Task.Run(() => Agent(n))));
                 var day = manager.Usage!.Days(1).SingleOrDefault() ?? new ComputerUsage.Day();
                 Say($"RESULT most at once {most} of {slots}; waited {day.Waited} (average {(day.Waited == 0 ? 0 : day.WaitedSeconds / day.Waited):0} s); places in line {day.WaitedInVain}; "
                     + $"handed over after a warning {day.HandedOver}; stopped mid-work {day.StoppedMidWork}; lost without a word {unwarned}; sent away {string.Join(", ", sentAway.Select(x => x.Key + " " + x.Value))}");
                 Assert.Equal(0, day.StoppedMidWork);
                 Assert.Equal(0, unwarned);
+                Assert.True(day.HandedOver > 0, "no turn ran out, so this did not try the hard part");
                 Assert.True(most <= slots, $"{most} computers ran at once");
             }
             finally { watching.Cancel(); await watcher; await CleanUp(manager, steward, dir); }

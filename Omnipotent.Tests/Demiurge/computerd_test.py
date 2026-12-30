@@ -187,6 +187,17 @@ class HttpSurfaceTests(unittest.TestCase):
         self.assertTrue(body["timedOut"])
         self.assertLess(time.time() - started, 12)
 
+    def test_a_command_that_leaves_a_program_running_still_shows_its_output_and_soon(self):
+        self.daemon.write_token("tok")
+        started = time.time()
+        status, body = self.daemon.post("/exec", {"argv": [sys.executable, "-c",
+            "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(12)'], "
+            "stdout=sys.stdout, stderr=sys.stderr, close_fds=False); print('server started', flush=True)"]}, token="tok")
+        self.assertEqual(200, status)
+        self.assertEqual(0, body["exitCode"])
+        self.assertIn("server started", body["stdout"])
+        self.assertLess(time.time() - started, 9)
+
     def test_exec_passes_stdin(self):
         self.daemon.write_token("tok")
         status, body = self.daemon.post("/exec", {

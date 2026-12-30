@@ -646,11 +646,15 @@ class BoundedReader(threading.Thread):
         self.chunks = []
         self.kept = 0
         self.truncated = False
+        self.last = time.time()
 
     def run(self):
         try:
             while True:
-                chunk = self.pipe.read(65536)
+                # Whatever is there, at once. read() waits for all 64 KB or the end, and a program left running
+                # in the background keeps the pipe open: everything the command had printed was lost.
+                chunk = self.pipe.read1(65536)
+                self.last = time.time()
                 if not chunk:
                     break
                 if self.kept < self.limit:
@@ -671,6 +675,17 @@ class BoundedReader(threading.Thread):
 
     def text(self):
         return b"".join(self.chunks).decode("utf-8", "replace")
+
+
+def collect(readers, budget=5.0, quiet=1.0):
+    """Waits for the rest of the output of a command that has ended. A program it left in the background can hold
+    the pipes open for hours, so a second in which nothing comes ends the wait too."""
+    ended = time.time()
+    while any(reader.is_alive() for reader in readers):
+        now = time.time()
+        if now - ended > budget or now - max([ended] + [reader.last for reader in readers]) > quiet:
+            return
+        time.sleep(0.02)
 
 
 def _clamp(value, low, high, default):
@@ -771,8 +786,7 @@ def run_exec(request):
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             pass
-    out.join(5)
-    err.join(5)
+    collect((out, err))
     code = process.returncode if process.returncode is not None else 137
     timed_out = hard_timeout or (wrapped and code in (124, 137))
     return 200, {

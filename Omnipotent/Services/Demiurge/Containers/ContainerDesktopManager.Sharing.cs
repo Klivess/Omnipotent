@@ -188,7 +188,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             var running = registry.All().Where(r => !r.Lost && !r.Suspended).Select(r => r.ContainerID).ToHashSet(StringComparer.Ordinal);
             int before = slots.Before(ownerKey);
             string wait = slots.ExpectedWait(ownerKey, running, DateTime.UtcNow) is { } expected
-                ? $", in about {Math.Max(1, Math.Ceiling(expected.TotalMinutes)):0} minutes at the latest" : "";
+                ? $", in about {Minutes(TimeSpan.FromMinutes(Math.Ceiling(expected.TotalMinutes)))} at the latest" : "";
             if (HasNoTurns(ownerKey.Split('/')[0]))
                 return $"All {running.Count} computers this server can run are being used by other agents. This one is started as soon as one of them is done{wait}; try again then. Nothing is broken.";
             return $"IN LINE FOR A COMPUTER: all {running.Count} computers this server can run are being used by other agents. "
@@ -246,7 +246,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                     if (got.Created) NotifyDesktopChanged(got.Record, "created");
                     else if (got.Resumed) { NotifyDesktopChanged(got.Record, "resumed"); WelcomeBack(got.Record); }
                     ComputerReady?.Invoke(next.Steward.StewardID, next.AgentID, "Your computer runs: it was your turn in line. "
-                        + $"It is kept for you for {slots.Lengths.OfferLasts.TotalMinutes:0} minutes and stays yours from your first use until your work period ends. "
+                        + $"It is kept for you for {Minutes(slots.Lengths.OfferLasts)} and stays yours from your first use until your work period ends. "
                         + "Go on with what you needed it for. If you no longer need it, leave it and the next agent gets it.");
                     return;
                 }
@@ -260,11 +260,11 @@ namespace Omnipotent.Services.Demiurge.Containers
                 var record = running[note.ContainerID];
                 string text = note.Change switch
                 {
-                    ComputerSlots.TurnChange.TurnEndsSoon => $"OTHER AGENTS ARE WAITING FOR A COMPUTER. You have had yours for {slots.Lengths.TurnLength.TotalMinutes:0} minutes, so it goes to sleep in "
-                        + $"{note.Left.TotalMinutes:0} minutes, at the next pause in your work. Save what is open and write down where you are. Your files, sign-ins and "
+                    ComputerSlots.TurnChange.TurnEndsSoon => $"OTHER AGENTS ARE WAITING FOR A COMPUTER. You have had yours for {Minutes(slots.Lengths.TurnLength)}, so it goes to sleep in "
+                        + $"{Minutes(note.Left)}, at the next pause in your work. Save what is open and write down where you are. Your files, sign-ins and "
                         + "open pages are kept, and your next computer tool after that puts you in line for another turn.",
-                    ComputerSlots.TurnChange.UnusedEndsSoon => $"OTHER AGENTS ARE WAITING FOR A COMPUTER, and yours has not been used for {slots.Lengths.UnusedWhileOthersWait.TotalMinutes:0} minutes. It goes to sleep in "
-                        + $"{note.Left.TotalMinutes:0} minutes unless you use it. Your files, sign-ins and open pages are kept either way.",
+                    ComputerSlots.TurnChange.UnusedEndsSoon => $"OTHER AGENTS ARE WAITING FOR A COMPUTER, and yours has not been used for {Minutes(slots.Lengths.UnusedWhileOthersWait)}. It goes to sleep in "
+                        + $"{Minutes(note.Left)} unless you use it. Your files, sign-ins and open pages are kept either way.",
                     _ => "Nobody is waiting for a computer any more, so yours stays awake.",
                 };
                 bool told = false;
@@ -273,6 +273,8 @@ namespace Omnipotent.Services.Demiurge.Containers
                 if (!told) LeaveNote(record.ContainerID, text);
             }
         }
+
+        private static string Minutes(TimeSpan time) => Math.Max(1, Math.Round(time.TotalMinutes)) is 1 ? "1 minute" : $"{time.TotalMinutes:0} minutes";
 
         // ── sleeping and waking ─────────────────────────────────────────────
 
@@ -284,8 +286,11 @@ namespace Omnipotent.Services.Demiurge.Containers
             List<OpenPage> pages = new();
             try
             {
-                pages = ComputerAwareness.OpenPages(await DaemonFor(record.ContainerID).GetJsonAsync("/browser/state", "browser-state", ct, timeoutSeconds: 5));
-                if (pages.Count > 0 && !(await orchestrator.ExecuteDesktopShellAsync(record.ContainerID, ContainerOrchestrator.MarkPagesForReopening, "/home/agent", 10, idempotent: true, ct)).Stdout.Contains("marked"))
+                var control = DaemonFor(record.ContainerID);
+                // Asked afresh: one question put too early, while the computer was starting, has it avoided for 20 seconds.
+                await control.HealthAsync(ct, fresh: true);
+                pages = ComputerAwareness.OpenPages(await control.GetJsonAsync("/browser/state", "browser-state", ct, timeoutSeconds: 5));
+                if (pages.Count > 0 && !(await orchestrator.ExecuteDesktopShellAsync(record.ContainerID, ContainerOrchestrator.MarkPagesForReopening, "/home/agent", 15, idempotent: true, ct)).Stdout.Contains("marked"))
                     pages.Clear();
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
