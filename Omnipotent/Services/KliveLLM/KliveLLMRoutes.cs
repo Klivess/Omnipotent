@@ -6,6 +6,7 @@ using Omnipotent.Profiles.Permissions;
 using Omnipotent.Service_Manager;
 using Omnipotent.Services.KliveAPI.Caching;
 using Omnipotent.Services.KliveLLM.Telemetry;
+using Omnipotent.Data_Handling;
 using System.Collections.Specialized;
 using System.Globalization;
 using System.Net;
@@ -22,6 +23,27 @@ namespace Omnipotent.Services.KliveLLM
     internal static class KliveLLMRoutes
     {
         private const long MaxBodyBytes = 512 * 1024;
+
+        // The overview re-aggregates the whole telemetry window from the ledger on every call (aggregate
+        // passes over the window plus the previous window, and the marks leg reads the same range again).
+        // A short-TTL memo of the rendered payload is safe: the ledger is append-only, so a viewer sees
+        // data at most 30 s old. Klives' review of PR #19 asked for one build per key (the first version
+        // admitted as many builders as processors) and for the payload to carry the time it was built
+        // rather than the current clock -- both come from SingleFlightMemo.
+        private static readonly SingleFlightMemo<OverviewPage> OverviewMemo = new(TimeSpan.FromSeconds(30));
+
+        /// <summary>The two expensive legs of /klivellm/overview, built together so one time describes both.</summary>
+        private sealed record OverviewPage(object Data, object Marks);
+
+        /// <summary>The part of the request that decides the aggregation: the resolved window and every parameter.</summary>
+        private static string OverviewKey(UserRequest req, LlmQuerySpec spec)
+        {
+            var p = req.userParameters ?? new NameValueCollection();
+            var parts = new List<string> { spec.FromMs.ToString(CultureInfo.InvariantCulture), spec.ToMs.ToString(CultureInfo.InvariantCulture) };
+            foreach (string k in (p.AllKeys ?? Array.Empty<string>()).Where(k => k != null).OrderBy(k => k, StringComparer.Ordinal))
+                parts.Add(k + "=" + p[k]);
+            return "llm:overview:" + string.Join("&", parts);
+        }
 
         private static readonly JsonSerializerSettings Json = new()
         {
@@ -75,15 +97,21 @@ namespace Omnipotent.Services.KliveLLM
             {
                 var (ledger, queries) = Require(llm);
                 var spec = Spec(req, ledger, "24h");
+                // One build per window + query: callers asking for the same page at the same time share a
+                // single aggregation, and a repeat inside 30 s is answered from memory. asOf is the time
+                // the payload was built, not the current clock, so the page never looks fresher than it is.
+                var page = await OverviewMemo.GetOrBuildAsync(OverviewKey(req, spec), () => Task.FromResult(new OverviewPage(
+                    Data: queries.Overview(spec),
+                    // Routing changes, restarts and imports in the window, for the charts to mark.
+                    Marks: ledger.Db.ReadMarks(spec.FromMs, spec.ToMs, 300)
+                        .Select(m => new { id = m.Id, ts = m.Ts, kind = m.Kind, title = m.Title, detail = m.Detail }).ToList())));
                 await Ok(req, new
                 {
-                    asOf = Now(),
+                    asOf = new DateTimeOffset(page.BuiltUtc).ToUnixTimeMilliseconds(),
                     ledger = ledger.Stats(),
                     routing = RoutingSummary(llm),
-                    data = queries.Overview(spec),
-                    // Routing changes, restarts and imports in the window, for the charts to mark.
-                    marks = ledger.Db.ReadMarks(spec.FromMs, spec.ToMs, 300)
-                        .Select(m => new { id = m.Id, ts = m.Ts, kind = m.Kind, title = m.Title, detail = m.Detail }).ToList(),
+                    data = page.Value.Data,
+                    marks = page.Value.Marks,
                 });
             }, KliveLLMPerms.OverviewView);
 
