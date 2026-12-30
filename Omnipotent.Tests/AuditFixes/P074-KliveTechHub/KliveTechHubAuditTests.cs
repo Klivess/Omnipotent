@@ -19,6 +19,7 @@ using KMProfile = Omnipotent.Profiles.KMProfileManager.KMProfile;
 namespace Omnipotent.Tests.AuditFixes.KliveTechHubPackage
 {
     /// <summary>Behaviour fixed in package P074. Addresses and names are made up.</summary>
+    [Collection("KliveTech gadget files")]
     public sealed class KliveTechHubAuditTests : IDisposable
     {
         private const string HubAddress = "AABBCCDDEE01";
@@ -291,6 +292,48 @@ namespace Omnipotent.Tests.AuditFixes.KliveTechHubPackage
         }
 
         [Fact]
+        public async Task Nicknames_StayWhenTheHubReportsItsOwnNames_AndWhenItConnectsAgain()
+        {
+            HubService hub = StartHub(withFiles: true);
+            string hubAddress = Convert.ToHexString(Guid.NewGuid().ToByteArray()[..6]);
+            string lampAddress = Convert.ToHexString(Guid.NewGuid().ToByteArray()[..6]);
+            string directory = Path.GetFullPath(OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveTechHubGadgetsDirectory));
+            try
+            {
+                (TestSocket socket, Task connection) = Connect(hub, hubAddress);
+                HubService.KliveTechGadget kitchen = await OnlineGadget(hub, hubAddress);
+                await hub.SetNicknameAsync(kitchen.gadgetID, "Upstairs hub", "Klives");
+
+                object lampSays = new { Type = "presence", HubId = hubAddress, DeviceId = lampAddress, Name = "Lamp", Connected = true };
+                socket.HubSays(lampSays);
+                HubService.KliveTechGadget lamp = await OnlineGadget(hub, lampAddress);
+                await hub.SetNicknameAsync(lamp.gadgetID, "Bed light", "Klives");
+                socket.HubSays(new { Type = "presence", HubId = hubAddress, DeviceId = lampAddress, Name = "Lamp v2", Connected = true });
+                await Until(() => lamp.deviceName == "Lamp v2");
+                Assert.Equal("Bed light", lamp.name);
+
+                socket.Hangup();
+                await connection.WaitAsync(TimeSpan.FromSeconds(5));
+                (socket, connection) = Connect(hub, hubAddress);
+                socket.HubSays(lampSays);
+                Assert.Equal("Bed light", (await OnlineGadget(hub, lampAddress)).name);
+                kitchen = await OnlineGadget(hub, hubAddress);
+                Assert.Equal("Upstairs hub", kitchen.name);
+                Assert.Equal("Kitchen Hub", kitchen.deviceName);
+                await Until(() => hub.BuildHubStatus().events.Count(e => e.text == "Upstairs hub connected.") == 1);
+                Assert.Equal("Upstairs hub", JObject.FromObject(hub.BuildHubStatus().relay)["hubs"]![0]!["name"]!.Value<string>());
+
+                socket.Hangup();
+                await connection.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                File.Delete(Path.Combine(directory, hubAddress + ".kliveTechGadget"));
+                File.Delete(Path.Combine(directory, lampAddress + ".kliveTechGadget"));
+            }
+        }
+
+        [Fact]
         public async Task ASilentHub_ThatGoesOfflineTwiceInsideTheBackOff_StillComesBack()
         {
             HubService hub = StartHub();
@@ -405,7 +448,7 @@ namespace Omnipotent.Tests.AuditFixes.KliveTechHubPackage
                 Assert.Equal("stored-hub-id", (await OnlineGadget(hub, hubAddress)).gadgetID);
 
                 // A file that could not be read is set aside, not lost, when the gadget reports again.
-                await hub.RememberKliveTechDevice(new HubService.KliveTechGadget { name = "Desk", IPAddress = brokenAddress });
+                await hub.RememberKliveTechDevice(new HubService.KliveTechGadget { deviceName = "Desk", IPAddress = brokenAddress });
                 Assert.Contains("half-writ", File.ReadAllText(brokenFile + ".unreadable"));
                 Assert.Contains("Desk", File.ReadAllText(brokenFile));
 
@@ -473,9 +516,9 @@ namespace Omnipotent.Tests.AuditFixes.KliveTechHubPackage
         public void ABluetoothConnectThatFinishesLate_DoesNotReplaceAnOnlineGadget()
         {
             HubService hub = StartHub();
-            HubService.KliveTechGadget relayed = new() { name = "Lamp", IPAddress = LampAddress, isOnline = true };
+            HubService.KliveTechGadget relayed = new() { deviceName = "Lamp", IPAddress = LampAddress, isOnline = true };
             hub.AddLiveGadgetForTests(relayed);
-            HubService.KliveTechGadget late = new() { name = "Lamp", IPAddress = LampAddress, isOnline = true };
+            HubService.KliveTechGadget late = new() { deviceName = "Lamp", IPAddress = LampAddress, isOnline = true };
 
             Assert.False(hub.TryRegisterDirectGadget(LampAddress, late));
             Assert.Same(relayed, Assert.Single(hub.connectedGadgets));
@@ -686,7 +729,7 @@ namespace Omnipotent.Tests.AuditFixes.KliveTechHubPackage
         {
             HubService hub = new();
             hub.ResetStreamablesForTests();
-            HubService.KliveTechGadget gadget = new() { gadgetID = "stream-gadget", name = "Lamp", isOnline = true };
+            HubService.KliveTechGadget gadget = new() { gadgetID = "stream-gadget", deviceName = "Lamp", isOnline = true };
             JObject manifest = new()
             {
                 ["EVENT"] = "StreamManifest",

@@ -63,7 +63,7 @@ namespace Omnipotent.Tests.KliveTechHub
 
             HubService.KliveTechGadget live = new()
             {
-                name = "KliveTech Desk",
+                deviceName = "KliveTech Desk",
                 IPAddress = DeskAddress,
                 gadgetID = "desk-id",
                 isOnline = true,
@@ -101,7 +101,7 @@ namespace Omnipotent.Tests.KliveTechHub
             HubService hub = NewHub();
             HubService.KliveTechGadget lamp = new()
             {
-                name = "KliveTech Lamp",
+                deviceName = "KliveTech Lamp",
                 IPAddress = LampAddress,
                 gadgetID = "lamp-id",
                 isOnline = false
@@ -189,7 +189,7 @@ namespace Omnipotent.Tests.KliveTechHub
             hub.AddRememberedForTests(DeskAddress, "KliveTech Desk", "desk-id");
             Assert.Equal(5, JObject.FromObject(hub.BuildHubStatus().bluetooth)["intervalSeconds"]!.Value<double>());
 
-            hub.AddLiveGadgetForTests(new HubService.KliveTechGadget { name = "KliveTech Desk", IPAddress = DeskAddress, gadgetID = "desk-id", isOnline = true });
+            hub.AddLiveGadgetForTests(new HubService.KliveTechGadget { deviceName = "KliveTech Desk", IPAddress = DeskAddress, gadgetID = "desk-id", isOnline = true });
             Assert.Equal(30, JObject.FromObject(hub.BuildHubStatus().bluetooth)["intervalSeconds"]!.Value<double>());
 
             // A relayed gadget is found by its hub, not by a scan, so it never holds the fast pace.
@@ -214,7 +214,7 @@ namespace Omnipotent.Tests.KliveTechHub
             }
             HubService.KliveTechGadget lamp = new()
             {
-                name = "KliveTech Lamp",
+                deviceName = "KliveTech Lamp",
                 IPAddress = LampAddress,
                 gadgetID = "lamp-id",
                 isOnline = true,
@@ -236,7 +236,7 @@ namespace Omnipotent.Tests.KliveTechHub
         public void DiscordText_StaysWithinDiscordsLimit()
         {
             HubService hub = NewHub(bluetooth: false);
-            HubService.KliveTechGadget busy = new() { name = "KliveTech Busy", IPAddress = LampAddress, gadgetID = "busy", isOnline = true };
+            HubService.KliveTechGadget busy = new() { deviceName = "KliveTech Busy", IPAddress = LampAddress, gadgetID = "busy", isOnline = true };
             for (int i = 0; i < 200; i++)
             {
                 busy.actions.Add(new KliveTechActions.KliveTechAction { name = $"Action {i}", paramDescription = new string('x', 30) });

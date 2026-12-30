@@ -71,7 +71,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                     Mode = req.userParameters.Get("mode"),
                     Symbol = req.userParameters.Get("symbol"),
                     Interval = req.userParameters.Get("interval"),
-                    Capital = ParseDouble(req.userParameters.Get("capital")) is double c ? (decimal)c : null,
+                    Capital = ParseCapital(req.userParameters.Get("capital")),
                 };
                 if (string.IsNullOrWhiteSpace(request.CandidateId) && string.IsNullOrWhiteSpace(request.StrategyClass))
                 { await Bad(req, "candidate or strategy required"); return; }
@@ -117,6 +117,20 @@ namespace Omnipotent.Services.OmniTrader.Api
                 });
                 await Json(req, plan);
             });
+        }
+
+        /// <summary>The deploy plan's <c>capital</c> query value. Absent or blank is "not given":
+        /// the planner fills its own default, as it always has. A supplied value that is not a number,
+        /// or is infinite, NaN or past decimal's range (1e309, 1e29, NaN), used to reach an unchecked
+        /// (decimal) cast and answer HTTP 500 with "Value was either too large or too small for a
+        /// Decimal."; it is now an ArgumentException, which Guard answers as a 400.</summary>
+        internal static decimal? ParseCapital(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            if (!double.TryParse(raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var v))
+                throw new ArgumentException("capital must be a number, for example 10000");
+            try { return (decimal)v; }
+            catch (OverflowException) { throw new ArgumentException("capital is out of range: a deployment cannot be capitalised at that amount"); }
         }
 
         private static bool Matches(DeploymentRow d, DeployCatalogRow r)

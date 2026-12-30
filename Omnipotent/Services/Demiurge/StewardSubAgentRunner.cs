@@ -563,7 +563,8 @@ namespace Omnipotent.Services.Demiurge
                 sliceToolCalls = settings.WorkSliceToolCalls;
                 sliceModelTurns = settings.WorkSliceModelTurns;
                 sliceTokenBudget = Math.Clamp(settings.WorkSliceTokenBudget, 16_000, 2_000_000);
-                int maxOutputTokens = Math.Clamp(settings.SubAgentMaxOutputTokens, 512, 32_768);
+                string? thinking = parent.Thinking.Agent;
+                int maxOutputTokens = DemiurgeThinking.OutputLimit(Math.Clamp(settings.SubAgentMaxOutputTokens, 512, 32_768), thinking);
                 int maxLoopTrips = settings.MaxConvergenceTripsPerSlice;
                 int toolResultKeepRecent = Math.Clamp(settings.ToolResultKeepRecent, 2, 256);
                 bool attemptLedgerEnabled = settings.AttemptLedgerEnabled;
@@ -594,7 +595,7 @@ namespace Omnipotent.Services.Demiurge
                 start?.MarkStage("reading its brief");
                 var promptStart = llm.StartOrContinueBriefedToolSession(sessionId,
                     BuildSystemPrompt(steward, agent, visionEnabled, hostCodeAllowed), StewardPromptContinuity.FitReferences(briefSections),
-                    StewardPromptContinuity.CompatibilityKey(await llm.GetBriefProviderKeyAsync(llmCaller),
+                    StewardPromptContinuity.CompatibilityKey(await llm.GetBriefProviderKeyAsync(llmCaller, thinking),
                         model, toolDefs),
                     StewardPromptContinuity.MessageBudget(sliceTokenBudget, maxOutputTokens, toolDefs, contextPolicy),
                     caller: llmCaller);
@@ -690,7 +691,8 @@ namespace Omnipotent.Services.Demiurge
                                 compactAboveTokensOverride: contextPolicy?.OnOpenRouter?.CompactionTriggerTokens ?? 0,
                                 contextWindowTokensOverride: contextPolicy?.OnOpenRouter?.ContextWindowTokens,
                                 enableOpenRouterContextCompression: contextPolicy?.OnOpenRouter != null,
-                                compactProtectPrefixMessages: protectedBriefMessages);
+                                compactProtectPrefixMessages: protectedBriefMessages,
+                                fixedThinking: thinking);
                                 if (!response.Success)
                                     throw StewardProviderFailure.FromUnsuccessfulResponse(response.ErrorMessage, response.Model ?? model, maxOutputTokens);
                                 return response;

@@ -68,6 +68,8 @@ namespace Omnipotent.Services.Demiurge
         /// once, so consecutive turns of each keep landing inside the provider's prompt-cache
         /// lifetime instead of all going cold together.</summary>
         public StewardWakeAdmission WakeAdmission { get; private set; } = null!;
+        /// <summary>How hard Stewards and their agents think, as chosen on the OmniSettings page.</summary>
+        internal DemiurgeThinking Thinking { get; } = new();
         public OpenRouterCreditChecker ProviderCredit { get; private set; } = null!;
         /// <summary>Live OpenRouter model-window metadata used by every Demiurge LLM route.</summary>
         public OpenRouterContextWindowResolver ProviderContexts { get; private set; } = null!;
@@ -219,6 +221,14 @@ namespace Omnipotent.Services.Demiurge
                 freeReserveGb = Math.Clamp(await GetIntOmniSetting("Demiurge_FileFreeReserveGb", 10), 0, 1024);
             }
             catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: shared-file settings unavailable; using defaults"); }
+            try
+            {
+                // The same instance starts again after a restart: one subscription, not one per start.
+                OnOmniSettingsChanged -= OnThinkingSettingChanged;
+                OnOmniSettingsChanged += OnThinkingSettingChanged;
+                await Thinking.LoadAsync(this);
+            }
+            catch (Exception ex) { _ = ServiceLogError(ex, "Demiurge: the thinking levels could not be read; the models' own are used"); }
             Files = new StewardFileStore(StewardFileStore.CreateDefaultOptions(
                 maxFileBytes: maxFileGb * 1024L * 1024 * 1024,
                 maxChunkBytes: uploadChunkMb * 1024 * 1024,
@@ -2085,6 +2095,8 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>Identity of the runtime blocker the cache halt raises, so clearing the halt
         /// removes that blocker and only that blocker.</summary>
         private const string CacheHaltBlockerID = "prompt-cache-halt";
+
+        private void OnThinkingSettingChanged(object? sender, OmniSettingsChangedEventArgs change) => Thinking.Changed(change.Setting);
 
         /// <summary>A switch that is on unless it was turned off. Settings that cannot be read leave it on
         /// rather than stopping the whole service from starting.</summary>

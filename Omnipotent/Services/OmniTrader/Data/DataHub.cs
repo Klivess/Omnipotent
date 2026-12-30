@@ -167,8 +167,19 @@ namespace Omnipotent.Services.OmniTrader.Data
         public Task<SecFacts?> GetSecFactsAsync(string symbol, CancellationToken ct = default)
             => Cached($"secfacts:{symbol.ToUpperInvariant()}", TimeSpan.FromHours(12), () => Sec.GetFactsAsync(symbol, ct));
 
+        // A blank filter is no filter: '?form=' answers "" rather than null, so the filings loop skipped
+        // every filing (none carries the empty form) while the cache key rendered 'filings:AAPL:' - the
+        // unfiltered request's own key - and the empty list was then served for an hour.
+        internal static string? NotBlank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+        internal static string FilingsCacheKey(string symbol, string? form)
+            => $"filings:{symbol.ToUpperInvariant()}:{NotBlank(form)}";
+
         public Task<List<SecFiling>?> GetFilingsAsync(string symbol, string? form = null, CancellationToken ct = default)
-            => Cached($"filings:{symbol.ToUpperInvariant()}:{form}", TimeSpan.FromHours(1), async () => (List<SecFiling>?)await Sec.GetFilingsAsync(symbol, 40, form, ct));
+        {
+            form = NotBlank(form);
+            return Cached(FilingsCacheKey(symbol, form), TimeSpan.FromHours(1), async () => (List<SecFiling>?)await Sec.GetFilingsAsync(symbol, 40, form, ct));
+        }
 
         public async Task<OptionChain?> GetOptionsAsync(string symbol, DateTime? expiration = null, CancellationToken ct = default)
         {
@@ -323,9 +334,11 @@ namespace Omnipotent.Services.OmniTrader.Data
 
         // ── news ──────────────────────────────────────────────────────────────────
 
-        public Task<List<NewsItem>?> GetNewsAsync(string? category = null, string? symbol = null, string? query = null, int limit = 80,
-            CancellationToken ct = default)
+        internal static List<NewsFeed> SelectNewsFeeds(string? category, string? symbol, string? query)
         {
+            category = NotBlank(category);
+            symbol = NotBlank(symbol);
+            query = NotBlank(query);
             var feeds = new List<NewsFeed>();
             if (!string.IsNullOrWhiteSpace(symbol))
             {
@@ -336,14 +349,109 @@ namespace Omnipotent.Services.OmniTrader.Data
             if (!string.IsNullOrWhiteSpace(query)) feeds.Add(NewsData.SearchFeed(query));
             if (feeds.Count == 0)
                 feeds.AddRange(NewsData.Feeds.Where(f => category == null || category == "all" || string.Equals(f.Category, category, StringComparison.OrdinalIgnoreCase)));
-            string key = $"news:{category}:{symbol}:{query}:{limit}";
-            return Cached(key, TimeSpan.FromMinutes(3), async () => (List<NewsItem>?)await News.GetManyAsync(feeds, limit, ct));
+            return feeds;
+        }
+
+        internal static string NewsCacheKey(string? category, string? symbol, string? query, int limit)
+            => $"news:{NotBlank(category)}:{NotBlank(symbol)}:{NotBlank(query)}:{limit}";
+
+        // A blank filter is no filter: '?category=' answers "" rather than null, so no feed matched
+        // (nothing carries the empty category) while the cache key rendered 'news:::80' - the
+        // unfiltered request's own key - and the empty list was then served to every viewer for 3 min.
+        public Task<List<NewsItem>?> GetNewsAsync(string? category = null, string? symbol = null, string? query = null, int limit = 80,
+            CancellationToken ct = default)
+        {
+            category = NotBlank(category);
+            symbol = NotBlank(symbol);
+            query = NotBlank(query);
+            var feeds = SelectNewsFeeds(category, symbol, query);
+            return Cached(NewsCacheKey(category, symbol, query, limit), TimeSpan.FromMinutes(3), async () => (List<NewsItem>?)await News.GetManyAsync(feeds, limit, ct));
         }
 
         // ── composites ────────────────────────────────────────────────────────────
 
-        public Task<MarketMonitor?> GetMonitorAsync(CancellationToken ct = default)
-            => Cached("monitor", TimeSpan.FromSeconds(20), async () => (MarketMonitor?)await BuildMonitorAsync(ct));
+        // The whole monitor fan-out (Yahoo/Binance/FRED/...) is bounded: a source that stops answering
+        // used to hold every caller on it (573 s measured cold with one feed black-holing), because
+        // Task.WhenAll waits for every section and none of them had a deadline of their own. A linked
+        // timeout cancels the stragglers and the sections that did not finish report it as an error,
+        // which is what a section already does for any other failure.
+        internal static readonly TimeSpan MonitorDeadline = TimeSpan.FromSeconds(45);
+
+        // How old the cached monitor may be and still be the first answer a caller gets. Past this a
+        // caller waits for a real build, so a page left for hours cannot come back showing hours-old
+        // numbers as its first answer.
+        internal static readonly TimeSpan MonitorStaleCap = TimeSpan.FromMinutes(10);
+
+        private const string MonitorKey = "monitor";
+        private static readonly TimeSpan MonitorFreshFor = TimeSpan.FromSeconds(20);
+
+        /// <summary>
+        /// Stale-while-revalidate: a caller inside the 20 s freshness window gets the copy straight
+        /// away; a caller after the window gets the last good copy immediately and the rebuild runs
+        /// in the background, so only the first caller of a quiet period ever waits for upstream.
+        /// </summary>
+        public async Task<MarketMonitor?> GetMonitorAsync(CancellationToken ct = default)
+        {
+            if (cache.TryGetStale<MarketMonitor>(MonitorKey, out var stale, out var age) && stale != null)
+            {
+                var (serve, refresh) = ServeMonitorFromCache(age);
+                if (serve)
+                {
+                    if (refresh) RefreshMonitorInBackground();
+                    return stale;
+                }
+            }
+            return await BuildAndCacheMonitorAsync(ct);
+        }
+
+        /// <summary>
+        /// What a cached monitor of this age is worth to a caller: inside the freshness window it is
+        /// served and nothing is rebuilt; past it, up to the stale cap, it is served and a rebuild starts
+        /// in the background; past the cap the caller waits for a real build instead.
+        /// </summary>
+        internal static (bool Serve, bool Refresh) ServeMonitorFromCache(TimeSpan age)
+        {
+            if (age >= MonitorStaleCap) return (false, false);
+            return (true, age > MonitorFreshFor);
+        }
+
+        /// <summary>
+        /// One shared background rebuild of the monitor. TtlCache's single flight collapses concurrent
+        /// callers onto one build and the deadline bounds it; a build that hit the deadline reports
+        /// itself as incomplete and is therefore not stored, so error rows cannot replace the good copy
+        /// that is still being served. The flow is suppressed so the refresh does not inherit the
+        /// caller's request scope, and it runs on CancellationToken.None so a caller hanging up does not
+        /// cancel the refresh.
+        /// </summary>
+        private void RefreshMonitorInBackground()
+        {
+            if (cache.IsBuilding(MonitorKey)) return;
+            using (ExecutionContext.SuppressFlow())
+            {
+                _ = Task.Run(async () =>
+                {
+                    try { await BuildAndCacheMonitorAsync(CancellationToken.None); }
+                    catch { /* the previous copy is still served; the next caller tries again */ }
+                });
+            }
+        }
+
+        /// <summary>
+        /// One bounded monitor build through the cache, shared by concurrent callers. The deadline is the
+        /// 45 s aggregate limit from the review of PR #15: the stragglers are cancelled and their sections
+        /// come back as error rows. BuildMonitorAsync turns each section's failure into an error row and
+        /// returns, so a build that was cut short still answers - but it answers without being stored,
+        /// because error rows must not replace a complete copy. The flag is decided inside the one shared
+        /// build, so it describes the build that actually produced this answer.
+        /// </summary>
+        private Task<MarketMonitor?> BuildAndCacheMonitorAsync(CancellationToken ct)
+            => cache.GetOrAddAsync<MarketMonitor>(MonitorKey, MonitorFreshFor, async () =>
+            {
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                limit.CancelAfter(MonitorDeadline);
+                var monitor = await BuildMonitorAsync(limit.Token);
+                return ((MarketMonitor?)monitor, !limit.IsCancellationRequested);
+            });
 
         private async Task<MarketMonitor> BuildMonitorAsync(CancellationToken ct)
         {

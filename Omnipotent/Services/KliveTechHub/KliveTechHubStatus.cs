@@ -62,7 +62,7 @@ namespace Omnipotent.Services.KliveTechHub
             public long seq { get; init; }
             public DateTime atUtc { get; init; }
             /// <summary>connected, disconnected, connect-failed, discovery-failed, nearby, enrolled,
-            /// forgotten, action, action-failed, relay-connected, relay-refused, relay-closed, firmware.</summary>
+            /// forgotten, renamed, action, action-failed, relay-connected, relay-refused, relay-closed, firmware.</summary>
             public string kind { get; init; } = string.Empty;
             /// <summary>ok, info, warn or crit.</summary>
             public string tone { get; init; } = "info";
@@ -92,7 +92,10 @@ namespace Omnipotent.Services.KliveTechHub
         public sealed class RememberedStatus
         {
             public string gadgetID { get; init; } = string.Empty;
+            /// <summary>Its nickname, or else the name it reports (<see cref="deviceName"/>).</summary>
             public string name { get; init; } = string.Empty;
+            public string deviceName { get; init; } = string.Empty;
+            public string nickname { get; init; } = string.Empty;
             public string address { get; init; } = string.Empty;
             public string connectionType { get; init; } = "Bluetooth";
             public bool isHub { get; init; }
@@ -214,6 +217,15 @@ namespace Omnipotent.Services.KliveTechHub
             enrolmentAllowances.Clear();
         }
 
+        /// <summary>The adapter is looked for after hubs can already connect, so the reset cannot say.</summary>
+        private void SetBluetoothAvailable()
+        {
+            lock (hubStatusLock)
+            {
+                hubBluetoothAvailable = true;
+            }
+        }
+
         internal void RecordHubEvent(
             string kind,
             string tone,
@@ -312,7 +324,7 @@ namespace Omnipotent.Services.KliveTechHub
                     ? "Connected over Bluetooth."
                     : connected.isHub
                         ? "Relay hub registered."
-                        : $"Connected through {connected.RelayConnection.HubName}.";
+                        : $"Connected through {RelayHubName(connected.RelayConnection)}.";
                 RecordHubEvent("connected", "ok", how, connected);
             }
             else if (finalFailure)
@@ -551,7 +563,10 @@ namespace Omnipotent.Services.KliveTechHub
                 count = attempt.count;
             }
 
-            string who = string.IsNullOrWhiteSpace(attempt.hubName) ? "A relay hub" : attempt.hubName;
+            // A caller that never proved to be the hub is named as it named itself.
+            string who = string.IsNullOrWhiteSpace(attempt.hubName) ? "A relay hub"
+                : unprovenKey == null ? RelayHubName(attempt.hubID, attempt.hubName)
+                : attempt.hubName;
             string times = count > 1 ? $" {count} times" : string.Empty;
             switch (outcome)
             {
@@ -645,11 +660,11 @@ namespace Omnipotent.Services.KliveTechHub
                 connectedTotal = Interlocked.Read(ref relayConnectedTotal),
                 refusedTotal = Interlocked.Read(ref relayRefusedTotal),
                 hubs = relayHubConnections.Values
-                    .OrderBy(hub => hub.HubName, StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(RelayHubName, StringComparer.OrdinalIgnoreCase)
                     .Select(hub => new
                     {
                         hubID = hub.HubId,
-                        name = hub.HubName,
+                        name = RelayHubName(hub),
                         open = hub.IsOpen,
                         connectedSinceUtc = hub.ConnectedUtc,
                         lastMessageUtc = hub.LastMessageReceived,
@@ -715,6 +730,8 @@ namespace Omnipotent.Services.KliveTechHub
                 {
                     gadgetID = live?.gadgetID ?? stored?.gadgetID ?? string.Empty,
                     name = live?.name ?? stored?.name ?? $"KliveTech-{address}",
+                    deviceName = live?.deviceName ?? stored?.deviceName ?? $"KliveTech-{address}",
+                    nickname = live?.nickname ?? stored?.nickname ?? string.Empty,
                     address = FormatAddress(address),
                     connectionType = connectionType,
                     isHub = live?.isHub ?? stored?.isHub ?? false,
@@ -1294,7 +1311,7 @@ namespace Omnipotent.Services.KliveTechHub
             string normalized = NormalizeAddress(address);
             rememberedDevices[normalized] = new RememberedGadget
             {
-                name = name,
+                deviceName = name,
                 IPAddress = address,
                 IPAddressLong = long.Parse(normalized, NumberStyles.HexNumber, CultureInfo.InvariantCulture),
                 gadgetID = gadgetId,

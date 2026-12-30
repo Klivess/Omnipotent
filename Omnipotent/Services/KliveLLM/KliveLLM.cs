@@ -853,7 +853,8 @@ namespace Omnipotent.Services.KliveLLM
             string? thinkingOverride = null,
             bool honourThinkingOnAIRouter = false,
             LlmCaller? caller = null,
-            [System.Runtime.CompilerServices.CallerFilePath] string callerFile = "")
+            [System.Runtime.CompilerServices.CallerFilePath] string callerFile = "",
+            string? fixedThinking = null)
         {
             var who = LlmConsumerCatalog.Resolve(caller, callerFile);
             using var call = BeginCall(who, "chat", sessionId, AIRouterWorkClass.OneShot, onToken != null);
@@ -862,6 +863,11 @@ namespace Omnipotent.Services.KliveLLM
                 // A free-model call goes to OpenRouter's free model unless its service is routed elsewhere;
                 // everything else follows its service's route, which with nothing set is RemoteLLMProvider.
                 var plan = await PlanCallAsync(who, useFreeModel, toolSession: false);
+                if (fixedThinking != null)
+                {
+                    thinkingOverride = fixedThinking;
+                    plan.UseThinkingCeiling(fixedThinking);
+                }
                 using var laneGate = await EnterLaneGateAsync(who, plan.Decision.MaxParallel, call.Trace, cancellationToken);
                 if (plan.IsLocal)
                 {
@@ -1855,8 +1861,13 @@ namespace Omnipotent.Services.KliveLLM
         /// For a caller that takes its answer whole: when it may be long, receive it as a stream all the same
         /// (<see cref="SendLongAnswerAsync"/>), so the five minutes one request may take do not cut it off.
         /// </param>
+        /// <param name="fixedThinking">
+        /// The level Klives picked for this caller on the OmniSettings page (<see cref="ThinkingChoice"/>). Unlike
+        /// <paramref name="thinkingOverride"/> it is not held down to ThinkingType, and AIRouter is always sent it.
+        /// Only a level set for the lane on the KliveLLM page still limits it.
+        /// </param>
         public async Task<KliveLLMResponse> QueryToolSessionAsync(string sessionId, List<HFWrapper.HFTool> tools, int? maxTokensOverride = null, string? modelOverride = null, CancellationToken cancellationToken = default, Action<string>? onToken = null, string? thinkingOverride = null, Action<HFWrapper.HFToolCall>? onToolCallComplete = null, IReadOnlyList<string>? modelRoutes = null, int? compactAboveTokensOverride = null, int? compactKeepRecentMessagesOverride = null, int? contextWindowTokensOverride = null, bool enableOpenRouterContextCompression = false, ModelSamplingParameters? samplingParameters = null, int compactProtectPrefixMessages = 0, AIRouterWorkClass? workClass = null, bool honourThinkingOnAIRouter = false, object? toolChoice = null, object? responseFormat = null,
-            LlmCaller? caller = null, [System.Runtime.CompilerServices.CallerFilePath] string callerFile = "", bool streamLongAnswer = false)
+            LlmCaller? caller = null, [System.Runtime.CompilerServices.CallerFilePath] string callerFile = "", bool streamLongAnswer = false, string? fixedThinking = null)
         {
             KliveLLMSession session;
             List<HFWrapper.HFMessage> snapshot;
@@ -1982,6 +1993,12 @@ namespace Omnipotent.Services.KliveLLM
             try
             {
                 var plan = await PlanCallAsync(who, forceFreeModel: false, toolSession: true);
+                if (fixedThinking != null)
+                {
+                    thinkingOverride = fixedThinking;
+                    plan.UseThinkingCeiling(fixedThinking);
+                    snapshot = WithThinkingDirective(snapshot, ResolveThinkingLevel(fixedThinking, plan.Primary.Config?.ThinkingCeiling));
+                }
                 string plannedRouter = plan.Primary.Router.Id;
                 lock (sessions)
                 {
@@ -3035,7 +3052,21 @@ namespace Omnipotent.Services.KliveLLM
         /// <summary>Suffix folded into the system prompt so Qwen-family models (and the local model)
         /// honour the thinking preference even on providers without a native reasoning switch. Only
         /// "Off" needs a directive (/no_think); the effort levels rely on the provider/model default.</summary>
-        internal string ThinkingDirective => ThinkingDisabled ? " /no_think" : string.Empty;
+        internal string ThinkingDirective => ThinkingDisabled ? NoThinkDirective : string.Empty;
+
+        private const string NoThinkDirective = " /no_think";
+
+        /// <summary>The messages with <see cref="ThinkingDirective"/> as <paramref name="level"/> needs it. The session's
+        /// system prompt was given it by ThinkingType, which a caller's own level takes the place of: "high" with
+        /// "/no_think" still in the prompt would ask for both.</summary>
+        internal static List<HFWrapper.HFMessage> WithThinkingDirective(List<HFWrapper.HFMessage> messages, string level)
+        {
+            if (messages.Count == 0 || messages[0] is not { role: "system", content: string system }) return messages;
+            string bare = system.EndsWith(NoThinkDirective, StringComparison.Ordinal) ? system[..^NoThinkDirective.Length] : system;
+            string wanted = level == "off" ? bare + NoThinkDirective : bare;
+            if (wanted == system) return messages;
+            return new List<HFWrapper.HFMessage>(messages) { [0] = new HFWrapper.HFMessage { role = "system", content = wanted } };
+        }
 
         // Canonical low→high ordering of the reasoning effort levels. Used to clamp a per-call
         // request against the user's configured ceiling (ThinkingType).

@@ -23,7 +23,7 @@ namespace Omnipotent.Tests.KliveTechHub
 
         private static HubService.KliveTechGadget Flipper() => new()
         {
-            name = "KliveTech Light Flipper", IPAddress = "0A1B2C3D4E5F", gadgetID = "flipper-id", isOnline = true
+            deviceName = "KliveTech Light Flipper", IPAddress = "0A1B2C3D4E5F", gadgetID = "flipper-id", isOnline = true
         };
 
         [Fact]

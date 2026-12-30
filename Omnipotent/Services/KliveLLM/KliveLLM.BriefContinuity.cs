@@ -84,9 +84,10 @@ public partial class KliveLLM
     /// What a briefed session's prefix depends on, hashed: the router and model its lane is routed to,
     /// their service tier and the reasoning ceiling. A change re-seeds the session instead of continuing
     /// one whose cached prefix belongs to another router. With no routing set, this is the same value it
-    /// always was, so a deploy does not cold-start every briefed session.
+    /// always was, so a deploy does not cold-start every briefed session. The same goes for
+    /// <paramref name="fixedThinking"/>, the level the session's calls will be sent with: picking one re-seeds, none changes nothing.
     /// </summary>
-    internal async Task<string> GetBriefProviderKeyAsync(LlmCaller? caller = null,
+    internal async Task<string> GetBriefProviderKeyAsync(LlmCaller? caller = null, string? fixedThinking = null,
         [System.Runtime.CompilerServices.CallerFilePath] string callerFile = "")
     {
         var decision = await ResolveRouteAsync(LlmConsumerCatalog.Resolve(caller, callerFile));
@@ -94,7 +95,8 @@ public partial class KliveLLM
             ? await BuildRouterConfigurationAsync(router, decision) ?? await GetRemoteProviderConfigurationAsync()
             : await GetRemoteProviderConfigurationAsync();
         string model = decision.Pin && decision.Model != null ? decision.Model : provider.Model;
-        string thinking = decision.Thinking ?? thinkingType;
+        string thinking = fixedThinking == null ? decision.Thinking ?? thinkingType
+            : ResolveThinkingLevel(fixedThinking, decision.Thinking ?? fixedThinking);
         string value = Newtonsoft.Json.JsonConvert.SerializeObject(new
         {
             provider.Provider, provider.ChatCompletionsEndpoint, Model = model, provider.ServiceTier, thinkingType = thinking,

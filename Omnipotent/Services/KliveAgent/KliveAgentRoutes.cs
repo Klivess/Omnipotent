@@ -543,7 +543,8 @@ namespace Omnipotent.Services.KliveAgent
                 }
                 catch (Exception ex)
                 {
-                    await req.ReturnResponse(JsonConvert.SerializeObject(new ErrorInformation(ex)), code: HttpStatusCode.BadRequest);
+                    var failure = AttachmentDownloadFailure(ex);
+                    await req.ReturnResponse(failure.Body, code: failure.Code);
                 }
             }, HttpMethod.Get, KliveAgentPerms.HistoryRead);
         }
@@ -1212,6 +1213,16 @@ namespace Omnipotent.Services.KliveAgent
 
         /// <summary>Responses that may carry revealed credentials or live run state are never cached.</summary>
         private static WebHeaderCollection NoStore() => new() { ["Cache-Control"] = "no-store" };
+
+        /// <summary>How /kliveagent/attachments/download answers a failed lookup: a bad identifier is the
+        /// caller's mistake (400 with the message only — a stack trace would leak host paths), anything
+        /// else is also answered 400 but serialised with the diagnostics the other routes return.</summary>
+        internal static (string Body, HttpStatusCode Code) AttachmentDownloadFailure(Exception ex)
+        {
+            return ex is ArgumentException
+                ? (JsonConvert.SerializeObject(new { error = ex.Message }), HttpStatusCode.BadRequest)
+                : (JsonConvert.SerializeObject(new ErrorInformation(ex)), HttpStatusCode.BadRequest);
+        }
 
         internal static int? ParseOptionalLimit(string? value)
         {

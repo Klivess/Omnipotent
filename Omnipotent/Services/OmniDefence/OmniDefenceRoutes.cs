@@ -407,11 +407,22 @@ namespace Omnipotent.Services.OmniDefence
             await parent.CreateRouteAsync("/omnidefence/regions/add", async req =>
             {
                 var body = ParseJsonBody(req);
-                double latMin = Convert.ToDouble(body.GetValueOrDefault("latMin") ?? body.GetValueOrDefault("lat_min") ?? 0);
-                double latMax = Convert.ToDouble(body.GetValueOrDefault("latMax") ?? body.GetValueOrDefault("lat_max") ?? 0);
-                double lonMin = Convert.ToDouble(body.GetValueOrDefault("lonMin") ?? body.GetValueOrDefault("lon_min") ?? 0);
-                double lonMax = Convert.ToDouble(body.GetValueOrDefault("lonMax") ?? body.GetValueOrDefault("lon_max") ?? 0);
+                string? regionError = null;
+                double? rLatMin = TryReadOptionalDouble(body, body.ContainsKey("latMin") ? "latMin" : "lat_min", ref regionError);
+                double? rLatMax = TryReadOptionalDouble(body, body.ContainsKey("latMax") ? "latMax" : "lat_max", ref regionError);
+                double? rLonMin = TryReadOptionalDouble(body, body.ContainsKey("lonMin") ? "lonMin" : "lon_min", ref regionError);
+                double? rLonMax = TryReadOptionalDouble(body, body.ContainsKey("lonMax") ? "lonMax" : "lon_max", ref regionError);
+                if (regionError != null) { await req.ReturnResponse("{\"error\":" + JsonConvert.SerializeObject(regionError) + "}", "application/json", null, HttpStatusCode.BadRequest); return; }
+                double latMin = rLatMin ?? 0;
+                double latMax = rLatMax ?? 0;
+                double lonMin = rLonMin ?? 0;
+                double lonMax = rLonMax ?? 0;
                 string? reason = body.GetValueOrDefault("reason") as string;
+                if (double.IsNaN(latMin) || double.IsInfinity(latMin) || double.IsNaN(latMax) || double.IsInfinity(latMax) || double.IsNaN(lonMin) || double.IsInfinity(lonMin) || double.IsNaN(lonMax) || double.IsInfinity(lonMax))
+                {
+                    await req.ReturnResponse("Invalid bounds", "text/plain", null, HttpStatusCode.BadRequest);
+                    return;
+                }
                 if (latMin >= latMax || lonMin >= lonMax)
                 {
                     await req.ReturnResponse("Invalid bounds", "text/plain", null, HttpStatusCode.BadRequest);
@@ -555,12 +566,20 @@ namespace Omnipotent.Services.OmniDefence
             {
                 var body = ParseJsonBody(req);
                 var next = parent.Settings.Clone();
-                if (body.TryGetValue("autoWatchScore", out var w) && w != null) next.AutoWatchScore = Convert.ToInt32(w);
-                if (body.TryGetValue("autoBlockScore", out var b) && b != null) next.AutoBlockScore = Convert.ToInt32(b);
-                if (body.TryGetValue("escalation2", out var e2) && e2 != null) next.Escalation2 = Convert.ToInt32(e2);
-                if (body.TryGetValue("escalation3", out var e3) && e3 != null) next.Escalation3 = Convert.ToInt32(e3);
-                if (body.TryGetValue("requestRetentionDays", out var rd) && rd != null) next.RequestRetentionDays = OmniDefenceSettings.RetentionDays(Convert.ToInt32(rd));
-                if (body.TryGetValue("requestBodyRetentionDays", out var bd) && bd != null) next.RequestBodyRetentionDays = OmniDefenceSettings.RetentionDays(Convert.ToInt32(bd));
+                string? fieldError = null;
+                int? autoWatchScore = TryReadOptionalInt32(body, "autoWatchScore", ref fieldError);
+                int? autoBlockScore = TryReadOptionalInt32(body, "autoBlockScore", ref fieldError);
+                int? escalation2 = TryReadOptionalInt32(body, "escalation2", ref fieldError);
+                int? escalation3 = TryReadOptionalInt32(body, "escalation3", ref fieldError);
+                int? requestRetentionDays = TryReadOptionalInt32(body, "requestRetentionDays", ref fieldError);
+                int? requestBodyRetentionDays = TryReadOptionalInt32(body, "requestBodyRetentionDays", ref fieldError);
+                if (fieldError != null) { await req.ReturnResponse("{\"error\":" + JsonConvert.SerializeObject(fieldError) + "}", "application/json", null, HttpStatusCode.BadRequest); return; }
+                if (autoWatchScore != null) next.AutoWatchScore = autoWatchScore.Value;
+                if (autoBlockScore != null) next.AutoBlockScore = autoBlockScore.Value;
+                if (escalation2 != null) next.Escalation2 = escalation2.Value;
+                if (escalation3 != null) next.Escalation3 = escalation3.Value;
+                if (requestRetentionDays != null) next.RequestRetentionDays = OmniDefenceSettings.RetentionDays(requestRetentionDays.Value);
+                if (requestBodyRetentionDays != null) next.RequestBodyRetentionDays = OmniDefenceSettings.RetentionDays(requestBodyRetentionDays.Value);
                 ApplyFingerprintSettings(next, body);
                 await parent.SaveSettingsAsync(next);
                 await req.ReturnResponse("{\"ok\":true}", "application/json");
@@ -914,6 +933,65 @@ namespace Omnipotent.Services.OmniDefence
                 return dict ?? new();
             }
             catch { return new(); }
+        }
+
+
+        /// <summary>Reads one optional whole-number field of an OmniDefence JSON body.
+        /// Absent or null returns null (the caller leaves the setting alone). A number, or a numeric
+        /// string, returns the value. Anything else (a non-numeric string, an object, an array, a
+        /// boolean, a non-finite or out-of-range number) returns null AND leaves an error naming the
+        /// field, so the route answers 400 instead of Convert.ToInt32 throwing into the generic 500.</summary>
+        internal static int? TryReadOptionalInt32(Dictionary<string, object?> body, string field, ref string? error)
+        {
+            object? raw = body.GetValueOrDefault(field);
+            if (raw == null) return null;
+            if (raw is bool) { error ??= "Field '" + field + "' must be a whole number."; return null; }
+            if (raw is int i) return i;
+            if (raw is long l)
+            {
+                if (l < int.MinValue || l > int.MaxValue) { error ??= "Field '" + field + "' must be a whole number."; return null; }
+                return (int)l;
+            }
+            if (raw is double d)
+            {
+                if (double.IsNaN(d) || double.IsInfinity(d) || d < int.MinValue || d > int.MaxValue) { error ??= "Field '" + field + "' must be a whole number."; return null; }
+                return (int)d;
+            }
+            if (raw is decimal m)
+            {
+                if (m < int.MinValue || m > int.MaxValue) { error ??= "Field '" + field + "' must be a whole number."; return null; }
+                return (int)m;
+            }
+            if (raw is string s && int.TryParse(s.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int parsedInt)) return parsedInt;
+            error ??= "Field '" + field + "' must be a whole number.";
+            return null;
+        }
+
+        /// <summary>Reads one optional coordinate field of an OmniDefence JSON body.
+        /// Absent or null returns null; a finite number, or a numeric string, returns the value;
+        /// anything else (a non-numeric string, an object, an array, a boolean, NaN or Infinity such
+        /// as a 1e309 literal) returns null AND leaves an error naming the field. Before this,
+        /// Convert.ToDouble accepted 1e309 as Infinity and the Infinity then passed the bounds check.</summary>
+        internal static double? TryReadOptionalDouble(Dictionary<string, object?> body, string field, ref string? error)
+        {
+            object? raw = body.GetValueOrDefault(field);
+            if (raw == null) return null;
+            if (raw is bool) { error ??= "Field '" + field + "' must be a finite number."; return null; }
+            if (raw is double d)
+            {
+                if (double.IsNaN(d) || double.IsInfinity(d)) { error ??= "Field '" + field + "' must be a finite number."; return null; }
+                return d;
+            }
+            if (raw is long l) return (double)l;
+            if (raw is int i) return (double)i;
+            if (raw is decimal m) return (double)m;
+            if (raw is string s && double.TryParse(s.Trim(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsedDouble))
+            {
+                if (double.IsNaN(parsedDouble) || double.IsInfinity(parsedDouble)) { error ??= "Field '" + field + "' must be a finite number."; return null; }
+                return parsedDouble;
+            }
+            error ??= "Field '" + field + "' must be a finite number.";
+            return null;
         }
 
         private static bool ReadBoolean(Dictionary<string, object?> body, params string[] keys)

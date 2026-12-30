@@ -424,6 +424,11 @@ namespace Omnipotent.Services.KliveAgent
 
             await ServiceLog("[KliveAgent] Initializing...");
 
+            // Runs read it themselves. Read here too, so the choice is on the OmniSettings page before the first run.
+            try { await KliveAgentRunSettings.ReadFixedThinkingAsync(this); }
+            catch (Exception ex) { await ServiceLogError(ex, "[KliveAgent] The thinking level could not be read."); }
+            if (Superseded()) return;
+
             try
             {
                 SetInitProgress(3, "Warming up internal subsystems…");

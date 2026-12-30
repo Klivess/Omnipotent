@@ -41,7 +41,8 @@ namespace Omnipotent.Services.KliveTechHub
             new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, byte> connectionsInProgress =
             new(StringComparer.OrdinalIgnoreCase);
-        /// <summary>Held while deciding which connection owns an address in <see cref="gadgetsByAddress"/>.</summary>
+        /// <summary>Held while deciding which connection owns an address in <see cref="gadgetsByAddress"/>,
+        /// and while a remembered gadget or a nickname is replaced.</summary>
         private readonly object gadgetRegistrationLock = new();
 
         private BluetoothClient? discoveryClient;
@@ -51,6 +52,9 @@ namespace Omnipotent.Services.KliveTechHub
         private Task? discoveryLoopTask;
         private int nextMessageId;
         private bool allowNewDevices;
+
+        /// <summary>Test seam: whether this machine has a Bluetooth adapter.</summary>
+        internal Func<bool> BluetoothCheck { get; set; } = CheckIfBluetoothProtocolExistsOnDevice;
 
         public KliveTechHub()
         {
@@ -64,7 +68,12 @@ namespace Omnipotent.Services.KliveTechHub
 
         public sealed class KliveTechGadget
         {
-            public string name = string.Empty;
+            /// <summary>What to call it: its nickname, or else the name it reports.</summary>
+            public string name => ShownName(nickname, deviceName);
+            /// <summary>The name the gadget's own firmware reports.</summary>
+            public string deviceName = string.Empty;
+            /// <summary>Given on the KliveTech page (<see cref="SetNicknameAsync"/>), or empty.</summary>
+            public string nickname = string.Empty;
             public string IPAddress = string.Empty;
             public long IPAddressLong;
             public string gadgetID = Guid.NewGuid().ToString("N");
@@ -185,7 +194,12 @@ namespace Omnipotent.Services.KliveTechHub
 
         private sealed class RememberedGadget
         {
-            public string name { get; set; } = string.Empty;
+            [JsonIgnore]
+            public string name => ShownName(nickname, deviceName);
+            // "name" in the file since before nicknames.
+            [JsonProperty("name")]
+            public string deviceName { get; set; } = string.Empty;
+            public string nickname { get; set; } = string.Empty;
             public string IPAddress { get; set; } = string.Empty;
             public long IPAddressLong { get; set; }
             public string gadgetID { get; set; } = string.Empty;
@@ -213,25 +227,45 @@ namespace Omnipotent.Services.KliveTechHub
         {
             try
             {
-                bool bluetoothAvailable = CheckIfBluetoothProtocolExistsOnDevice();
-                ResetRuntimeState(bluetoothAvailable);
+                TimeSpan serverUptime = GetManagerUptime();
+                KliveTechStartupTimings timings = new();
+                ResetRuntimeState(bluetoothAvailable: false);
                 ServiceQuitRequest += StopRuntimeState;
-
-                allowNewDevices = await GetBoolOmniSetting(
-                    "KliveTechAllowNewDevices",
-                    defaultValue: false,
-                    askKlivesForFulfillment: false);
-                await InitializeRelayAccessTokenAsync();
-                await InitializeFirmwareManagerAsync();
 
                 CancellationToken serviceToken = cancellationToken.Token;
                 sendLoopTask = Task.Run(() => SendDataLoopAsync(serviceToken), serviceToken);
                 StartStreamableRuntime(serviceToken);
-                // Before the relay route exists: a hub that connects first must find its stored gadget ID.
-                await LoadRememberedDevicesAsync(serviceToken);
 
+                // The hub's address comes first and waits only for what a hub's hello needs: the token it
+                // is checked against, and the remembered gadgets, where it must find its stored gadget ID.
+                // Until the address exists a hub gets 404 and stays offline, so nothing else goes before it.
+                await Task.WhenAll(
+                    timings.TimeAsync("access token", InitializeRelayAccessTokenAsync),
+                    timings.TimeAsync("remembered gadgets", () => LoadRememberedDevicesAsync(serviceToken)));
+                await timings.TimeAsync("hub address", RegisterRelayRouteAsync);
+                await ServiceLog(
+                    $"KliveTech hubs can connect. Service started {KliveTechStartupTimings.Seconds(serverUptime)} " +
+                    $"after the server; {timings.Describe()}.");
+
+                bool bluetoothAvailable = false;
+                await timings.TimeAsync("Bluetooth check", () =>
+                {
+                    bluetoothAvailable = BluetoothCheck();
+                    if (bluetoothAvailable)
+                    {
+                        discoveryClient = new BluetoothClient();
+                        SetBluetoothAvailable();
+                    }
+                    return Task.CompletedTask;
+                });
+                await timings.TimeAsync("enrolment setting", async () => allowNewDevices = await GetBoolOmniSetting(
+                    "KliveTechAllowNewDevices",
+                    defaultValue: false,
+                    askKlivesForFulfillment: false));
+                await timings.TimeAsync("firmware settings", InitializeFirmwareManagerAsync);
                 routes = new KliveTechRoutes(this);
-                await routes.RegisterRoutes();
+                await timings.TimeAsync("other addresses", routes.RegisterRoutes);
+                await ServiceLog($"KliveTech start-up steps: {timings.Describe()}.");
 
                 if (bluetoothAvailable)
                 {
@@ -321,7 +355,7 @@ namespace Omnipotent.Services.KliveTechHub
 
             RememberedGadget persisted = new()
             {
-                name = gadget.name,
+                deviceName = gadget.deviceName,
                 IPAddress = gadget.IPAddress,
                 IPAddressLong = gadget.IPAddressLong,
                 gadgetID = gadget.gadgetID,
@@ -337,6 +371,21 @@ namespace Omnipotent.Services.KliveTechHub
                 persisted.batteryAlertVolts = gadget.BatteryAlertInFlight ? null : gadget.BatteryAlertVolts;
             }
 
+            lock (gadgetRegistrationLock)
+            {
+                // Not the gadget's own copy: a connection that has been replaced can still save late,
+                // and must not bring back the nickname it had.
+                persisted.nickname = rememberedDevices.TryGetValue(normalizedAddress, out RememberedGadget? stored)
+                    ? stored.nickname
+                    : gadget.nickname;
+                return StoreRememberedAsync(normalizedAddress, persisted);
+            }
+        }
+
+        /// <summary>Call with <see cref="gadgetRegistrationLock"/> held, so files are written in the order
+        /// the gadgets changed. Await the task after releasing it.</summary>
+        private Task StoreRememberedAsync(string normalizedAddress, RememberedGadget persisted)
+        {
             rememberedDevices[normalizedAddress] = persisted;
             string json = JsonConvert.SerializeObject(persisted);
             if (savedDevices.TryGetValue(normalizedAddress, out string? saved) && saved == json)
@@ -393,12 +442,19 @@ namespace Omnipotent.Services.KliveTechHub
                 OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveTechHubGadgetsDirectory));
             Directory.CreateDirectory(directory);
 
-            foreach (string file in Directory.EnumerateFiles(directory, "*.kliveTechGadget"))
+            // Read side by side: hubs wait for this, and on a busy disk one read can take up to a minute.
+            // Taken in file order all the same: a gadget can have an older file under its name beside the one
+            // under its address, and the first one taken decides its gadget ID.
+            List<(string File, Task<RememberedGadget> Read)> reads = Directory
+                .EnumerateFiles(directory, "*.kliveTechGadget")
+                .Select(file => (file, ReadRememberedFileAsync(file)))
+                .ToList();
+            foreach ((string file, Task<RememberedGadget> read) in reads)
             {
                 serviceToken.ThrowIfCancellationRequested();
                 try
                 {
-                    RememberedGadget remembered = await ReadRememberedFileAsync(file);
+                    RememberedGadget remembered = await read;
                     string address = AddressKey(remembered.IPAddressLong);
                     if (rememberedDevices.TryAdd(address, remembered))
                     {
@@ -668,7 +724,7 @@ namespace Omnipotent.Services.KliveTechHub
                             // Forgotten while it was connecting. Going on would remember it again.
                             return false;
                         }
-                        string deviceName = device.DeviceName ?? remembered?.name ?? string.Empty;
+                        string deviceName = device.DeviceName ?? remembered?.deviceName ?? string.Empty;
 
                         if (remembered == null &&
                             !deviceName.StartsWith("klivetech", StringComparison.OrdinalIgnoreCase))
@@ -679,7 +735,7 @@ namespace Omnipotent.Services.KliveTechHub
 
                         KliveTechGadget gadget = new()
                         {
-                            name = string.IsNullOrWhiteSpace(deviceName) ? $"KliveTech-{address}" : deviceName,
+                            deviceName = string.IsNullOrWhiteSpace(deviceName) ? $"KliveTech-{address}" : deviceName,
                             IPAddress = device.DeviceAddress.ToString(),
                             IPAddressLong = device.DeviceAddress.ToInt64(),
                             gadgetID = string.IsNullOrWhiteSpace(remembered?.gadgetID)
@@ -816,6 +872,7 @@ namespace Omnipotent.Services.KliveTechHub
                     return false;
                 }
                 other?.DisconnectDevice();
+                RestoreNickname(address, gadget);
                 gadgetsByAddress[address] = gadget;
                 return true;
             }
@@ -1275,11 +1332,12 @@ namespace Omnipotent.Services.KliveTechHub
                 return null;
             }
 
+            // What it is called now wins over the name it reports, which two alike gadgets can share.
+            string wanted = gadgetName.Trim();
             return gadgetsByAddress.Values.FirstOrDefault(
-                gadget => string.Equals(
-                    gadget.name,
-                    gadgetName.Trim(),
-                    StringComparison.OrdinalIgnoreCase));
+                    gadget => string.Equals(gadget.name, wanted, StringComparison.OrdinalIgnoreCase))
+                ?? gadgetsByAddress.Values.FirstOrDefault(
+                    gadget => string.Equals(gadget.deviceName, wanted, StringComparison.OrdinalIgnoreCase));
         }
 
         public async Task<bool> ExecuteActionByName(

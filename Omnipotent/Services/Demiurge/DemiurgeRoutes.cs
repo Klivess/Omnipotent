@@ -72,6 +72,110 @@ namespace Omnipotent.Services.Demiurge
             try { return Newtonsoft.Json.Linq.JObject.Parse(req.userMessageContent); }
             catch { return null; }
         }
+        /// <summary>Reads one string field of a JSON body into <paramref name="value"/>.
+        /// An absent or null field takes the default (""), as <c>(string?)body?.x ?? ""</c> did.
+        /// A token of any other JSON type is REJECTED with a message naming the field so the route
+        /// answers its own 400 instead of throwing a conversion error into the 500 catch-all.</summary>
+        internal static bool BodyString(Newtonsoft.Json.Linq.JObject? body, string field, bool trim, out string value, out string? error)
+        {
+            value = "";
+            error = null;
+            if (body == null) return true;
+            var token = body[field];
+            if (token == null || token.Type == Newtonsoft.Json.Linq.JTokenType.Null) return true;
+            if (token.Type != Newtonsoft.Json.Linq.JTokenType.String)
+            {
+                error = "'" + field + "' must be a string.";
+                return false;
+            }
+            string raw = token.Value<string>() ?? "";
+            value = trim ? raw.Trim() : raw;
+            return true;
+        }
+
+        /// <summary>Reads one numeric field (native number or numeric string) into <paramref name="value"/>.
+        /// Absent or null keeps <paramref name="fallback"/>; any other token type, a non-numeric
+        /// string, or a non-finite number is rejected with a message naming the field.</summary>
+        internal static bool BodyDouble(Newtonsoft.Json.Linq.JObject? body, string field, double fallback, out double value, out string? error)
+        {
+            value = fallback;
+            error = null;
+            if (body == null) return true;
+            var token = body[field];
+            if (token == null || token.Type == Newtonsoft.Json.Linq.JTokenType.Null) return true;
+            double number;
+            try
+            {
+                if (token.Type == Newtonsoft.Json.Linq.JTokenType.Integer || token.Type == Newtonsoft.Json.Linq.JTokenType.Float)
+                {
+                    number = token.Value<double>();
+                }
+                else if (token.Type == Newtonsoft.Json.Linq.JTokenType.String &&
+                         double.TryParse(token.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsed))
+                {
+                    number = parsed;
+                }
+                else
+                {
+                    error = "'" + field + "' must be a number.";
+                    return false;
+                }
+            }
+            catch
+            {
+                error = "'" + field + "' must be a number.";
+                return false;
+            }
+            if (double.IsNaN(number) || double.IsInfinity(number))
+            {
+                error = "'" + field + "' must be a finite number.";
+                return false;
+            }
+            value = number;
+            return true;
+        }
+
+        /// <summary>Reads one whole-number field into <paramref name="value"/>, truncating a float the
+        /// way <c>(int?)</c> did. Absent or null keeps <paramref name="fallback"/>; a wrong JSON type,
+        /// a non-numeric string or anything outside Int32 is rejected naming the field.</summary>
+        internal static bool BodyInt(Newtonsoft.Json.Linq.JObject? body, string field, int fallback, out int value, out string? error)
+        {
+            value = fallback;
+            error = null;
+            if (body == null) return true;
+            var token = body[field];
+            if (token == null || token.Type == Newtonsoft.Json.Linq.JTokenType.Null) return true;
+            double number;
+            try
+            {
+                if (token.Type == Newtonsoft.Json.Linq.JTokenType.Integer || token.Type == Newtonsoft.Json.Linq.JTokenType.Float)
+                {
+                    number = token.Value<double>();
+                }
+                else if (token.Type == Newtonsoft.Json.Linq.JTokenType.String &&
+                         double.TryParse(token.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsed))
+                {
+                    number = parsed;
+                }
+                else
+                {
+                    error = "'" + field + "' must be a whole number.";
+                    return false;
+                }
+            }
+            catch
+            {
+                error = "'" + field + "' must be a whole number.";
+                return false;
+            }
+            if (double.IsNaN(number) || double.IsInfinity(number) || number < int.MinValue || number > int.MaxValue)
+            {
+                error = "'" + field + "' must be a whole number.";
+                return false;
+            }
+            value = (int)number;
+            return true;
+        }
 
         public DemiurgeRoutes(Demiurge parent)
         {
@@ -284,14 +388,20 @@ namespace Omnipotent.Services.Demiurge
             {
                 try
                 {
-                    dynamic body = JsonConvert.DeserializeObject<dynamic>(req.userMessageContent ?? "{}") ?? new System.Dynamic.ExpandoObject();
-                    string name = (string?)body?.name ?? "";
-                    string goal = (string?)body?.goal ?? "";
-                    double tokenBudget = (double?)body?.tokenBudgetUsd ?? 0;
-                    double moneyBudget = (double?)body?.moneyBudgetUsd ?? 0;
-                    double moneyThreshold = (double?)body?.moneyAutonomousThresholdUsd ?? 0;
-                    int agentCap = (int?)body?.subAgentCap ?? 12;
-                    string? initialUploadSessionID = ((string?)body?.initialUploadSessionID)?.Trim();
+                    Newtonsoft.Json.Linq.JObject? createBody = ParseBody(req);
+                    string? badField = null;
+                    if (!BodyString(createBody, "name", false, out string name, out badField) ||
+                        !BodyString(createBody, "goal", false, out string goal, out badField) ||
+                        !BodyDouble(createBody, "tokenBudgetUsd", 0, out double tokenBudget, out badField) ||
+                        !BodyDouble(createBody, "moneyBudgetUsd", 0, out double moneyBudget, out badField) ||
+                        !BodyDouble(createBody, "moneyAutonomousThresholdUsd", 0, out double moneyThreshold, out badField) ||
+                        !BodyInt(createBody, "subAgentCap", 12, out int agentCap, out badField) ||
+                        !BodyString(createBody, "initialUploadSessionID", true, out string uploadSession, out badField))
+                    {
+                        await req.ReturnResponse(badField ?? "the request body has a field of the wrong type", code: HttpStatusCode.BadRequest);
+                        return;
+                    }
+                    string? initialUploadSessionID = uploadSession.Length == 0 ? null : uploadSession;
 
                     if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(goal))
                     {
@@ -314,9 +424,9 @@ namespace Omnipotent.Services.Demiurge
                     // Optional per-Steward settings configured on the new-Steward page (model routing,
                     // vision/containers, desktop image), applied at creation before the first wake.
                     Dictionary<string, Newtonsoft.Json.Linq.JToken>? settingsPatch = null;
-                    if (body?.settings != null)
+                    if (createBody != null && createBody["settings"] != null && createBody["settings"].Type != Newtonsoft.Json.Linq.JTokenType.Null)
                     {
-                        try { settingsPatch = ((Newtonsoft.Json.Linq.JObject)body.settings).Properties()
+                        try { settingsPatch = ((Newtonsoft.Json.Linq.JObject)createBody["settings"]).Properties()
                             .ToDictionary(p => p.Name, p => p.Value.DeepClone(), StringComparer.OrdinalIgnoreCase); }
                         catch (Exception sex) { _ = parent.ServiceLogError(sex, "Demiurge: parsing create-time settings failed (using defaults)"); }
                     }

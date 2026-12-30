@@ -2,6 +2,7 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Converters;
 using Newtonsoft.Json.Linq;
 using Omnipotent.Services.KliveAPI.Caching;
+using Omnipotent.Data_Handling;
 using Omnipotent.Services.OmniTumblr.Api;
 using Omnipotent.Services.OmniTumblr.Engine;
 using Omnipotent.Services.OmniTumblr.Models;
@@ -23,6 +24,13 @@ namespace Omnipotent.Services.OmniTumblr
     {
         public const long MaxUploadBytes = 500L * 1024 * 1024;
         private static readonly TimeSpan ReadyWait = TimeSpan.FromSeconds(20);
+
+        // Same as OmniGram: the analytics view walks every published post in the window inside the store
+        // lock and the page polls it. One shared build per key (SingleFlightMemo, the helper from PR #19/#20
+        // review); the payload is served for 30 s.
+        private static readonly SingleFlightMemo<OmniTumblrAnalyticsPage> AnalyticsMemo = new(TimeSpan.FromSeconds(30));
+
+        private sealed record OmniTumblrAnalyticsPage(object Analytics, DateTime BuiltUtc);
         private static readonly JsonSerializerSettings Json = new()
         {
             DateTimeZoneHandling = DateTimeZoneHandling.Utc,
@@ -467,13 +475,18 @@ namespace Omnipotent.Services.OmniTumblr
         {
             string? blogId = Query(req, "blogId");
             int days = int.TryParse(Query(req, "days"), out var d) ? Math.Clamp(d, 1, 730) : 30;
-            DateTime now = DateTime.UtcNow;
-            var dto = Store.Read(s =>
+            var key = "omnitumblr:analytics:" + (blogId ?? "*") + ":" + days;
+            var page = await AnalyticsMemo.GetOrBuildAsync(key, () =>
             {
-                if (blogId != null && s.Blog(blogId) == null) throw NotFound("No such blog.");
-                return OmniTumblrViews.Analytics(s, blogId, days, now);
+                DateTime now = DateTime.UtcNow;
+                var dto = Store.Read(s =>
+                {
+                    if (blogId != null && s.Blog(blogId) == null) throw NotFound("No such blog.");
+                    return OmniTumblrViews.Analytics(s, blogId, days, now);
+                });
+                return Task.FromResult(new OmniTumblrAnalyticsPage(dto, now));
             });
-            await Respond(req, dto);
+            await Respond(req, page.Value.Analytics);
         }
 
         /// <summary>Why the blog is or is not being seen: findings, plus what Tumblr's listings say about its tags.</summary>
