@@ -413,11 +413,13 @@ public sealed class StewardBackgroundJobsTests : IDisposable
             using var bash = Process.Start(info)!;
             return await bash.StandardOutput.ReadToEndAsync().WaitAsync(Limit);
         }
-        string first = await LaunchAsync(), second = await LaunchAsync();
-        string at = Path.Combine(box, "jobs", job.JobID);
-        await UntilAsync(() => File.Exists(Path.Combine(at, "exit")), "it did not end: " + first + second);
-        await Task.Delay(1000);
-        Assert.Contains(StewardBackgroundJobs.StartedMarker, second);
+        string exit = Path.Combine(box, "jobs", job.JobID, "exit"), first = await LaunchAsync();
+        Assert.Contains(StewardBackgroundJobs.StartedMarker, first);
+        await UntilAsync(() => File.Exists(exit), "it did not end");
+        File.Delete(exit);
+        Assert.Contains(StewardBackgroundJobs.StartedMarker, await LaunchAsync());
+        for (var watch = Stopwatch.StartNew(); watch.Elapsed < TimeSpan.FromSeconds(8) && !File.Exists(exit);) await Task.Delay(100);
+        Assert.False(File.Exists(exit));
         Assert.Single(File.ReadAllLines(Path.Combine(box, "runs")));
     }
 
