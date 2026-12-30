@@ -4603,6 +4603,11 @@ def do_control(payload):
             geometry = selected_geometry(session, world)
 
         action_data = {}
+        if op in ("fill", "type") and not payload.get("secret"):
+            # A code, a card number or a password in a plain text field is not repeated back either.
+            private = form_eval(world, "const el=globalThis.__kliveSelected;return {sensitive:__sensitive(el),exact:__isPassword(el)};")
+            if private.get("sensitive"):
+                payload = dict(payload, secret=True, strict=bool(private.get("exact")))
         if op == "fill":
             text = payload["value"]
             if not isinstance(text, str):

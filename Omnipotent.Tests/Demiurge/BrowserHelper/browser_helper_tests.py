@@ -232,6 +232,13 @@ class Helper(unittest.TestCase):
         for private in ("918273", "Open-Sesame", "4111", "lower-case", "LOWER-CASE"):
             self.assertNotIn(private, said)
         self.assertEqual(self.field(result, 4)["actual"], "AB1 2CD")
+        for label, private in (("Verification code", "564738"), ("Choose it", "Sesame-Again"), ("Card number", "5500005555555559")):
+            for op in ("fill", "type"):
+                self.act("fill", label=label, value="")
+                one = self.act(op, label=label, value=private)
+                self.assertTrue(one["ok"], one)
+                self.assertNotIn(private[:4], json.dumps(one))
+        self.assertEqual(self.act("fill", label="Postcode", value="ZZ9 9ZZ")["result"]["actual"], "ZZ9 9ZZ")
 
     def test_form_by_refs_in_frames_and_shadow_roots(self):
         self.open("/framed")
