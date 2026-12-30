@@ -312,10 +312,10 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
         private async Task SubmitApprovedAsync(FirmOrder order, IVenueAdapter adapter, string actor, CancellationToken ct)
         {
             var submitLock = submitLocks.GetOrAdd(order.Venue, _ => new SemaphoreSlim(1, 1));
+            bool accepted = false;
             await submitLock.WaitAsync(ct);
             try
             {
-                bool accepted = false;
                 var gate = LockFor(order.Id);
                 await gate.WaitAsync(ct);
                 try
@@ -391,12 +391,14 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
                     }
                 }
                 finally { gate.Release(); }
-
-                // The internal simulator fills synchronously; pull its state straight back so
-                // paper P&L is booked on the same code path live uses.
-                if (accepted) await ReconcileOrderAsync(order, adapter, ct);
             }
             finally { submitLock.Release(); }
+
+            // The internal simulator fills synchronously; pull its state straight back so
+            // paper P&L is booked on the same code path live uses. Outside the submit lock: this reads the
+            // venue, and the next order need not wait for it, because this one is stored as acknowledged and
+            // so already counts against every limit and against what may still be closed.
+            if (accepted) await ReconcileOrderAsync(order, adapter, ct);
         }
 
         private async Task ReportUnknownAsync(FirmOrder order, string? reason, string actor, CancellationToken ct)
@@ -1185,7 +1187,7 @@ namespace Omnipotent.Services.OmniTrader.OrderFlow
             {
                 Accounts = new Dictionary<string, RiskAccountState>(portfolio.Accounts, StringComparer.OrdinalIgnoreCase)
                 {
-                    [accountKey] = new RiskAccountState { FreeInventory = With(state.FreeInventory), AvailableFunds = state.AvailableFunds, Currency = state.Currency }
+                    [accountKey] = new RiskAccountState { FreeInventory = With(state.FreeInventory), AvailableFunds = state.AvailableFunds, Currency = state.Currency, ReservedUnknown = state.ReservedUnknown }
                 }
             };
         }

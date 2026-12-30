@@ -217,6 +217,15 @@ namespace Omnipotent.Services.KliveTechHub
             enrolmentAllowances.Clear();
         }
 
+        /// <summary>The adapter is looked for after hubs can already connect, so the reset cannot say.</summary>
+        private void SetBluetoothAvailable()
+        {
+            lock (hubStatusLock)
+            {
+                hubBluetoothAvailable = true;
+            }
+        }
+
         internal void RecordHubEvent(
             string kind,
             string tone,
@@ -1129,9 +1138,13 @@ namespace Omnipotent.Services.KliveTechHub
             return false;
         }
 
+        /// <summary>Whether this device may be connected: it is remembered, or enrolment lets it in.</summary>
+        private bool MayConnect(string normalizedAddress) =>
+            rememberedDevices.ContainsKey(normalizedAddress) || MayEnrol(normalizedAddress);
+
         /// <summary>
-        /// Forgets an offline gadget: removes its remembered file so start-up and discovery stop
-        /// trying it. It can be enrolled again later.
+        /// Forgets an offline gadget: removes every remembered file about it so start-up and discovery
+        /// stop trying it. It can be enrolled again later.
         /// </summary>
         internal async Task<string> ForgetGadgetAsync(string? gadgetId, string by)
         {
@@ -1144,17 +1157,27 @@ namespace Omnipotent.Services.KliveTechHub
                 throw new InvalidOperationException("The gadget is online. Forget it once it is offline.");
             }
 
-            string directory = Path.GetFullPath(
-                OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveTechHubGadgetsDirectory));
-            string path = Path.GetFullPath(Path.Combine(directory, $"{address}.kliveTechGadget"));
-            EnsurePathIsWithinDirectory(path, directory);
-            if (File.Exists(path))
-            {
-                await GetDataHandler().DeleteFile(path);
-            }
-
+            // Out of memory before the files go, so a connection attempt that is still running stops
+            // instead of saving the gadget again.
             rememberedDevices.TryRemove(address, out _);
+            enrolmentAllowances.TryRemove(address, out _);
             savedDevices.TryRemove(address, out _);
+            try
+            {
+                foreach (string file in await FindRememberedFilesAsync(address))
+                {
+                    await GetDataHandler().DeleteFile(file);
+                }
+            }
+            catch
+            {
+                // It would be back at the next start, so it is not shown as forgotten.
+                if (remembered != null)
+                {
+                    rememberedDevices.TryAdd(address, remembered);
+                }
+                throw;
+            }
             if (live != null)
             {
                 gadgetsByAddress.TryRemove(address, out _);

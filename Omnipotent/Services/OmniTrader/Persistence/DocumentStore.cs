@@ -66,6 +66,21 @@ namespace Omnipotent.Services.OmniTrader.Persistence
             CacheDeps.Bump(cacheKey);
         }, ct);
 
+        /// <summary>Upserts a document in one transaction with another write (<paramref name="alongside"/>, which runs first):
+        /// both are stored, or neither.</summary>
+        internal Task UpsertWithAsync(T doc, Func<SqliteConnection, SqliteTransaction, Task> alongside, CancellationToken ct)
+        {
+            string json = JsonConvert.SerializeObject(doc, Json); // before the write lock, which everything else waits for
+            return db.WithWriteLockAsync(async conn =>
+            {
+                await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct);
+                await alongside(conn, tx);
+                await UpsertCoreAsync(conn, tx, doc, ct, json);
+                await tx.CommitAsync(ct);
+                CacheDeps.Bump(cacheKey);
+            }, ct);
+        }
+
         public Task UpsertManyAsync(IEnumerable<T> docs, CancellationToken ct = default) => db.WithWriteLockAsync(async conn =>
         {
             await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(ct);
@@ -91,7 +106,7 @@ namespace Omnipotent.Services.OmniTrader.Persistence
             return true;
         }, ct);
 
-        private async Task UpsertCoreAsync(SqliteConnection conn, SqliteTransaction? tx, T doc, CancellationToken ct)
+        private async Task UpsertCoreAsync(SqliteConnection conn, SqliteTransaction? tx, T doc, CancellationToken ct, string? json = null)
         {
             var k = keys(doc);
             await using var cmd = conn.CreateCommand();
@@ -106,7 +121,7 @@ namespace Omnipotent.Services.OmniTrader.Persistence
             cmd.Parameters.AddWithValue("$n1", k.N1.HasValue && double.IsFinite(k.N1.Value) ? k.N1.Value : DBNull.Value);
             cmd.Parameters.AddWithValue("$t1", k.T1.HasValue ? Stamp(k.T1.Value) : DBNull.Value);
             cmd.Parameters.AddWithValue("$u", Stamp(DateTime.UtcNow));
-            cmd.Parameters.AddWithValue("$j", JsonConvert.SerializeObject(doc, Json));
+            cmd.Parameters.AddWithValue("$j", json ?? JsonConvert.SerializeObject(doc, Json));
             await cmd.ExecuteNonQueryAsync(ct);
         }
 

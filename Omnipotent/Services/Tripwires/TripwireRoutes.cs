@@ -60,6 +60,7 @@ namespace Omnipotent.Services.Tripwires
                     var item = await RequireTripwire(req);
                     if (item != null) await req.ReturnResponse(Json(Present(item)));
                 }
+                catch (ArgumentException ex) { await req.ReturnResponse(ex.Message, code: HttpStatusCode.BadRequest); }
                 catch (Exception ex) { await Error(req, ex); }
             }, HttpMethod.Get, TripwirePerms.WiresRead);
 

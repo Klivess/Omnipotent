@@ -133,6 +133,7 @@ namespace Omnipotent.Services.OmniTrader.Sessions
                 {
                     keeper = new LiveBookKeeper(liveBooks, CaptureBook, (m, e) => this.err($"[{deploymentId}] {m}", e));
                     desk.Persist = keeper.SaveAsync;
+                    desk.PersistWithRow = keeper.SaveWithAsync;
                 }
             }
 

@@ -13,6 +13,8 @@ using HubService = Omnipotent.Services.KliveTechHub.KliveTechHub;
 namespace Omnipotent.Tests.KliveTechHub
 {
     /// <summary>Nicknames for gadgets, with their real files in the test's data folder.</summary>
+    // These classes take turns: loading or forgetting gadgets opens every file in the one shared folder.
+    [Collection("KliveTech gadget files")]
     public sealed class KliveTechNicknameTests : IDisposable
     {
         private const BindingFlags Members =
@@ -94,6 +96,24 @@ namespace Omnipotent.Tests.KliveTechHub
 
             Assert.Equal("Reading light", JObject.Parse(File.ReadAllText(FileOf(address)))["nickname"]!.Value<string>());
             Assert.Equal("Reading light", current.name);
+        }
+
+        [Fact]
+        public async Task ANicknameGivenWhileTheGadgetIsBeingForgotten_DoesNotBringItBack()
+        {
+            HubService hub = NewHub();
+            HubService.KliveTechGadget lamp = Gadget(address, "lamp-id", "KliveTech-01");
+            Assert.True(hub.TryRegisterDirectGadget(address, lamp));
+            await hub.RememberKliveTechDevice(lamp);
+            lamp.DisconnectDevice();
+
+            // Out of memory already, but its file is still waiting to be deleted.
+            Task<string> forgetting = hub.ForgetGadgetAsync("lamp-id", "Klives");
+            await Assert.ThrowsAsync<KeyNotFoundException>(() => hub.SetNicknameAsync("lamp-id", "Desk lamp", "Klives"));
+
+            Assert.Equal("KliveTech-01", await forgetting);
+            Assert.Empty(hub.BuildHubStatus().remembered);
+            Assert.False(File.Exists(FileOf(address)));
         }
 
         [Fact]

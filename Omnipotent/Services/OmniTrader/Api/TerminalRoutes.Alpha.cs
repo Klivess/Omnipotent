@@ -6,7 +6,7 @@ namespace Omnipotent.Services.OmniTrader.Api
 {
     public sealed partial class TerminalRoutes
     {
-        private AlphaLab LabOrThrow => parent.AlphaLab ?? throw new InvalidOperationException("The Alpha Lab is not running.");
+        private AlphaLab LabOrThrow => parent.AlphaLabOrThrow;
 
         private async Task RegisterAlphaAsync()
         {
@@ -19,27 +19,12 @@ namespace Omnipotent.Services.OmniTrader.Api
             });
 
             await Get("/alpha/papers", OmniTraderPerms.AlphaRead, async req =>
-            {
-                var lab = LabOrThrow;
-                string? status = req.userParameters.Get("status");
-                string? text = req.userParameters.Get("q");
-                double? minRel = ParseDouble(req.userParameters.Get("minRelevance"));
-                string orderBy = req.userParameters.Get("orderBy") switch { "published" or "t1" => "t1", "updated" => "updated", _ => "n1" };
-                int limit = ParseInt(req.userParameters.Get("limit"), 100, 1, 500);
-                int offset = ParseInt(req.userParameters.Get("offset"), 0, 0, 1_000_000);
-                // p95 32 s over 30 days; papers change on ingest (every 6 h) and analysis, so a page of them
-                // is kept until one is written.
-                string key = $"{status}|{text}|{minRel}|{orderBy}|{limit}|{offset}";
-                long version = lab.PapersVersion;
-                if (!(paperPages.TryGetValue(key, out var memo) && memo.Version == version))
-                {
-                    var rows = await lab.ListPapersAsync(status, text, minRel, orderBy, limit, offset);
-                    memo = (version, new { Total = await lab.CountPapersAsync(status, text, minRel), Rows = rows.Select(PaperRow).ToList() });
-                    if (paperPages.Count > 64) paperPages.Clear();
-                    paperPages[key] = memo;
-                }
-                await Json(req, memo.Page);
-            });
+                await Json(req, await PapersPageAsync(LabOrThrow,
+                    req.userParameters.Get("status"), req.userParameters.Get("q"),
+                    ParseDouble(req.userParameters.Get("minRelevance")),
+                    req.userParameters.Get("orderBy") switch { "published" or "t1" => "t1", "updated" => "updated", _ => "n1" },
+                    ParseInt(req.userParameters.Get("limit"), 100, 1, 500),
+                    ParseInt(req.userParameters.Get("offset"), 0, 0, 1_000_000))));
 
             await Get("/alpha/paper", OmniTraderPerms.AlphaRead, async req =>
             {
@@ -104,8 +89,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                 string? paperId = req.userParameters.Get("paperId");
                 int limit = ParseInt(req.userParameters.Get("limit"), 200, 1, 1000);
                 int offset = ParseInt(req.userParameters.Get("offset"), 0, 0, 1_000_000);
-                var rows = await lab.ListIdeasAsync(role, text, paperId, limit, offset);
-                await Json(req, new { Total = await lab.CountIdeasAsync(role, text, paperId), Rows = rows.Select(IdeaRow) });
+                await Json(req, await IdeasPageAsync(lab, role, text, paperId, limit, offset, await IdeasInMemoryAsync()));
             });
 
             await Post("/alpha/idea/delete", OmniTraderPerms.AlphaManage, async req =>
@@ -116,23 +100,9 @@ namespace Omnipotent.Services.OmniTrader.Api
             });
 
             await Get("/alpha/candidates", OmniTraderPerms.AlphaRead, async req =>
-            {
-                var lab = LabOrThrow;
-                string? status = req.userParameters.Get("status"), paperId = req.userParameters.Get("paperId");
-                int limit = ParseInt(req.userParameters.Get("limit"), 200, 1, 1000);
-                // Candidates are full documents (per-symbol equity curves included): p95 19 s over 30 days on
-                // the server for a list the page projects to a few numbers. Kept until a candidate is written.
-                string key = $"{status}|{paperId}|{limit}";
-                long version = lab.CandidatesVersion;
-                if (!(candidateRows.TryGetValue(key, out var memo) && memo.Version == version))
-                {
-                    var list = await lab.ListCandidatesAsync(status, paperId, limit);
-                    memo = (version, list.Select(CandidateRow).ToList());
-                    if (candidateRows.Count > 64) candidateRows.Clear();
-                    candidateRows[key] = memo;
-                }
-                await Json(req, memo.Rows);
-            });
+                await Json(req, await CandidatesPageAsync(LabOrThrow,
+                    req.userParameters.Get("status"), req.userParameters.Get("paperId"),
+                    ParseInt(req.userParameters.Get("limit"), 200, 1, 1000))));
 
             await Get("/alpha/candidate", OmniTraderPerms.AlphaRead, async req =>
             {
@@ -189,6 +159,86 @@ namespace Omnipotent.Services.OmniTrader.Api
         private static (AlphaLab Lab, long Version, List<AlphaCandidate> Top)? overviewTop;
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Version, List<object> Rows)> candidateRows = new();
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Version, object Page)> paperPages = new();
+
+        // Pages of ideas, kept because reading 200 whole documents took p50 16 s a view (24 h on the server).
+        // Source of truth: the "alpha-ideas" documents. Writers: AlphaLab's three upserts (recording an idea, using it in
+        // a candidate, its best score) and its delete, all through the store, which moves IdeasVersion. Max age: until
+        // the next of those writes or a restart. Switch: OmniTrader.AlphaIdeasInMemory=false reads the store every time.
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<(string? Role, string? Text, string? PaperId, int Limit, int Offset), (long Version, object Page)> ideaPages = new();
+
+        private async Task<bool> IdeasInMemoryAsync()
+        {
+            try { return await parent.GetBoolOmniSetting("OmniTrader.AlphaIdeasInMemory", true); }
+            catch { return false; } // the switch cannot be read: go to the source
+        }
+
+        // A blank filter is no filter. NameValueCollection answers "" for '?status=' and null when the
+        // parameter is absent, and both rendered the same cache key while the query filtered k2 on ''
+        // (no paper carries that status) for one and did not filter at all for the other: the empty page
+        // then sat under the unfiltered page's key for every later viewer.
+        internal static string? BlankFilter(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
+        internal async Task<object> PapersPageAsync(AlphaLab lab, string? status, string? text, double? minRelevance,
+            string orderBy, int limit, int offset)
+        {
+            status = BlankFilter(status);
+            text = BlankFilter(text);
+            // p95 32 s over 30 days; papers change on ingest (every 6 h) and analysis, so a page of them
+            // is kept until one is written.
+            string key = $"{status}|{text}|{minRelevance}|{orderBy}|{limit}|{offset}";
+            long version = lab.PapersVersion;
+            if (!(paperPages.TryGetValue(key, out var memo) && memo.Version == version))
+            {
+                var rows = await lab.ListPapersAsync(status, text, minRelevance, orderBy, limit, offset);
+                memo = (version, new { Total = await lab.CountPapersAsync(status, text, minRelevance), Rows = rows.Select(PaperRow).ToList() });
+                if (paperPages.Count > 64) paperPages.Clear();
+                paperPages[key] = memo;
+            }
+            return memo.Page;
+        }
+
+        internal async Task<object> CandidatesPageAsync(AlphaLab lab, string? status, string? paperId, int limit)
+        {
+            status = BlankFilter(status);
+            paperId = BlankFilter(paperId);
+            // Candidates are full documents (per-symbol equity curves included): p95 19 s over 30 days on
+            // the server for a list the page projects to a few numbers. Kept until a candidate is written.
+            string key = $"{status}|{paperId}|{limit}";
+            long version = lab.CandidatesVersion;
+            if (!(candidateRows.TryGetValue(key, out var memo) && memo.Version == version))
+            {
+                var list = await lab.ListCandidatesAsync(status, paperId, limit);
+                memo = (version, list.Select(CandidateRow).ToList());
+                if (candidateRows.Count > 64) candidateRows.Clear();
+                candidateRows[key] = memo;
+            }
+            return memo.Rows;
+        }
+        internal async Task<object> IdeasPageAsync(AlphaLab lab, string? role, string? text, string? paperId, int limit, int offset, bool inMemory)
+        {
+            // A blank filter is no filter: '?paperId=' used to filter on an empty k1 and answer 0 ideas
+            // where the unfiltered request answered all of them, under a cache key of its own.
+            paperId = string.IsNullOrWhiteSpace(paperId) ? null : paperId;
+            text = string.IsNullOrWhiteSpace(text) ? null : text;
+            var key = (role, text, paperId, limit, offset);
+            // Read before the rows, so a write in between only costs one more read.
+            long version = lab.IdeasVersion;
+            if (inMemory && ideaPages.TryGetValue(key, out var memo) && memo.Version == version) return memo.Page;
+            var rows = await lab.ListIdeasAsync(role, text, paperId, limit, offset);
+            object page = new { Total = await lab.CountIdeasAsync(role, text, paperId), Rows = rows.Select(IdeaRow).ToList() };
+            if (inMemory)
+            {
+                if (ideaPages.Count > 64) ideaPages.Clear();
+                ideaPages[key] = (version, page);
+            }
+            return page;
+        }
+
+        /// <summary>Reads the page the site opens with, so that its first viewer after a start does not wait for it.</summary>
+        internal async Task WarmIdeasAsync(AlphaLab lab)
+        {
+            if (await IdeasInMemoryAsync()) await IdeasPageAsync(lab, null, null, null, 500, 0, true);
+        }
 
         internal static async Task<object> AlphaOverviewAsync(AlphaLab lab)
         {

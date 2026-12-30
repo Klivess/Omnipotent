@@ -26,6 +26,10 @@ namespace Omnipotent.Services.OmniTrader.Api
 
         private sealed record CatalogCache(List<DeployCatalogRow> Rows, DateTime BuiltUtc, double BuildMs);
 
+        /// <summary>The Alpha Lab, or null when it could not be loaded. While it is still loading this throws, so that its
+        /// candidates are not reported as missing and a catalog without them is not kept.</summary>
+        private AlphaLab? LabUnlessOff => parent.AlphaLab ?? (parent.ResearchStarting ? LabOrThrow : null);
+
         private async Task RegisterDeployAsync()
         {
             await Get("/deploy/catalog", OmniTraderPerms.DeploymentsRead, async req =>
@@ -67,7 +71,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                     Mode = req.userParameters.Get("mode"),
                     Symbol = req.userParameters.Get("symbol"),
                     Interval = req.userParameters.Get("interval"),
-                    Capital = ParseDouble(req.userParameters.Get("capital")) is double c ? (decimal)c : null,
+                    Capital = ParseCapital(req.userParameters.Get("capital")),
                 };
                 if (string.IsNullOrWhiteSpace(request.CandidateId) && string.IsNullOrWhiteSpace(request.StrategyClass))
                 { await Bad(req, "candidate or strategy required"); return; }
@@ -77,7 +81,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                 StrategyDescriptor? descriptor;
                 if (!string.IsNullOrWhiteSpace(request.CandidateId))
                 {
-                    candidate = parent.AlphaLab == null ? null : await parent.AlphaLab.GetCandidateAsync(request.CandidateId!);
+                    candidate = LabUnlessOff is { } lab ? await lab.GetCandidateAsync(request.CandidateId!) : null;
                     if (candidate == null) { await NotFound(req, "No such candidate"); return; }
                     if (parent.Studio != null) studio = await parent.Studio.GetAsync(candidate.StrategyId);
                     string unpinned = StudioStrategy.ClassNameFor(candidate.StrategyId);
@@ -115,6 +119,20 @@ namespace Omnipotent.Services.OmniTrader.Api
             });
         }
 
+        /// <summary>The deploy plan's <c>capital</c> query value. Absent or blank is "not given":
+        /// the planner fills its own default, as it always has. A supplied value that is not a number,
+        /// or is infinite, NaN or past decimal's range (1e309, 1e29, NaN), used to reach an unchecked
+        /// (decimal) cast and answer HTTP 500 with "Value was either too large or too small for a
+        /// Decimal."; it is now an ArgumentException, which Guard answers as a 400.</summary>
+        internal static decimal? ParseCapital(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            if (!double.TryParse(raw, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var v))
+                throw new ArgumentException("capital must be a number, for example 10000");
+            try { return (decimal)v; }
+            catch (OverflowException) { throw new ArgumentException("capital is out of range: a deployment cannot be capitalised at that amount"); }
+        }
+
         private static bool Matches(DeploymentRow d, DeployCatalogRow r)
             => r.CandidateId != null
                 ? string.Equals(d.Config.Origin?.CandidateId, r.CandidateId, StringComparison.Ordinal)
@@ -140,7 +158,7 @@ namespace Omnipotent.Services.OmniTrader.Api
             {
                 if (catalogCache != null && DateTime.UtcNow - catalogCache.BuiltUtc < floor) return catalogCache;
                 var sw = System.Diagnostics.Stopwatch.StartNew();
-                var candidates = parent.AlphaLab == null ? new List<AlphaCandidate>() : await parent.AlphaLab.ListCandidatesAsync(limit: 1000);
+                var candidates = LabUnlessOff is { } lab ? await lab.ListCandidatesAsync(limit: 1000) : new List<AlphaCandidate>();
                 var studios = parent.Studio == null ? new List<StudioStrategy>() : await parent.Studio.ListAsync(limit: 1000);
                 var rows = DeployCatalog.Build(candidates, studios, parent.StrategyRegistry);
                 var built = new CatalogCache(rows, DateTime.UtcNow, Math.Round(sw.Elapsed.TotalMilliseconds, 1));

@@ -75,6 +75,8 @@ namespace Omnipotent.Services.OmniBlox
                 _ = Task.Run(async () =>
                 {
                     if (await counted == null) _ = ServiceLog($"[OmniBlox] asset library counted in {library.LastCountTook.TotalMilliseconds:0} ms", false);
+                    try { if (library.LoadSearch() is { } ready) _ = ServiceLog("[OmniBlox] asset search: " + ready, false); }
+                    catch (Exception ex) { _ = ServiceLogError(ex, "[OmniBlox] reading the asset search into memory failed; searches read the database", false); }
                     try { if (library.BuildDownloadableIndex() is { } note) _ = ServiceLog("[OmniBlox] " + note, false); }
                     catch (Exception ex) { _ = ServiceLogError(ex, "[OmniBlox] building the download index failed", false); }
                 });

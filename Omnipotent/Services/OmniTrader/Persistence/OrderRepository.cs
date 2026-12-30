@@ -15,7 +15,15 @@ namespace Omnipotent.Services.OmniTrader.Persistence
 
         public Task InsertAsync(OrderIntent intent, CancellationToken ct = default) => db.WithWriteLockAsync(async conn =>
         {
+            await InsertAsync(conn, null, intent, ct);
+            CacheDeps.Bump(CacheKey);
+        }, ct);
+
+        /// <summary>The row as part of a caller's transaction, who calls <see cref="NoteWritten"/> once that has ended.</summary>
+        internal static async Task InsertAsync(SqliteConnection conn, SqliteTransaction? tx, OrderIntent intent, CancellationToken ct)
+        {
             await using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
             cmd.CommandText = @"INSERT INTO orders
                 (id, deployment_id, intent_id, side, type, symbol, qty, limit_price, stop_price, status, placed_utc, exchange_order_id, error)
                 VALUES ($id,$d,$i,$s,$t,$sym,$q,$lp,$sp,$st,$pu,$eo,$err)";
@@ -33,8 +41,21 @@ namespace Omnipotent.Services.OmniTrader.Persistence
             cmd.Parameters.AddWithValue("$eo", (object?)intent.ExchangeOrderId ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$err", (object?)intent.Error ?? DBNull.Value);
             await cmd.ExecuteNonQueryAsync(ct);
-            CacheDeps.Bump(CacheKey);
-        }, ct);
+        }
+
+        internal static void NoteWritten() => CacheDeps.Bump(CacheKey);
+
+        /// <summary>Whether the stored row with this order's id really is this order.</summary>
+        internal async Task<bool> IsStoredAsync(OrderIntent intent, CancellationToken ct = default)
+        {
+            await using var conn = await db.OpenAsync(ct);
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT 1 FROM orders WHERE id=$id AND deployment_id=$d AND intent_id=$i LIMIT 1";
+            cmd.Parameters.AddWithValue("$id", intent.Id);
+            cmd.Parameters.AddWithValue("$d", intent.DeploymentId);
+            cmd.Parameters.AddWithValue("$i", intent.IntentId);
+            return (await cmd.ExecuteScalarAsync(ct)) != null;
+        }
 
         /// <param name="sentQty">The quantity that went out, when it may differ from the one the row was written with.</param>
         public Task UpdateStatusAsync(string id, OrderStatus status, string? exchangeOrderId = null, string? error = null, CancellationToken ct = default,

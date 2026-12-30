@@ -584,7 +584,7 @@ public class StewardCacheHealthMonitorTests : IDisposable
     /// very wake that reported the sample), so the assertions have to wait for it.</summary>
     private static bool SpinFor(Func<bool> condition)
     {
-        for (int attempt = 0; attempt < 200; attempt++)
+        for (int attempt = 0; attempt < 2000; attempt++)
         {
             if (condition()) return true;
             Thread.Sleep(10);

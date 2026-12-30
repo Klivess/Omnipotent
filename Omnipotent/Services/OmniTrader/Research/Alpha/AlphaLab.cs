@@ -546,12 +546,17 @@ namespace Omnipotent.Services.OmniTrader.Research.Alpha
 
         public Task<ResearchPaper?> GetPaperAsync(string id, CancellationToken ct = default) => papers.GetAsync(id, ct);
 
+        // A blank filter is no filter: '?status=' used to filter k2 on the empty string, which no
+        // paper carries (k2 is the status name), so it answered none where the unfiltered read
+        // answered all - and the empty page was cached under the unfiltered page's key.
+        private static string? NotBlank(string? filter) => string.IsNullOrWhiteSpace(filter) ? null : filter.Trim();
+
         public Task<List<ResearchPaper>> ListPapersAsync(string? status = null, string? text = null, double? minRelevance = null,
             string orderBy = "n1", int limit = 100, int offset = 0, CancellationToken ct = default)
-            => papers.QueryAsync(new DocumentQuery { K2 = status, Text = text, MinN1 = minRelevance, OrderBy = orderBy, Limit = limit, Offset = offset }, ct);
+            => papers.QueryAsync(new DocumentQuery { K2 = NotBlank(status), Text = NotBlank(text), MinN1 = minRelevance, OrderBy = orderBy, Limit = limit, Offset = offset }, ct);
 
         public Task<int> CountPapersAsync(string? status = null, string? text = null, double? minRelevance = null, CancellationToken ct = default)
-            => papers.CountAsync(new DocumentQuery { K2 = status, Text = text, MinN1 = minRelevance }, ct);
+            => papers.CountAsync(new DocumentQuery { K2 = NotBlank(status), Text = NotBlank(text), MinN1 = minRelevance }, ct);
 
         public Task<Dictionary<string, int>> PaperStatusCountsAsync(CancellationToken ct = default) => papers.CountByK2Async(null, ct);
 
@@ -648,6 +653,9 @@ namespace Omnipotent.Services.OmniTrader.Research.Alpha
 
         private static string NameKey(string name) => new string(name.ToLowerInvariant().Where(char.IsLetterOrDigit).ToArray());
 
+        /// <summary>Changes whenever any idea is written or deleted: readers can keep what they read until it moves.</summary>
+        public long IdeasVersion => ideas.Version;
+
         public Task<AlphaIdea?> GetIdeaAsync(string id, CancellationToken ct = default) => ideas.GetAsync(id, ct);
 
         public Task<List<AlphaIdea>> ListIdeasAsync(string? role = null, string? text = null, string? paperId = null, int limit = 100, int offset = 0, CancellationToken ct = default)
@@ -742,7 +750,9 @@ namespace Omnipotent.Services.OmniTrader.Research.Alpha
         /// <summary>Candidates by score. With a paper, every candidate that draws on it — syntheses included.</summary>
         public async Task<List<AlphaCandidate>> ListCandidatesAsync(string? status = null, string? paperId = null, int limit = 100, CancellationToken ct = default)
         {
-            if (string.IsNullOrWhiteSpace(paperId))
+            status = NotBlank(status);
+            paperId = NotBlank(paperId);
+            if (paperId == null)
                 return await candidates.QueryAsync(new DocumentQuery { K2 = status, OrderBy = "n1", Limit = limit }, ct);
             var rows = await candidates.QueryAsync(new DocumentQuery { K2 = status, Text = paperId, OrderBy = "n1", Limit = 1000 }, ct);
             return rows.Where(c => c.SourcePaperIds().Contains(paperId, StringComparer.Ordinal)).Take(limit).ToList();
@@ -750,8 +760,10 @@ namespace Omnipotent.Services.OmniTrader.Research.Alpha
 
         public Task<Dictionary<string, int>> CandidateStatusCountsAsync(CancellationToken ct = default) => candidates.CountByK2Async(null, ct);
 
+        // A blank filter is no filter: '?kind=' answers "" rather than null and the store emits
+        // k1=$k1 for any non-null K1, so "" answered no run where the unfiltered read answered all.
         public Task<List<AlphaRun>> ListRunsAsync(string? kind = null, int limit = 50, CancellationToken ct = default)
-            => runs.QueryAsync(new DocumentQuery { K1 = kind, OrderBy = "t1", Limit = limit }, ct);
+            => runs.QueryAsync(new DocumentQuery { K1 = string.IsNullOrWhiteSpace(kind) ? null : kind.Trim(), OrderBy = "t1", Limit = limit }, ct);
 
         public async Task<bool> ReevaluateAsync(string id, CancellationToken ct = default)
         {

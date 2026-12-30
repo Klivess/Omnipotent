@@ -194,6 +194,8 @@ namespace Omnipotent.Services.OmniTrader.Risk
         /// <summary>Null when the venue does not report it; a reported 0 is 0.</summary>
         public decimal? AvailableFunds { get; init; }
         public string Currency { get; init; } = "USD";
+        /// <summary>The venue did not say in full what its open orders reserve: the free figures may be too high.</summary>
+        public bool ReservedUnknown { get; init; }
     }
 
     /// <summary>Operational facts that gate automation independently of any single order.</summary>

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Omnipotent.Services.Demiurge;
+using Omnipotent.Services.Demiurge.Containers;
 using ApiService = Omnipotent.Services.KliveAPI.KliveAPI;
 
 namespace Omnipotent.Tests.Demiurge;
@@ -22,6 +23,27 @@ public sealed class StewardRouteRegistrationTests
         var waiter = Assert.Single((Newtonsoft.Json.Linq.JArray)result["deferred"]!);
         Assert.Equal("waiting", (string?)waiter["stewardID"]);
         Assert.Equal(1, (int)result["active"]!);
+    }
+
+    [Fact]
+    public void A_computer_is_found_whoever_owns_it_and_a_lost_one_is_not()
+    {
+        string file = Path.Combine(Path.GetTempPath(), $"computers-{Guid.NewGuid():N}.json");
+        try
+        {
+            var registry = new ContainerRegistry(_ => { }, file);
+            registry.Add(new DesktopContainerRecord { ContainerID = "stewards", StewardID = "a-steward", AgentID = "commander" });
+            registry.Add(new DesktopContainerRecord { ContainerID = "kliveagents", StewardID = ExternalDesktopOwners.KliveAgentOwnerID });
+            registry.Add(new DesktopContainerRecord { ContainerID = "gone", StewardID = "a-steward", AgentID = "worker", Lost = true });
+
+            // KliveAgent is no Steward, so its computer on the page could never be woken.
+            Assert.Equal(ExternalDesktopOwners.KliveAgentOwnerID, DemiurgeRoutes.FindComputer(registry, "kliveagents")?.StewardID);
+            Assert.Equal("a-steward", DemiurgeRoutes.FindComputer(registry, "stewards")?.StewardID);
+            Assert.Null(DemiurgeRoutes.FindComputer(registry, "gone"));
+            Assert.Null(DemiurgeRoutes.FindComputer(registry, null));
+            Assert.Null(DemiurgeRoutes.FindComputer(null, "stewards"));
+        }
+        finally { File.Delete(file); }
     }
 
     [Fact]

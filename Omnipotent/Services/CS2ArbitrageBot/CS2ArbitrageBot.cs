@@ -218,6 +218,11 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             steamAPIWrapper = new SteamAPIWrapper(this, TimeSpan.FromMilliseconds(engineSettings.SteamRequestSpacingMs));
             scanalytics = new Scanalytics(this);
             await scanalytics.LoadAsync();
+            if (scanalytics.UnreadablePurchases.Count > 0)
+            {
+                var (key, message) = Scanalytics.UnreadablePurchasesAlert(scanalytics.UnreadablePurchases);
+                _ = AlertKlivesAsync(key, "CS2 Arbitrage — purchase records can't be read", message, TimeSpan.FromDays(7));
+            }
             StartupStep("loading saved models");
             await LoadSnapshotsAsync();
             exitSignals = new ExitSignalsProvider(csFloatWrapper, steamAPIWrapper.Market);
@@ -233,6 +238,13 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             catch (Exception ex) { await ServiceLogError(ex, "Couldn't read the CSFloat balance at startup.", false); }
             StartupStep("starting loops");
             QueueAnalyticsRefresh();
+            // The first /balanceHistory after a start used to read all the daily files itself (up to 92 s), with everyone
+            // else waiting behind it.
+            _ = Task.Run(async () =>
+            {
+                try { await scanalytics.GetAllLogsOfCSFloatAndSteamBalance(); }
+                catch (Exception ex) { await ServiceLogError(ex, "Couldn't read the balance history ahead of the first request.", false); }
+            });
         }
 
         private async Task LoadSnapshotsAsync()

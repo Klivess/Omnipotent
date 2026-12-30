@@ -50,6 +50,12 @@ namespace Omnipotent.Services.KliveTechHub
                 {
                     throw new KeyNotFoundException("No remembered gadget has that ID.");
                 }
+                if (remembered == null && live?.isOnline != true)
+                {
+                    // It is being forgotten: out of memory, its files not deleted yet. Saving it now
+                    // would bring it back.
+                    throw new KeyNotFoundException("That gadget has been forgotten.");
+                }
                 if (wanted.Length > 0 && IsNameOfAnotherGadget(wanted, address))
                 {
                     // An action can be sent by name, so two gadgets must not answer to one.

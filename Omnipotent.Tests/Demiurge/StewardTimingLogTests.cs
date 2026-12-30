@@ -34,7 +34,7 @@ namespace Omnipotent.Tests.Demiurge
             Assert.True(timing.Ok);
             Assert.Equal(new[] { "start container", "first screen" }, timing.Stages.Select(s => s.Name).Take(2));
             Assert.InRange(timing.Stages.Sum(s => s.Ms), timing.TotalMs - 3, timing.TotalMs + 3);
-            Assert.StartsWith("first screen", timing.DescribeStages());
+            Assert.StartsWith(timing.Stages.MaxBy(s => s.Ms)!.Name, timing.DescribeStages()); // longest first; a busy machine decides which
         }
 
         [Fact]

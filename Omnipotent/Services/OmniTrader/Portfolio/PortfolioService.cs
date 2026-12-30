@@ -650,7 +650,8 @@ namespace Omnipotent.Services.OmniTrader.Portfolio
                     Inventory = account.Inventory,
                     Reserved = account.Reserved,
                     AvailableFunds = account.AvailableFunds,
-                    Currency = account.BaseCurrency
+                    Currency = account.BaseCurrency,
+                    ReservedUnknown = account.ReservedUnknown
                 };
             }
 

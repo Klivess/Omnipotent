@@ -19,6 +19,7 @@ using KMProfile = Omnipotent.Profiles.KMProfileManager.KMProfile;
 namespace Omnipotent.Tests.AuditFixes.KliveTechHubPackage
 {
     /// <summary>Behaviour fixed in package P074. Addresses and names are made up.</summary>
+    [Collection("KliveTech gadget files")]
     public sealed class KliveTechHubAuditTests : IDisposable
     {
         private const string HubAddress = "AABBCCDDEE01";
@@ -459,6 +460,55 @@ namespace Omnipotent.Tests.AuditFixes.KliveTechHubPackage
                 File.Delete(hubFile);
                 File.Delete(brokenFile);
                 File.Delete(brokenFile + ".unreadable");
+            }
+        }
+
+        [Fact]
+        public async Task AForgottenGadget_StaysForgottenAfterARestart_WhateverItsFileIsCalled()
+        {
+            string directory = Path.GetFullPath(OmniPaths.GetPath(OmniPaths.GlobalPaths.KliveTechHubGadgetsDirectory));
+            Directory.CreateDirectory(directory);
+            string address = "02" + Convert.ToHexString(Guid.NewGuid().ToByteArray()[..5]);
+            string otherAddress = "02" + Convert.ToHexString(Guid.NewGuid().ToByteArray()[..5]);
+            // Until August 2026 the file was named after the gadget, not its address.
+            string oldFile = Path.Combine(directory, $"KliveTechOld-{address}.kliveTechGadget");
+            string newFile = Path.Combine(directory, $"{address}.kliveTechGadget");
+            string otherFile = Path.Combine(directory, $"KliveTechOther-{otherAddress}.kliveTechGadget");
+            string Gadget(string name, string mac, string id) => JsonConvert.SerializeObject(new
+            {
+                name,
+                IPAddress = mac,
+                IPAddressLong = Convert.ToInt64(mac, 16),
+                gadgetID = id
+            });
+            string id = Guid.NewGuid().ToString("N");
+            string otherId = Guid.NewGuid().ToString("N");
+            File.WriteAllText(oldFile, Gadget("KliveTechLightToggler", address, id));
+            File.WriteAllText(newFile, Gadget("KliveTechLightToggler", address, id));
+            File.WriteAllText(otherFile, Gadget("KliveTechOther", otherAddress, otherId));
+            try
+            {
+                HubService hub = StartHub(withFiles: true);
+                await hub.LoadRememberedDevicesAsync(CancellationToken.None);
+                Assert.True(hub.IsKnownDevice(address));
+
+                Assert.Equal("KliveTechLightToggler", await hub.ForgetGadgetAsync(id, "Klives"));
+
+                Assert.False(hub.IsKnownDevice(address));
+                Assert.False(File.Exists(oldFile));
+                Assert.False(File.Exists(newFile));
+                Assert.True(File.Exists(otherFile));
+
+                HubService restarted = StartHub(withFiles: true);
+                await restarted.LoadRememberedDevicesAsync(CancellationToken.None);
+                Assert.False(restarted.IsKnownDevice(address));
+                Assert.True(restarted.IsKnownDevice(otherAddress));
+            }
+            finally
+            {
+                File.Delete(oldFile);
+                File.Delete(newFile);
+                File.Delete(otherFile);
             }
         }
 

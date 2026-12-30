@@ -111,6 +111,7 @@ namespace Omnipotent.Tests.AuditFixes.R03LiveSessions
         {
             var manager = Manager(basket);
             string id = await manager.CreateDeploymentAsync(Config(leverage: leverage));
+            if (basket) await StopLoopAsync(manager.LiveOf(id)!);
             Assert.True(await manager.ArmLiveAsync(id));
             Kraken.FillMarketsAt = 100m;
             await Strategy.Host.SubmitOrderAsync(Order(OrderSide.Buy, 2m, sl: 90m, tp: 120m));
@@ -118,6 +119,15 @@ namespace Omnipotent.Tests.AuditFixes.R03LiveSessions
             await manager.LiveOf(id)!.ReconcileFillsAsync(CancellationToken.None);
             Assert.Equal(2m, manager.LiveOf(id)!.Holdings["AAAUSDT"]);
             return (manager, id);
+        }
+
+        /// <summary>A basket steps by itself, at any moment of a test that takes its steps by hand: whichever came first
+        /// did the work, and the other found it half done.</summary>
+        private static async Task StopLoopAsync(object session)
+        {
+            object? Field(string name) => typeof(MultiAssetSession).GetField(name, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(session);
+            ((CancellationTokenSource)Field("cts")!).Cancel();
+            await ((Task)Field("loopTask")!).WaitAsync(TimeSpan.FromSeconds(60));
         }
 
         private async Task<SessionManager> RestartAsync(SessionManager old, bool basket = false)

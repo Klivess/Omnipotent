@@ -42,7 +42,17 @@ both the server and the website.
 | The same at 10 Mbit/s, 20 ms away | 1,468 ms, 2.5 pictures a second | 112 ms, 22 pictures a second |
 | Longest freeze while scrolling | up to 2.7 s | 0.5 s |
 
-The server's own share, a busy disk or a slow upload, was not measured.
+## Seen on the live server on 26 December 2026 (build 905e1d32)
+
+Watched only: input would have told a Steward's agent that Klives had taken over its computer. So the delay of a click is
+not measured there.
+
+- A computer whose agent was working sent 13 whole pictures of 64 KB at first, then 156 parts of about 1 KB, in 40 s: 0.03 MB/s.
+  The live picture was there 0.1 to 0.4 s after the connection was open.
+- **Waking is the slow part**: 37 s in the middle of seven, 214 s at worst. It goes into stopping another computer to make room
+  and starting this one, on a D: drive that is 100% busy at about half a second a request.
+- **KliveAgent's computer could not be woken from the page** ("unknown stewardID"), because it belongs to no Steward. The
+  route now finds a computer by its own ID, as the repair route does.
 
 # Agent computers: a dead browser starts again, and agents restart their own — 24 December 2026
 

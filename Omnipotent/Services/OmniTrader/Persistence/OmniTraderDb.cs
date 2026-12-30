@@ -37,7 +37,6 @@ namespace Omnipotent.Services.OmniTrader.Persistence
         {
             await using var conn = await OpenAsync(ct);
             await ExecuteAsync(conn, "PRAGMA journal_mode=WAL;", ct);
-            await ExecuteAsync(conn, "PRAGMA synchronous=NORMAL;", ct);
             await ExecuteAsync(conn, "PRAGMA foreign_keys=ON;", ct);
             await ApplyMigrationsAsync(conn, ct);
         }
@@ -46,7 +45,9 @@ namespace Omnipotent.Services.OmniTrader.Persistence
         {
             var conn = new SqliteConnection(connectionString);
             await conn.OpenAsync(ct);
-            await ExecuteAsync(conn, "PRAGMA foreign_keys=ON;", ct);
+            // Both belong to the connection, and a pooled one keeps what it was last given, so they are set each time.
+            // FULL: a commit is on the disk when it returns. "Stored before sent" must survive a power cut.
+            await ExecuteAsync(conn, "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;", ct);
             return conn;
         }
 

@@ -47,8 +47,8 @@ namespace Omnipotent.Tests.AuditFixes.P070KliveLLM
                 var next = limiter.AcquireAsync(1, Ticket("agent-loop"));
                 if (await Task.WhenAny(next, waiting).WaitAsync(TimeSpan.FromSeconds(30)) == waiting)
                 {
+                    // The turn stays queued: the slot is now kept for the other agent's return, and this clock stands still.
                     (await waiting).Dispose();
-                    (await next.WaitAsync(TimeSpan.FromSeconds(30))).Dispose();
                     return turns;
                 }
                 turn = await next;

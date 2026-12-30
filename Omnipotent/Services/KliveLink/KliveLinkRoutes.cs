@@ -41,7 +41,23 @@ namespace Omnipotent.Services.KliveLink
             throw new InvalidOperationException("KliveAPI did not become available in time for KliveLink v1 route registration.");
         }
 
-        public async Task CreateRoutes()
+        /// <summary>Parses the <c>processId</c> query value of POST /klivelink/agent/killprocess.
+    /// An ABSENT parameter is pid 0, exactly as the old <c>?? "0"</c> default made it. A SUPPLIED
+    /// value that is not an integer - including a blank '?processId=' - is rejected, so the route
+    /// answers the family's 400. Before this, a non-numeric value threw FormatException /
+    /// OverflowException straight into the handler's catch-all, which answered HTTP 500 with the
+    /// exception text reflected to the caller.</summary>
+    internal static bool ParseProcessId(string? raw, out int processId)
+    {
+        if (raw == null)
+        {
+            processId = 0;
+            return true;
+        }
+        return int.TryParse(raw.Trim(), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out processId);
+    }
+
+    public async Task CreateRoutes()
         {
             var api = await ResolveApiAsync();
 
@@ -176,10 +192,15 @@ namespace Omnipotent.Services.KliveLink
                 try
                 {
                     string? agentId = req.userParameters.Get("agentId");
-                    int processId = int.Parse(req.userParameters.Get("processId") ?? "0");
                     if (string.IsNullOrEmpty(agentId))
                     {
                         await req.ReturnResponse("\"agentId parameter required\"", code: HttpStatusCode.BadRequest);
+                        return;
+                    }
+
+                    if (!ParseProcessId(req.userParameters.Get("processId"), out int processId))
+                    {
+                        await req.ReturnResponse("\"processId parameter must be an integer\"", code: HttpStatusCode.BadRequest);
                         return;
                     }
 

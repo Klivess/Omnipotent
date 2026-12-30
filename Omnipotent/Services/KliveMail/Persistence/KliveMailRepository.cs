@@ -203,6 +203,16 @@ namespace Omnipotent.Services.KliveMail.Persistence
         private const string SummaryColumns =
             "m.id,m.to_address,m.from_address,m.from_name,m.subject,m.received_utc,m.date_utc,m.thread_id,m.has_attachments,m.is_read,d.snippet,d.code,d.sender_check";
 
+        /// <summary>The row to skip for a one-based page. The product is taken in long: (page - 1) * pageSize
+        /// overflows int and goes negative for a large page (page 1073741825, pageSize 2 -> -2147483648),
+        /// and SQLite reads a negative OFFSET as 0, so a search answers page 1 again. Clamped to int.MaxValue,
+        /// which is past any real result set (SQLite OFFSET is 64-bit; the bound is ours).</summary>
+        internal static long Offset(int page, int pageSize)
+        {
+            long offset = ((long)Math.Max(1, page) - 1) * pageSize;
+            return offset < 0 || offset > int.MaxValue ? int.MaxValue : offset;
+        }
+
         /// <summary>The SQL a list query runs; public so the cost tests can price exactly what ships.</summary>
         internal static string ListSql(MessageQuery q)
         {
@@ -247,7 +257,7 @@ namespace Omnipotent.Services.KliveMail.Persistence
             if (!string.IsNullOrWhiteSpace(q.Mailbox)) cmd.Parameters.AddWithValue("$mailbox", NormalizeAddress(q.Mailbox));
             cmd.Parameters.AddWithValue("$deleted", q.Trash ? 1 : 0);
             cmd.Parameters.AddWithValue("$limit", pageSize);
-            cmd.Parameters.AddWithValue("$offset", (page - 1) * pageSize);
+            cmd.Parameters.AddWithValue("$offset", Offset(page, pageSize));
             using (RequestTrace.AmbientSpan("mail-query"))
             {
                 await using var reader = await cmd.ExecuteReaderAsync(ct);
@@ -400,7 +410,7 @@ namespace Omnipotent.Services.KliveMail.Persistence
             if (hasFrom) cmd.Parameters.AddWithValue("$fromEsc", "%" + from!.Trim() + "%");
             cmd.Parameters.AddWithValue("$q", ftsQuery);
             cmd.Parameters.AddWithValue("$limit", pageSize);
-            cmd.Parameters.AddWithValue("$offset", (page - 1) * pageSize);
+            cmd.Parameters.AddWithValue("$offset", Offset(page, pageSize));
             using (RequestTrace.AmbientSpan("mail-query"))
             {
                 await using var reader = await cmd.ExecuteReaderAsync(ct);

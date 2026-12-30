@@ -47,9 +47,17 @@ namespace Omnipotent.Services.OmniTrader
         public ScreenerEngine Screener { get; private set; } = null!;
         public MarketAlertService MarketAlerts { get; private set; } = null!;
         public StudioService? Studio { get; private set; }
-        public StudyRunner Studies { get; private set; } = null!;
+        public StudyRunner? Studies { get; private set; }
         public CandidateEvaluator? Evaluator { get; private set; }
         public AlphaLab? AlphaLab { get; private set; }
+
+        // Studies and the Alpha Lab load in the background once live sessions are back (LoadResearchAsync).
+        private volatile bool researchStarting;
+        internal bool ResearchStarting => researchStarting;
+        internal StudyRunner StudiesOrThrow => Studies ?? throw ResearchMissing("The study runner");
+        internal AlphaLab AlphaLabOrThrow => AlphaLab ?? throw ResearchMissing("The Alpha Lab");
+        private InvalidOperationException ResearchMissing(string what)
+            => new(researchStarting ? "The research lab is still starting. Try again in a few minutes." : what + " is not running.");
 
         /// <summary>KliveAgent's tool surface over the terminal (discovered by the service-tool registry).</summary>
         public OmniTraderAgentTools Agent { get; }
@@ -191,9 +199,17 @@ namespace Omnipotent.Services.OmniTrader
                 var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken.Token);
                 lock (firmLock) engineLifetime = lifetime;
                 ServiceQuitRequest += OnQuit;
+                // The previous start's, whose workers are cancelled: nothing may be queued on them while the new ones load.
+                AlphaLab = null;
+                Studies = null;
+                Evaluator = null;
+                researchStarting = true;
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                void Took(string step) { Log($"OmniTrader start: {step} took {clock.Elapsed.TotalSeconds:0.0} s."); clock.Restart(); }
 
                 Db = new OmniTraderDb();
                 await Db.InitialiseAsync();
+                Took("opening the database and migrations");
 
                 DeploymentRepo = new DeploymentRepository(Db);
                 OrderRepo = new OrderRepository(Db);
@@ -213,9 +229,12 @@ namespace Omnipotent.Services.OmniTrader
                 StrategyRegistry = new StrategyRegistry();
                 StrategyRegistry.DiscoverFrom(Assembly.GetExecutingAssembly());
 
+                Took("stores and strategy discovery");
                 await BacktestJobRepo.MarkOrphansFailedAsync("interrupted by restart");
+                Took("closing interrupted backtests");
 
                 await TryInitKrakenAsync();
+                Took("Kraken");
 
                 sessionRouter = krakenRouter == null ? null
                     : new FirmGatedOrderRouter(krakenRouter, () => firmReady ? Firm?.Emergency : null,
@@ -235,6 +254,7 @@ namespace Omnipotent.Services.OmniTrader
                 Studio = new StudioService(Db, StrategyRegistry, BacktestQueue, MarketData, Log);
                 try { await Studio.LoadAsync(cancellationToken.Token); }
                 catch (Exception ex) { await ServiceLogError(ex, "Studio failed to load strategies"); }
+                Took("Studio");
 
                 // A finished job of a studio strategy becomes that strategy's latest run.
                 BacktestQueue.Completed += async job =>
@@ -246,23 +266,10 @@ namespace Omnipotent.Services.OmniTrader
                     catch (Exception ex) { await ServiceLogError(ex, $"Studio could not record run {job.Id}"); }
                 };
                 BacktestQueue.Start(cancellationToken.Token);
-                await BacktestQueue.RestoreQueuedAsync();
-
-                Studies = new StudyRunner(Db, BacktestQueue, BacktestJobRepo, ResolveUniverseSymbolsAsync, Err);
-                await Studies.RestoreAsync(cancellationToken.Token);
-                Studies.Start(cancellationToken.Token);
-
-                Evaluator = new CandidateEvaluator(Studio, BacktestQueue, BacktestJobRepo, Studies, StrategyRegistry);
-                var lab = new AlphaLab(Db, Studio, Evaluator, AskAgentAsync, PushToDiscordAsync, Log, Err);
-                try
-                {
-                    await lab.LoadAsync(cancellationToken.Token);
-                    AlphaLab = lab;
-                }
-                catch (Exception ex) { await ServiceLogError(ex, "Alpha Lab failed to load"); }
 
                 routes = new OmniTraderRoutes(this);
                 await routes.RegisterAsync();
+                Took("engine routes");
 
                 // The firm layer comes up after the engine's stores and market data exist, and before
                 // sessions are recovered: a recovered deployment must find risk and reconciliation
@@ -283,28 +290,103 @@ namespace Omnipotent.Services.OmniTrader
                         e => _ = ServiceLogError(e, "Firm layer failed to start again"), Task.Delay, lifetime.Token);
                 }
 
+                Took("firm layer and its routes");
+
                 terminalRoutes = new TerminalRoutes(this);
                 await terminalRoutes.RegisterAsync();
+                Took("terminal routes");
 
                 // The command-centre view is built independently of HTTP requests. Keep
                 // the last completed snapshot available while the next refresh runs.
                 if (firmStarted) StartFirmSnapshots();
 
                 await SessionManager.RecoverAsync(cancellationToken.Token);
+                Took("recovering sessions");
                 _ = PrepareSessionLimitsAsync(firm, lifetime.Token);
                 routes.StartListSnapshotLoops(cancellationToken.Token);
-                AlphaLab?.Start(cancellationToken.Token);
+                // Last, and not waited for: it reads thousands of documents, and nothing that trades needs any of it.
+                _ = Task.Run(() => LoadResearchAsync(lifetime));
                 MarketAlerts.Start(cancellationToken.Token);
 
                 await ServiceLog($"OmniTrader started. DB={Db.DbPath}. Strategies={StrategyRegistry.All.Count}. "
                     + $"Kraken={(IsKrakenConfigured ? "configured" : "not configured")}. "
                     + $"Venues={Firm?.Venues.All.Count ?? 0}. Instruments={Firm?.Instruments.Count ?? 0}. "
-                    + $"Studio={(Studio == null ? 0 : await Studio.CountAsync())}. Routes={RoutesRegistered}.");
+                    + $"Studio={(Studio == null ? 0 : await Studio.CountAsync())}. Routes={RoutesRegistered}. "
+                    + "Queued backtests, studies and the Alpha Lab load in the background.");
             }
             catch (Exception ex)
             {
+                researchStarting = false;
                 await ServiceLogError(ex, "OmniTrader startup failed");
             }
+        }
+
+        // ── loading the research side ─────────────────────────────────────────────
+
+        /// <summary>
+        /// Restores queued backtests and studies and loads the Alpha Lab. Everything it uses is taken up front and
+        /// everything it publishes goes through <c>Publish</c>, because a restart runs ServiceMain again on this object:
+        /// a load that outlives its own start must neither be seen nor keep a second lab running.
+        /// </summary>
+        internal async Task LoadResearchAsync(CancellationTokenSource lifetime)
+        {
+            var ct = lifetime.Token;
+            bool Publish(Action set)
+            {
+                lock (firmLock)
+                {
+                    if (ct.IsCancellationRequested || !ReferenceEquals(engineLifetime, lifetime)) return false;
+                    set();
+                    return true;
+                }
+            }
+
+            OmniTraderDb db = null!;
+            BacktestJobQueue queue = null!;
+            BacktestJobRepository jobs = null!;
+            StudioService studio = null!;
+            StrategyRegistry registry = null!;
+            TerminalRoutes? terminal = null;
+            if (!Publish(() =>
+            {
+                db = Db;
+                queue = BacktestQueue;
+                jobs = BacktestJobRepo;
+                studio = Studio!;
+                registry = StrategyRegistry;
+                terminal = terminalRoutes;
+            })) return;
+
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            void Took(string step) { Log($"OmniTrader start, in the background: {step} took {clock.Elapsed.TotalSeconds:0.0} s."); clock.Restart(); }
+            try
+            {
+                // A job asked for since the start may be queued twice by this; only one worker can claim it.
+                try { await queue.RestoreQueuedAsync(ct); }
+                catch (Exception ex) when (!ct.IsCancellationRequested) { Err("Queued backtests could not be restored; they wait for the next start", ex); }
+                Took("queued backtests");
+
+                // Published after its restore, which marks every study still "running" as interrupted.
+                var studies = new StudyRunner(db, queue, jobs, ResolveUniverseSymbolsAsync, Err);
+                try { await studies.RestoreAsync(ct); }
+                catch (Exception ex) when (!ct.IsCancellationRequested) { Err("Queued studies could not be restored; they wait for the next start", ex); }
+                var evaluator = new CandidateEvaluator(studio, queue, jobs, studies, registry);
+                if (!Publish(() => { Studies = studies; Evaluator = evaluator; })) return;
+                studies.Start(ct);
+                Took("studies");
+
+                var lab = new AlphaLab(db, studio, evaluator, AskAgentAsync, PushToDiscordAsync, Log, Err);
+                try { await lab.LoadAsync(ct); }
+                catch (Exception ex) when (!ct.IsCancellationRequested) { Err("Alpha Lab failed to load", ex); return; }
+                if (!Publish(() => AlphaLab = lab)) return;
+                lab.Start(ct);
+                Took("Alpha Lab");
+
+                if (terminal != null) await terminal.WarmIdeasAsync(lab);
+            }
+            catch (Exception) when (ct.IsCancellationRequested) { }
+            catch (Exception ex) { Err("Research failed to load", ex); }
+            finally { Publish(() => researchStarting = false); }
         }
 
         // ── starting the firm layer ───────────────────────────────────────────────

@@ -138,6 +138,9 @@ namespace Omnipotent.Services.OmniTrader.Venues
         public Dictionary<string, decimal> Inventory { get; init; } = new(StringComparer.OrdinalIgnoreCase);
         /// <summary>Inventory reserved against open orders — a sell can never exceed free inventory.</summary>
         public Dictionary<string, decimal> Reserved { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+        /// <summary>What open orders reserve could not be read in full, so <see cref="Reserved"/> may be too low and
+        /// <see cref="AvailableFunds"/> too high. The risk engine opens nothing on such figures.</summary>
+        public bool ReservedUnknown { get; init; }
     }
 
     public sealed class VenuePositionSnapshot

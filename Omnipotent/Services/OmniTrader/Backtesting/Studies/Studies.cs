@@ -268,8 +268,12 @@ namespace Omnipotent.Services.OmniTrader.Backtesting.Studies
 
         public Task<StudyRecord?> GetAsync(string id, CancellationToken ct = default) => store.GetAsync(id, ct);
 
+        // A blank filter is no filter: '?strategy=' answers "" rather than null and the store emits
+        // k1=$k1 for any non-null K1, so "" matched no study where the unfiltered read answered all.
+        private static string? NotBlank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
         public Task<List<StudyRecord>> ListAsync(string? strategyClass = null, int limit = 100, CancellationToken ct = default)
-            => store.QueryAsync(new DocumentQuery { K1 = strategyClass, OrderBy = "t1", Limit = limit }, ct);
+            => store.QueryAsync(new DocumentQuery { K1 = NotBlank(strategyClass), OrderBy = "t1", Limit = limit }, ct);
 
         public async Task<bool> CancelAsync(string id, CancellationToken ct = default)
         {

@@ -95,7 +95,7 @@ namespace Omnipotent.Services.OmniTrader.Api
 
             await Get("/lab/studies", OmniTraderPerms.BacktestsRead, async req =>
             {
-                var list = await parent.Studies.ListAsync(req.userParameters.Get("strategy"), ParseInt(req.userParameters.Get("limit"), 100, 1, 500));
+                var list = await parent.StudiesOrThrow.ListAsync(req.userParameters.Get("strategy"), ParseInt(req.userParameters.Get("limit"), 100, 1, 500));
                 await Json(req, list.Select(StudyRow));
             });
 
@@ -103,7 +103,7 @@ namespace Omnipotent.Services.OmniTrader.Api
             {
                 string? id = req.userParameters.Get("id");
                 if (string.IsNullOrWhiteSpace(id)) { await Bad(req, "id required"); return; }
-                await JsonOrNotFound(req, await parent.Studies.GetAsync(id));
+                await JsonOrNotFound(req, await parent.StudiesOrThrow.GetAsync(id));
             });
 
             await Post("/lab/study/create", OmniTraderPerms.BacktestsRun, async req =>
@@ -124,7 +124,7 @@ namespace Omnipotent.Services.OmniTrader.Api
                 }
                 else baseConfig = await BuildConfigAsync(dto.Base, "lab-study");
 
-                var record = await parent.Studies.EnqueueAsync(new StudyRequest
+                var record = await parent.StudiesOrThrow.EnqueueAsync(new StudyRequest
                 {
                     Kind = dto.Kind, Base = baseConfig, Params = dto.Params, Objective = dto.Objective, Method = dto.Method,
                     MaxRuns = Math.Clamp(dto.MaxRuns, 1, 2000), Seed = dto.Seed, MinTrades = Math.Max(0, dto.MinTrades),
@@ -141,7 +141,7 @@ namespace Omnipotent.Services.OmniTrader.Api
             {
                 string? id = req.userParameters.Get("id");
                 if (string.IsNullOrWhiteSpace(id)) { await Bad(req, "id required"); return; }
-                await Json(req, new { Requested = await parent.Studies.CancelAsync(id) });
+                await Json(req, new { Requested = await parent.StudiesOrThrow.CancelAsync(id) });
             });
         }
 

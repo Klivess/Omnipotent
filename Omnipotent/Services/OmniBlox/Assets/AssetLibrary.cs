@@ -124,7 +124,7 @@ namespace Omnipotent.Services.OmniBlox.Assets
     /// over everything a builder might type, plus per-asset files (the original download, the cleaned
     /// model as XML, Roblox's thumbnail and the schematic renders).
     /// </summary>
-    public sealed class AssetLibrary : IDisposable
+    public sealed partial class AssetLibrary : IDisposable
     {
         private readonly string directory;
         // Guards db: every write, and the few reads that belong to one. Lookups and lists never take it (see Read).
@@ -301,6 +301,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS assets_fts USING fts5(asset_id UNINDEXED, nam
             EnsureReadIndexes(conn);
             RequeueCutOffLabels(conn);
             RequeueOutageLabels(conn);
+            WatchWrites(conn);
             lock (sync) db = conn;
         }
 
@@ -520,7 +521,7 @@ ON CONFLICT(asset_id) DO UPDATE SET up_votes = excluded.up_votes, down_votes = e
                     if (isNew)
                     {
                         added++;
-                        IndexText(a.AssetId, a.Name, "", a.Description + " " + a.CategoryPath.Replace("__", " ").Replace('-', ' '), tx);
+                        IndexText(a.AssetId, a.Name, "", a.Description + " " + a.CategoryPath.Replace("__", " ").Replace('-', ' '), tx, isNew: true);
                     }
                 }
                 tx.Commit();
@@ -879,6 +880,7 @@ WHERE asset_id = $id";
         public List<AssetRecord> Search(AssetSearchQuery q)
         {
             string match = FtsQuery(q.Text);
+            if (searchLoaded && match.Length > 0 && PlainStyle(q.Style)) return SearchFromMemory(q, match);
             var where = new List<string>();
             if (q.PlaceableOnly) where.Add("a.placeable = 1 AND a.status IN ('analyzed','labeled')");
             if (!string.IsNullOrWhiteSpace(q.Category)) where.Add("a.category = $cat");
@@ -923,6 +925,7 @@ WHERE asset_id = $id";
         {
             string match = FtsQuery(text);
             if (match.Length == 0) return (0, 0, 0);
+            if (searchLoaded) return CoverageFromMemory(match);
             return Read<(long, long, long)>(conn =>
             {
                 using var cmd = conn.CreateCommand();
@@ -1175,25 +1178,6 @@ FROM assets_fts JOIN assets a ON a.asset_id = assets_fts.asset_id WHERE assets_f
         }
 
         // ─────────────── helpers ───────────────
-
-        private void IndexText(long assetId, string name, string what, string body, SqliteTransaction? tx)
-        {
-            using (var del = Db.CreateCommand())
-            {
-                del.Transaction = tx;
-                del.CommandText = "DELETE FROM assets_fts WHERE asset_id = $id";
-                del.Parameters.AddWithValue("$id", assetId);
-                del.ExecuteNonQuery();
-            }
-            using var ins = Db.CreateCommand();
-            ins.Transaction = tx;
-            ins.CommandText = "INSERT INTO assets_fts (asset_id, name, what, body) VALUES ($id, $name, $what, $body)";
-            ins.Parameters.AddWithValue("$id", assetId);
-            ins.Parameters.AddWithValue("$name", name);
-            ins.Parameters.AddWithValue("$what", what);
-            ins.Parameters.AddWithValue("$body", Clip(body, 4000));
-            ins.ExecuteNonQuery();
-        }
 
         /// <summary>Free text → an FTS5 query: every word as a prefix term, any of them may match (bm25 ranks).</summary>
         internal static string FtsQuery(string text)
