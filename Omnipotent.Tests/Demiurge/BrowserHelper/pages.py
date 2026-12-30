@@ -69,6 +69,8 @@ LISTS = """<!doctype html><title>Lists</title><style>.v{height:120px;width:200px
 <p><form onsubmit="event.preventDefault();document.title='SUBMITTED'"><button id=go>Pay now</button></form>
 <p><button type=button id=tags aria-haspopup=listbox aria-expanded=false>Tags</button><span id=chosen></span>
 <p><button type=button id=dis aria-haspopup=listbox disabled>Region</button>
+<p><button type=button id=plain onclick="document.title='PRESSED'">Send <span id=words>now</span></button>
+<p><button type=button id=checkout aria-haspopup=menu onclick="document.title='PAID'">Pay now</button>
 <p><button type=button id=stuck aria-haspopup=listbox aria-expanded=false>Plan</button>
 <div id=here></div><script>
 const $=id=>document.getElementById(id),here=$('here');

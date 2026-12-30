@@ -3576,27 +3576,27 @@ namespace Omnipotent.Services.Demiurge
         private void ShareComputers(ContainerDesktopManager manager)
         {
             manager.Usage = new ComputerUsage(Path.Combine(Data_Handling.OmniPaths.GetPath(Data_Handling.OmniPaths.GlobalPaths.DemiurgeDirectory), "computer-use.json"), msg => ServiceLog("Demiurge: " + msg));
-            manager.HasBackgroundWork = ComputerBackgroundJobs.IsRunning;
+            manager.BackgroundCommands = ComputerBackgroundJobs.RunningSince;
             manager.StillWanted = (stewardID, agentID) =>
                 ExternalDesktopOwners.IsExternal(stewardID)
                 || Store.GetSteward(stewardID) is { Status: StewardStatus.Active or StewardStatus.Planning } && FleetAdmissionRefusal() == null
                     && Settings.Get(stewardID).ContainersEnabled
                     && (agentID == "commander" || SubAgents.Get(stewardID, agentID) is { Retired: false });
-            manager.TellAgent = (record, text) =>
-                !ExternalDesktopOwners.IsExternal(record.StewardID)
-                && (record.AgentID is null or "commander" ? CommanderRunner.TellRunningWake(record.StewardID, text)
-                    : SubAgentRunner.TellRunningWake(record.StewardID, record.AgentID, text));
-            manager.ComputerReady = (stewardID, agentID, text) =>
+            manager.TellAgent = (stewardID, agentID, text) =>
+                !ExternalDesktopOwners.IsExternal(stewardID)
+                && (agentID == "commander" ? CommanderRunner.TellRunningWake(stewardID, text) : SubAgentRunner.TellRunningWake(stewardID, agentID, text));
+            manager.CallAgent = (stewardID, agentID, text) =>
             {
                 if (ExternalDesktopOwners.IsExternal(stewardID) || Store.GetSteward(stewardID) is not { } steward) return;
                 try
                 {
-                    text = "[computer ready] " + text;
+                    text = "[computer] " + text;
                     if (agentID == "commander") CommanderRunner.DeliverNotice(steward, text);
                     else if (SubAgents.Get(stewardID, agentID) is { } agent) SubAgentRunner.Wake(steward, agent, text);
                 }
-                catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: {agentID} of {stewardID} could not be told that its computer runs"); }
+                catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: {agentID} of {stewardID} could not be told about its computer"); }
             };
+            manager.KeepLineIn(Path.Combine(Data_Handling.OmniPaths.GetPath(Data_Handling.OmniPaths.GlobalPaths.DemiurgeDirectory), "computer-line.json"), Store.GetSteward);
         }
 
         /// <summary>An agent's work period is over, so another may have its computer.</summary>
@@ -3636,7 +3636,7 @@ namespace Omnipotent.Services.Demiurge
                     return new CommanderToolResult("You have no computer yet, so there is nothing to restart. Your next computer tool makes one.") { Succeeded = false };
                 using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 limit.CancelAfter(TimeSpan.FromMinutes(6));
-                string outcome = await Desktops.RepairComputerAsync(record.ContainerID, "restart-" + what, limit.Token, by: actingAgentID);
+                string outcome = await Desktops.RepairComputerAsync(record.ContainerID, "restart-" + what, limit.Token, by: actingAgentID, steward: steward);
                 EventLog.Append(new StewardEvent
                 {
                     StewardID = steward.StewardID,
@@ -3649,6 +3649,10 @@ namespace Omnipotent.Services.Demiurge
                     + (what == "computer" ? TakeBackRestartCards(steward.StewardID, actingAgentID) : ""));
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (DesktopCapacityException ex)
+            {
+                return new CommanderToolResult($"Nothing was restarted: your computer is asleep, and starts fresh when it wakes. {ex.Message}") { Succeeded = false };
+            }
             catch (Exception ex)
             {
                 _ = ServiceLogError(ex, $"Demiurge: {actingAgentID} of {steward.StewardID} could not restart its {what}");
@@ -3882,10 +3886,13 @@ namespace Omnipotent.Services.Demiurge
                 // The screenshot rides the vision path back to the model AND becomes an artifact
                 // with a capture-time description (the permanent record once the raw JPEG expires).
                 var artifactIDs = new List<string>();
+                // What the history keeps of a result, and the picture's description with it: neither holds what was typed.
+                string? kept = result.AuditText ?? (result.Success ? StewardReadHistory.For(toolName, result.Text, SecretGuard,
+                    () => Vault.ListNames(steward.StewardID).Select(name => Vault.GetDecrypted(steward.StewardID, name) ?? "")) : null);
                 if (result.Jpeg != null)
                 {
                     var art = Artifacts.Save(steward.StewardID, result.Jpeg, "image/jpeg",
-                        description: $"Desktop after {toolName} by {actingAgentID}: {result.Text}",
+                        description: $"Desktop after {toolName} by {actingAgentID}: {kept ?? result.Text}",
                         sourceWakeID: Digests.GetDigest(steward.StewardID).ActiveWakeID, agentID: actingAgentID);
                     artifactIDs.Add(art.ArtifactID);
                     // A successful visual action is first-class progress. Failed OCR/click attempts
@@ -3906,8 +3913,7 @@ namespace Omnipotent.Services.Demiurge
                 return new CommanderToolResult(notes.Length == 0 ? result.Text : notes + "\n" + result.Text)
                 {
                     Succeeded = result.Success,
-                    AuditText = result.AuditText ?? (result.Success ? StewardReadHistory.For(toolName, result.Text, SecretGuard,
-                        () => Vault.ListNames(steward.StewardID).Select(name => Vault.GetDecrypted(steward.StewardID, name) ?? "")) : null),
+                    AuditText = kept,
                     Jpeg = result.Jpeg,
                     Frames = result.Frames,
                     FrameWidth = result.Width,

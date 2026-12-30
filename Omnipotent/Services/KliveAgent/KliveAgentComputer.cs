@@ -318,7 +318,9 @@ public sealed class KliveAgentComputer
 
         if (result.Jpeg is { Length: > 0 } frame)
             lock (frameLock) lastFrameJpeg = frame;
-        return (Map(result), result.FailureKind);
+        // What happened to the computer since the last action, such as that it was asleep and which pages are back.
+        string notes = knownContainerID == null ? "" : desktops.TakeNotes(knownContainerID);
+        return (Map(notes.Length == 0 ? result : result with { Text = notes + "\n" + result.Text }), result.FailureKind);
     }
 
     /// <summary>Self-heals Docker/the image, provisions or resumes the desktop and probes it, at most

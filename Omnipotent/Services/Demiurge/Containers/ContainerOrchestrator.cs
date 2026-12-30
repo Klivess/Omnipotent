@@ -624,6 +624,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// opened just before was missing after the sleep. Hence the wait.</summary>
         internal static string MarkPagesForReopening => NormalizeLinuxShellScript(AliveShellFunction +
             "alive chromium && touch \"$OMNIPOTENT_BROWSER_PROFILE/.klive-reopen\" && echo marked && sleep 3\n");
+        internal const string ForgetPagesForReopening = "rm -f \"$OMNIPOTENT_BROWSER_PROFILE/.klive-reopen\"\n";
 
         internal static string ApplicationLaunchScriptForExec => NormalizeLinuxShellScript(ApplicationLaunchScript);
         private const string ApplicationLaunchScript = """
@@ -1536,6 +1537,9 @@ namespace Omnipotent.Services.Demiurge.Containers
             return record;
         }
 
+        /// <summary>How long Docker may take to report a computer stopped before the caller goes on without knowing.</summary>
+        internal TimeSpan StopBudget { get; set; } = TimeSpan.FromSeconds(40);
+
         /// <summary>Idle computers retain installed packages, home files and settings.</summary>
         public async Task SuspendContainerAsync(DesktopContainerRecord record, CancellationToken ct = default)
         {
@@ -1552,7 +1556,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                     await docker.Containers.StopContainerAsync(record.ContainerID,
                         new ContainerStopParameters { WaitBeforeKillSeconds = 20 }, token);
                     return true;
-                }, TimeSpan.FromSeconds(40), "desktop suspension", ct);
+                }, StopBudget, "desktop suspension", ct);
             }
             catch (Exception ex) when (ex is not ContainerDaemonTimeoutException and not OperationCanceledException)
             {
@@ -1741,7 +1745,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         }
 
         /// <summary>A container's state as Docker names it, or null when there is no such container.</summary>
-        private Task<string?> StateNowAsync(string containerID, CancellationToken ct) => WithDeadlineAsync(async token =>
+        internal Task<string?> StateNowAsync(string containerID, CancellationToken ct) => WithDeadlineAsync(async token =>
         {
             try { return (await (await GetClientAsync(token)).Containers.InspectContainerAsync(containerID, token)).State?.Status; }
             catch (DockerContainerNotFoundException) { return null; }

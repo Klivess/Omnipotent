@@ -1832,13 +1832,62 @@ def loose_text(text):
     return re.sub(r"[\s\u200b\ufeff]+", " ", text or "").strip()
 
 
+def grouped_digits(text):
+    """The digits of a phone, card or account number or a full date, written with or without separators, and
+    None for anything else: in 1/2, 1-0, -5 or 2.5 the sign is part of what it says."""
+    groups = re.findall(r"\d+", text)
+    digits = "".join(groups)
+    if not re.fullmatch(r"\+?[\d\s().\-/]+", text) or text.startswith("-") or (text.startswith("+") and len(digits) < 7):
+        return None
+    if text.lstrip("+") == digits:
+        return digits
+    decimal = text.count(".") == 1
+    fraction = "/" in text and len(groups) == 2 and not re.match(r"\+|\(?0", text)
+    if len(digits) >= 9 and not decimal and not fraction:
+        return digits
+    if len(groups) >= 3 and all(len(group) > 1 for group in groups) and not decimal:
+        return digits
+    return digits if re.fullmatch(r"\d{3}-\d{4}", text) else None
+
+
+def same_date(shown, typed):
+    """Whether two full dates in digits are one day. Where only one starts with the year, the other's order of
+    day and month cannot be known."""
+    dates = [re.fullmatch(r"(\d{1,4})([-/. ])(\d{1,2})\2(\d{1,4})", text) for text in (shown, typed)]
+    if not all(dates):
+        return False
+    first, second = ([int(part) for part in date.group(1, 3, 4)] for date in dates)
+    by_year = [len(date.group(1)) == 4 for date in dates]
+    if by_year[0] == by_year[1]:
+        return first[:2] == second[:2] and (first[2] == second[2] or not by_year[0] and first[2] % 100 == second[2] % 100)
+    if by_year[1]:
+        first, second = second, first
+    return first[0] % 100 == second[2] % 100 and sorted(first[1:]) == sorted(second[:2])
+
+
+def same_amount(shown, typed):
+    """Whether the page only added thousands separators or zeros behind the decimal point."""
+    parts = [re.fullmatch(r"([+-]?)(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?", text) for text in (shown, typed)]
+    if not all(parts):
+        return False
+    (sign, whole, rest), (typed_sign, typed_whole, typed_rest) = (part.groups("") for part in parts)
+    return (sign, whole.replace(",", "")) == (typed_sign, typed_whole.replace(",", "")) and \
+        rest.startswith(typed_rest) and not rest[len(typed_rest):].strip("0")
+
+
 def same_entry(actual, text, editable=False, secret=False):
-    """"exact", "reformatted" when only spacing, case or phone and date separators differ, or None."""
+    """"exact", "reformatted" when the page wrote the same thing its own way (spacing, case, the separators of
+    a phone or card number, a date or an amount), or None."""
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     if actual == text or (editable and loose_text(actual) == loose_text(text)):
         return "exact"
-    plain = [re.sub(r"[\s()/+-]", "", part).casefold() for part in (actual, text)]
-    return "reformatted" if plain[0] and plain[0] == plain[1] and not secret else None
+    shown, typed = actual.strip(), text.strip()
+    if secret or not shown or not typed:
+        return None
+    if re.sub(r"\s", "", shown).casefold() == re.sub(r"\s", "", typed).casefold():
+        return "reformatted"
+    digits = grouped_digits(shown)
+    return "reformatted" if (digits and digits == grouped_digits(typed)) or same_date(shown, typed) or same_amount(shown, typed) else None
 
 
 def fill_and_verify(session, world, text, payload):
@@ -2282,19 +2331,23 @@ def dropdown_eval(world, body, *arguments):
 
 
 DROPDOWN_BEGIN_JS = r"""
-  const tag = trigger.tagName.toLowerCase(), popup = (trigger.getAttribute('aria-haspopup') || 'false').toLowerCase();
-  const says = popup !== 'false' || trigger.hasAttribute('aria-expanded') || /^(combobox|listbox)$/.test(__role(trigger));
+  // A click on the words in a button presses the button.
+  const at = trigger.closest('button,[role=button],[role=combobox],[role=listbox],[aria-haspopup],[aria-expanded]') || trigger;
+  const tag = trigger.tagName.toLowerCase(), popup = (at.getAttribute('aria-haspopup') || 'false').toLowerCase();
+  const says = popup !== 'false' || at.hasAttribute('aria-expanded') || /^(combobox|listbox)$/.test(__role(at));
   if (__disabled(trigger)) return {error: 'The dropdown is disabled. An earlier field probably has to be filled first.'};
   if (!says && tag === 'a' && trigger.hasAttribute('href') && !/^(#|javascript:)/i.test(trigger.getAttribute('href')))
     return {error: 'This is a link, not a dropdown: use op=click to follow it.'};
-  if (!says && (tag === 'button' || tag === 'input') && trigger.type === 'submit' && trigger.form)
-    return {error: 'This button submits its form and says nothing about opening a list, so it was not pressed here. If it is a dropdown, use op=click on it and then on the option.'};
+  if (!says && __role(at) === 'button')
+    return {error: (at.type === 'submit' && at.form ? 'This button submits its form and' : 'This is a button that') +
+      ' says nothing about opening a list, so it was not pressed here. If it is a dropdown, use op=click on it and then on the option.'};
   globalThis.__klivePopup = null;
   const inline = __role(trigger) === 'listbox', open = inline || trigger.getAttribute('aria-expanded') === 'true' ||
     !!(trigger.querySelector && trigger.querySelector('[aria-expanded="true"]'));
   globalThis.__kliveBefore = open ? null : new WeakSet(__all(document).filter(__shown));
   const display = __display(trigger);
-  return {open, inline, typable: !!__box(trigger), display, name: __name(trigger)};
+  return {open, inline, typable: !!__box(trigger), display, name: __name(trigger) || __clip(trigger.innerText, 200),
+    list: popup === 'listbox' || /^(combobox|listbox)$/.test(__role(at))};
 """
 
 DROPDOWN_LOOK_JS = r"""
@@ -2332,7 +2385,7 @@ DROPDOWN_STATE_JS = r"""
 """
 
 # Choosing a row is also how a menu buys something, and that is decided where clicks are, not here.
-COMMITTING_ROW = re.compile(
+COMMITTING = re.compile(
     r"\b(buy|purchase|pay|place (the |your |my )?order|order now|check ?out|subscribe|donate|send money|withdraw)\b", re.I)
 
 
@@ -2435,6 +2488,9 @@ def choose_one(session, world, wanted, exact, deadline):
     begin = dropdown_eval(world, DROPDOWN_BEGIN_JS)
     if begin.get("error") or begin.get("missing"):
         return begin
+    if not begin.get("list") and COMMITTING.search(begin.get("name") or ""):
+        return {"error": "'%s' looks like it acts rather than sets a value, so it was not pressed here. If it opens a menu, use "
+                         "op=click on it and then on the option." % bounded_text(begin["name"], 120)}
     before = begin.get("display") or {}
     if not begin.get("inline") and shows(before, wanted):
         return {"selected": True, "option": wanted, "shows": display_text(before, wanted), "alreadyChosen": True}
@@ -2513,7 +2569,7 @@ def choose_one(session, world, wanted, exact, deadline):
     if match.get("disabled"):
         close_dropdown(session, world, typed)
         return {"error": "The option '%s' is there but disabled." % match["text"]}
-    if not match.get("selectable") and COMMITTING_ROW.search(match["text"]):
+    if not match.get("selectable") and COMMITTING.search(match["text"]):
         close_dropdown(session, world, typed)
         return {"error": "'%s' looks like it acts rather than sets a value, so it was not chosen here. Open the menu and use "
                          "op=click on it." % match["text"]}
@@ -2918,7 +2974,8 @@ def find_fields(tab, worlds, specs, closest=None):
 
 def find_one_field(tab, worlds, payload):
     """The field a name means, for the operations on one field. Labels are elements too, and come before
-    what they label, so looking for any element of that name finds the label. (world, item) or (None, None)."""
+    what they label, so looking for any element of that name finds the label. (world, item, which of several
+    it is) or three times None."""
     query = {key: str(payload[key]).strip() for key in LOCATOR_KEYS + ("text",)
              if payload.get(key) is not None and str(payload[key]).strip()}
     if payload.get("exact") is True:
@@ -2935,13 +2992,18 @@ def find_one_field(tab, worlds, payload):
             hits.extend((world, about) for about in result.get("best") or [])
     hits.sort(key=lambda pair: -pair[1]["score"])
     if not hits:
-        return None, None
+        return None, None, None
     best = [pair for pair in hits if pair[1]["score"] == hits[0][1]["score"]]
     occurrence = max(0, int(payload.get("occurrence") or 0))
     for pairs in (best, hits):
         if occurrence < len(pairs):
-            return point_at(tab, pairs[occurrence][0], "globalThis.__kliveFound[%d]" % pairs[occurrence][1]["at"])
-    return None, None
+            world, item = point_at(tab, pairs[occurrence][0], "globalThis.__kliveFound[%d]" % pairs[occurrence][1]["at"])
+            which = None
+            if occurrence == 0 and len(best) > 1:
+                which = "%d fields fit that name equally well. This is the first of them, %s. For another, use its ref, or occurrence 1 to %d." % (
+                    len(best), "'%s'" % bounded_text(best[0][1].get("label") or "", 120), len(best) - 1)
+            return world, item, which
+    return None, None, None
 
 
 def point_at(tab, world, node):
@@ -4120,10 +4182,10 @@ class DownloadWatch(object):
         os.makedirs(self.partial, exist_ok=True)
         self.items, self.order = {}, []
         self.tab_id = None
-        url = http_json("/json/version").get("webSocketDebuggerUrl")
-        if not url:
+        self.browser = http_json("/json/version").get("webSocketDebuggerUrl")
+        if not self.browser:
             raise RuntimeError("The browser exposes no debugger endpoint for downloads.")
-        self.session = Session(url)
+        self.session = Session(self.browser)
         self.session.on_event = self._take
         self.session.call("Browser.setDownloadBehavior", {
             "behavior": "allowAndName", "downloadPath": self.partial, "eventsEnabled": True}, timeout=10)
@@ -4139,7 +4201,7 @@ class DownloadWatch(object):
             self.order.append(guid)
             self.items[guid] = {"name": name, "url": safe_url(params.get("url") or ""), "state": "inProgress",
                                 "received": 0, "total": 0, "folder": self.folder, "partial": self.partial,
-                                "tabId": self.tab_id, "since": time.time()}
+                                "tabId": self.tab_id, "browser": self.browser, "since": time.time()}
             change_browser_state("downloads", lambda part: part.update({guid: self.items[guid]}))
         elif event.get("method") == "Browser.downloadProgress" and guid in self.items:
             self.items[guid].update(state=params.get("state") or "inProgress", received=int(params.get("receivedBytes") or 0),
@@ -4169,6 +4231,19 @@ class DownloadWatch(object):
         self.session.close()
 
 
+def why_download_stopped(item, growing):
+    """Why nothing writes this unfinished file any more, or None while it may still arrive."""
+    try:
+        browser = http_json("/json/version").get("webSocketDebuggerUrl")
+    except Exception:
+        browser = None  # busy or starting: that says nothing about the file
+    if browser and item.get("browser") and browser != item["browser"]:
+        return "The browser was closed before the file was whole: it was restarted, or the computer slept."
+    if time.time() - os.path.getmtime(growing) > 600:
+        return "Nothing has arrived for ten minutes."
+    return None
+
+
 def settle_download(guid, item, declared=None):
     """One download's report. Moves a whole file to its own name."""
     whole = os.path.join(item["partial"], guid)
@@ -4188,11 +4263,19 @@ def settle_download(guid, item, declared=None):
             pass
         change_browser_state("downloads", lambda part: part.pop(guid, None))
         return dict(describe_file(path, declared), state="completed", url=item.get("url"))
-    if os.path.isfile(growing) and item.get("state") != "canceled":
+    stopped = why_download_stopped(item, growing) if os.path.isfile(growing) else None
+    if stopped:
+        try:
+            os.remove(growing)
+        except OSError:
+            pass
+    elif os.path.isfile(growing) and item.get("state") != "canceled":
         received = max(int(item.get("received") or 0), os.path.getsize(growing))
         report = {"state": "running", "name": item["name"], "bytes": received, "url": item.get("url"), "folder": item["folder"]}
         if item.get("total"):
             report["totalBytes"] = item["total"]
+        if item.get("tabId"):
+            report["tabKept"] = True
         idle = time.time() - os.path.getmtime(growing)
         if idle > 30:
             report["note"] = "The file has not grown for %d s." % idle
@@ -4200,7 +4283,7 @@ def settle_download(guid, item, declared=None):
         return report
     change_browser_state("downloads", lambda part: part.pop(guid, None))
     return {"state": "failed", "name": item["name"], "url": item.get("url"),
-            "note": "The browser gave the download up: the connection broke, or the page cancelled it."}
+            "note": (stopped or "The browser gave the download up: the connection broke, or the page cancelled it.") + " Start it again."}
 
 
 def download_report(op, reports, **extra):
@@ -4219,8 +4302,9 @@ def continue_downloads(deadline):
     if not waiting:
         return error_result("missing-target", "No download is running. Give the control that starts one (ref, name or css), "
                             "or the file's own address as url.")
+    growing = {guid: os.path.join(item["partial"], guid + ".crdownload") for guid, item in waiting.items()}
     while time.time() < deadline and any(
-            os.path.exists(os.path.join(item["partial"], guid + ".crdownload")) for guid, item in waiting.items()):
+            os.path.exists(path) and not why_download_stopped(waiting[guid], path) for guid, path in growing.items()):
         time.sleep(0.25)
     return download_report("download", [settle_download(guid, item) for guid, item in list(waiting.items())])
 
@@ -4579,10 +4663,10 @@ def do_control(payload):
             result = error_result("invalid-selector", str(ex))
             return add_control_state(result, session, tab, index, before_tab_ids)
 
-        world = item = selection_error = None
+        world = item = selection_error = which_field = None
         if has_target:
             if op in EDITS_FORM and not decoded_ref:
-                world, item = find_one_field(tab, worlds, payload)
+                world, item, which_field = find_one_field(tab, worlds, payload)
             if world is None:
                 world, item, selection_error = select_control(tab, worlds, payload, decoded_ref)
             if item and (op in EDITS_FORM or op in ("focus", "press") and item.get("tag") == "label"):
@@ -4851,6 +4935,8 @@ def do_control(payload):
             "ok": True, "op": op, "result": action_data,
             "control": refreshed or item,
         }
+        if which_field:
+            result["note"] = which_field
         if world_warnings:
             result["warnings"] = world_warnings[:20]
         return add_control_state(result, session, tab, index, before_tab_ids)

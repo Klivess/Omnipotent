@@ -7,6 +7,7 @@ BrowserHelperRealBrowserTests.cs runs it as part of the test suite where a brows
 """
 import base64
 import http.server
+import importlib.util
 import json
 import os
 import shutil
@@ -73,7 +74,7 @@ class Pages(http.server.BaseHTTPRequestHandler):
                 for _ in range(80):
                     self.wfile.write(b"x" * 1000)
                     self.wfile.flush()
-                    time.sleep(0.08)
+                    time.sleep(int(query.get("ms", 80)) / 1000.0)
             else:
                 self.answer("missing", "text/plain", 404)
         except OSError:
@@ -273,6 +274,21 @@ class Helper(unittest.TestCase):
         self.assertLess(time.time() - started, 25)
         self.run_helper("cdp", {"action": "dialog", "accept": True})
 
+    # ── the same entry in the page's own format ──
+    def test_what_a_page_may_change_about_an_entry(self):
+        spec = importlib.util.spec_from_file_location("browser_inspect", HELPER)
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        for shown, typed in (("(555) 123-4567", "5551234567"), ("442079460958", "+44 20 7946 0958"), ("1234567890123456", "1234 5678 9012 3456"),
+                             ("1234-5678-9012-3456", "1234567890123456"), ("12-34-56", "123456"), ("555-1234", "5551234"), ("1,234.50", "1234.5"),
+                             ("31/01/2025", "2025-01-31"), ("31.01.2025", "31012025"), ("sw1a1aa", "SW1A 1AA")):
+            self.assertEqual(helper.same_entry(shown, typed), "reformatted", (shown, typed))
+            self.assertIsNone(helper.same_entry(shown, typed, secret=True))
+        for shown, typed in (("5", "-5"), ("12", "1/2"), ("10", "1-0"), ("20251", "2025/1"), ("123450", "1,234.50"), ("5", "+5"), ("25", "2.5"),
+                             ("20242025", "2024-2025"), ("coop", "co-op"), ("1.1", "1.10"), ("2025-01-30", "2025-01-31"), ("03/02/2025", "02/03/2025"),
+                             ("44207946095", "+44 20 7946 0958"), ("123456789012345", "1234 5678 9012 3456"), ("", "-")):
+            self.assertIsNone(helper.same_entry(shown, typed), (shown, typed))
+
     # ── one field ──
     def test_fill_takes_its_content_as_text(self):
         self.open("/draft")
@@ -342,6 +358,22 @@ class Helper(unittest.TestCase):
         stuck = self.act("select", css="#stuck", value="Basic")
         self.assertIn("does not show it", stuck["error"]["message"])
         self.assertEqual(self.value("document.title"), "Lists")
+
+    def test_select_presses_no_button_that_is_not_a_dropdown(self):
+        self.open("/lists")
+        for css in ("#plain", "#words"):
+            pressed = self.act("select", css=css, value="Card")
+            self.assertIn("nothing about opening a list", pressed["error"]["message"])
+        self.assertIn("acts rather than sets", self.act("select", css="#checkout", value="Card")["error"]["message"])
+        self.assertEqual(self.value("document.title"), "Lists")
+
+    def test_the_first_of_several_fields_says_so(self):
+        self.open("/trouble")
+        first = self.act("fill", label="Same", value="one", occurrence=0)
+        self.assertTrue(first["ok"], first)
+        self.assertIn("2 fields fit that name equally well. This is the first of them", first["note"])
+        self.assertNotIn("note", self.act("fill", label="Same", value="two", occurrence=1))
+        self.assertNotIn("note", self.act("fill", label="Quantity", value="3", occurrence=0))
 
     def test_select_several_fits_and_native_lists(self):
         self.open("/signup")
@@ -500,6 +532,25 @@ class Helper(unittest.TestCase):
         done = self.act("download", downloadDir=folder, timeoutMs=30000)
         self.assertEqual((done["downloads"][0]["state"], done["downloads"][0]["bytes"]), ("completed", 80000), done)
         self.assertEqual(os.path.basename(done["downloads"][0]["path"]), "trickle.bin")
+        self.assertEqual(self.act("download", downloadDir=folder)["error"]["code"], "missing-target")
+
+    def test_a_download_whose_browser_is_gone_has_failed(self):
+        folder = os.path.join(self.work, "four")
+        running = self.act("download", url=self.site + "/trickle.bin?ms=900", downloadDir=folder, timeoutMs=12000)
+        self.assertEqual(running["downloads"][0]["state"], "running", running)
+        self.assertNotIn("tabKept", running["downloads"][0])
+        with open(self.env["KLIVE_BROWSER_STATE_FILE"]) as handle:
+            state = json.load(handle)
+        # What a computer that slept leaves behind: the record, half a file, and another browser.
+        for record in state["downloads"].values():
+            record["browser"] = record["browser"][:-4] + "gone"
+        with open(self.env["KLIVE_BROWSER_STATE_FILE"], "w") as handle:
+            json.dump(state, handle)
+        started = time.time()
+        gone = self.act("download", downloadDir=folder, timeoutMs=30000)
+        self.assertLess(time.time() - started, 20)
+        self.assertEqual((gone["downloads"][0]["state"], gone["error"]["code"]), ("failed", "download-failed"), gone)
+        self.assertIn("Start it again", gone["downloads"][0]["note"])
         self.assertEqual(self.act("download", downloadDir=folder)["error"]["code"], "missing-target")
 
 

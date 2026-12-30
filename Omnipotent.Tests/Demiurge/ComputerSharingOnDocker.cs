@@ -213,8 +213,8 @@ namespace Omnipotent.Tests.Demiurge
             var ready = new ConcurrentDictionary<string, SemaphoreSlim>();
             var warned = new ConcurrentDictionary<string, bool>();
             var sentAway = new ConcurrentDictionary<string, int>();
-            manager.ComputerReady = (_, agent, _) => ready.GetOrAdd(agent, _ => new(0)).Release();
-            manager.TellAgent = (record, text) => { warned[record.AgentID] = true; Say($"told {record.AgentID}: {text}"); return true; };
+            manager.CallAgent = (_, agent, _) => ready.GetOrAdd(agent, _ => new(0)).Release();
+            manager.TellAgent = (_, agent, text) => { warned[agent] = true; Say($"told {agent}: {text}"); return true; };
             using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(14));
             int most = 0, unwarned = 0;
             using var watching = CancellationTokenSource.CreateLinkedTokenSource(limit.Token);
