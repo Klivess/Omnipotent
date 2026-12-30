@@ -689,6 +689,24 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Equal("", manager.TakeNotes(ann.ContainerID));
         }
 
+        /// <summary>The computer was started for an agent in line, and the agent comes for it while it still boots.</summary>
+        [Fact]
+        public async Task AComputerThatIsStillStartingIsNotRestartedForBeingSlow()
+        {
+            docker.ImageHash = ContainerOrchestrator.ComputeContextHash(ContainerDesktopManager.ResolveBuildContextDirectory());
+            var second = TimeSpan.FromSeconds(1);
+            manager.WatchAwake = new(second, second, second, second * 9);
+            manager.WatchStart = new(second * 60, second * 3, second * 3, second * 9); // nothing shows a screen here
+            await Get("ann"); // started, with nobody watching
+            var ready = await manager.EnsureDesktopReadyAsync(steward, "ann", "img:latest");
+            Assert.False(ready.Ok);
+            Assert.Equal(0, Stops);
+
+            manager.WatchStart = manager.WatchAwake; // long enough ago, and still nothing: now a restart is right
+            await manager.EnsureDesktopReadyAsync(steward, "ann", "img:latest");
+            Assert.Equal(1, Stops);
+        }
+
         [Fact]
         public async Task ACommandAboutToBeCutOffIsWorthWakingItsAgentFor()
         {

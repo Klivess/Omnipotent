@@ -817,7 +817,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             }
 
             // A computer that was just started has been watched until it was ready; asking again only cost time.
-            var readiness = started ?? await WatchUntilReadyAsync(record, StartWatch.Awake, frameIsEnough: false, ct);
+            var readiness = started ?? await WatchUntilReadyAsync(record, WatchAwake, frameIsEnough: false, ct);
             StewardTimingRun.Mark("readiness check", ignoreBelowMs: 20);
             if (readiness.Ok) return readiness;
 
@@ -830,7 +830,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             StewardTimingRun.Mark("repair", ignoreBelowMs: 20);
             if (repairedInPlace != null)
             {
-                readiness = await WatchUntilReadyAsync(record, StartWatch.Awake, frameIsEnough: false, ct);
+                readiness = await WatchUntilReadyAsync(record, WatchAwake, frameIsEnough: false, ct);
                 StewardTimingRun.Mark("second readiness check");
                 if (readiness.Ok)
                     return WithSummaryPrefix(readiness, $"Desktop ready after in-place repair ({repairedInPlace}). ");
@@ -1044,6 +1044,9 @@ namespace Omnipotent.Services.Demiurge.Containers
             /// <summary>Was already running: it should answer at once, or is slow, or is broken.</summary>
             public static readonly StartWatch Awake = new(TimeSpan.FromSeconds(90), TimeSpan.FromSeconds(60), TimeSpan.FromSeconds(8), TimeSpan.FromSeconds(1));
         }
+
+        internal StartWatch WatchStart { get; set; } = StartWatch.Starting;
+        internal StartWatch WatchAwake { get; set; } = StartWatch.Awake;
 
         /// <summary>
         /// Looks at a computer until it is ready or it is clear that it will not be. Its control program and
@@ -1676,7 +1679,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             if (!requireVisualReady || !(got.Created || got.Resumed || IsStarting(record.ContainerID))) return (record, null);
             try
             {
-                var readiness = await WatchUntilReadyAsync(record, StartWatch.Starting, frameIsEnough, ct);
+                var readiness = await WatchUntilReadyAsync(record, WatchStart, frameIsEnough, ct);
                 if (readiness.Ok || readiness.Capabilities.GetValueOrDefault("frame") == "usable") starting.TryRemove(record.ContainerID, out _);
                 return (record, readiness);
             }
@@ -1904,7 +1907,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 finally { actionGate.Release(); }
             }
             finally { provisionGate.Release(); }
-            return await WatchUntilReadyAsync(record, StartWatch.Starting, frameIsEnough: false, ct);
+            return await WatchUntilReadyAsync(record, WatchStart, frameIsEnough: false, ct);
         }
 
         /// <summary>Wakes a computer that exists. Whoever asks is served before the Stewards in line, and has to ask
@@ -1939,7 +1942,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 NotifyDesktopChanged(awake, "resumed");
                 WelcomeBack(awake);
             }
-            await ThrowUnlessVisibleAsync(awake, await WatchUntilReadyAsync(awake, StartWatch.Starting, frameIsEnough: true, ct), ct);
+            await ThrowUnlessVisibleAsync(awake, await WatchUntilReadyAsync(awake, WatchStart, frameIsEnough: true, ct), ct);
         }
 
         /// <summary>One try at waking a computer: null when there is no room for it now.</summary>

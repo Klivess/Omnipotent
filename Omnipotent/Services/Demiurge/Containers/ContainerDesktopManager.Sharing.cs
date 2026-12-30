@@ -194,7 +194,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         private bool IsStarting(string containerID)
         {
             if (!starting.TryGetValue(containerID, out var since)) return false;
-            if (DateTime.UtcNow - since < StartWatch.Starting.Limit) return true;
+            if (DateTime.UtcNow - since < WatchStart.Limit) return true;
             starting.TryRemove(containerID, out _);
             return false;
         }
@@ -450,7 +450,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                     limit.CancelAfter(TimeSpan.FromMinutes(4));
                     try
                     {
-                        await WatchUntilReadyAsync(record, StartWatch.Starting, frameIsEnough: true, limit.Token);
+                        await WatchUntilReadyAsync(record, WatchStart, frameIsEnough: true, limit.Token);
                         await orchestrator.ExecuteDesktopControlAsync(record.ContainerID, ContainerDesktopControlCommand.LaunchBrowser, null, limit.Token);
                     }
                     catch (Exception ex) { if (!SupervisionStopped) log($"The browser of computer {Short(record.ContainerID)} was not reopened after its sleep: {ex.Message}"); }

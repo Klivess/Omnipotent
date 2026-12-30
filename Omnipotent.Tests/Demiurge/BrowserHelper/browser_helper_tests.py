@@ -543,7 +543,7 @@ class Helper(unittest.TestCase):
             state = json.load(handle)
         # What a computer that slept leaves behind: the record, half a file, and another browser.
         for record in state["downloads"].values():
-            record["browser"] = record["browser"][:-4] + "gone"
+            record["browser"] = "ws://127.0.0.1/devtools/browser/another"
         with open(self.env["KLIVE_BROWSER_STATE_FILE"], "w") as handle:
             json.dump(state, handle)
         started = time.time()

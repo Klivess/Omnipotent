@@ -4239,15 +4239,17 @@ def why_download_stopped(item, growing):
         browser = None  # busy or starting: that says nothing about the file
     if browser and item.get("browser") and browser != item["browser"]:
         return "The browser was closed before the file was whole: it was restarted, or the computer slept."
-    if time.time() - os.path.getmtime(growing) > 600:
-        return "Nothing has arrived for ten minutes."
-    return None
+    try:
+        return "Nothing has arrived for ten minutes." if time.time() - os.path.getmtime(growing) > 600 else None
+    except OSError:
+        return None  # whole by now, or gone
 
 
 def settle_download(guid, item, declared=None):
     """One download's report. Moves a whole file to its own name."""
     whole = os.path.join(item["partial"], guid)
     growing = whole + ".crdownload"
+    stopped = why_download_stopped(item, growing) if os.path.isfile(growing) else None
     for _ in range(20):
         # The browser reports completion a moment before the file has its final name.
         if os.path.isfile(whole) or item.get("state") != "completed":
@@ -4263,7 +4265,6 @@ def settle_download(guid, item, declared=None):
             pass
         change_browser_state("downloads", lambda part: part.pop(guid, None))
         return dict(describe_file(path, declared), state="completed", url=item.get("url"))
-    stopped = why_download_stopped(item, growing) if os.path.isfile(growing) else None
     if stopped:
         try:
             os.remove(growing)

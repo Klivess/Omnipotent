@@ -200,6 +200,10 @@ public class BrowserFormAndDownloadTests
         Assert.Equal("Export", (string?)desk.Sent["label"]);
         Assert.Contains("[1] Saved /project/downloads/worker/r.csv (2048 bytes, text/csv).", result.Text);
         Assert.Contains("[2] Still downloading big.zip into /project/downloads/worker: 5 MB of 20 MB so far.", result.Text);
+        // The tab that fetched an address is closed again; the one with the control that was pressed is not.
+        Assert.DoesNotContain("kept open", result.Text);
+        using var pressed = System.Text.Json.JsonDocument.Parse("""{"downloads":[{"state":"running","name":"big.zip","folder":"/f","bytes":5,"tabKept":true}]}""");
+        Assert.Contains("the tab it came from is kept open", BrowserActionText.Downloads(pressed.RootElement));
         Assert.Equal("Export", StewardSensitiveInputPolicy.LandedLabel(result.Text));
     }
 
