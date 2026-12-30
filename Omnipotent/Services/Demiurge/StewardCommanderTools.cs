@@ -64,6 +64,8 @@ namespace Omnipotent.Services.Demiurge
         public Func<string, Task>? RequestHumanAsync { get; set; }
         /// <summary>Mirrors a mid-wake reply to Klives onto Discord (the website reads the event log).</summary>
         public Func<string, Task>? ReplyToKlivesAsync { get; set; }
+        /// <summary>Commands the agents left running. Null where none can be (an approval's own tools).</summary>
+        internal StewardBackgroundJobs? BackgroundJobs { get; set; }
         /// <summary>Stimulus hook CRUD (null-safe: tools report unavailable when unset).</summary>
         public StimulusHookStore? HookStore { get; set; }
         /// <summary>Re-arms adapters after a hook mutation.</summary>
@@ -292,11 +294,9 @@ namespace Omnipotent.Services.Demiurge
         private static string FenceWebResult(string source, string result)
         {
             bool failed = result.StartsWith("Web fetch failed", StringComparison.Ordinal)
-                || result.StartsWith("Web search failed", StringComparison.Ordinal)
-                || result.StartsWith("Web search unavailable", StringComparison.Ordinal)
-                || result.Contains("SEARCH_RETURNED_NOTHING", StringComparison.Ordinal);
+                || result.StartsWith("Web search failed", StringComparison.Ordinal);
             return FenceUntrusted(source, result) + (failed
-                ? "\nIf this returned nothing usable, treat it as a tool failure and use your desktop browser instead: " +
+                ? "\nThis is a tool failure, not evidence that there is nothing to find. Use your desktop browser instead: " +
                   "computer_navigate, then computer_browser_inspect mode=dom."
                 : "");
         }
@@ -1705,7 +1705,8 @@ namespace Omnipotent.Services.Demiurge
                     int maxResults = (int?)a["maxResults"] ?? 6;
                     int fetchTop = (int?)a["fetchTop"] ?? 2;
                     string? timeRange = (string?)a["timeRange"];
-                    return new CommanderToolResult(FenceWebResult("web search", await WebSearchAsync(query, maxResults, fetchTop, timeRange)));
+                    string found = await WebSearchAsync(query, maxResults, fetchTop, timeRange);
+                    return new CommanderToolResult(FenceWebResult("web search", found)) { Succeeded = !found.StartsWith("Web search failed", StringComparison.Ordinal) };
                 }
 
                 case "web_fetch":
@@ -2241,6 +2242,9 @@ namespace Omnipotent.Services.Demiurge
                     catch (Exception ex) { return FileToolError(ex); }
                 }
 
+                case "convert_to_pdf":
+                    return await ConvertToPdfAsync(((string?)a["path"] ?? "").Trim(), ((string?)a["destination"] ?? "").Trim(), (bool?)a["landscape"] ?? false, ct);
+
                 case "delete_file":
                 {
                     if (Files == null) return new CommanderToolResult("Shared Steward files are unavailable.");
@@ -2348,8 +2352,7 @@ namespace Omnipotent.Services.Demiurge
                     if (await RequireHostCodeApprovalAsync(tool, ps, workingDirectory, ct) is { } refused) return refused;
                     if ((bool?)a["detach"] == true)
                     {
-                        var d = await HostShell.RunPowerShellDetachedAsync(ps, workingDir: workingDirectory, ct: ct);
-                        return new CommanderToolResult(d.Format());
+                        return await StartHostJobAsync("powershell", ps, workingDirectory, ct);
                     }
                     var r = await HostShell.RunPowerShellAsync(ps, TimeSpan.FromSeconds(Math.Clamp(secs, 1, 900)), workingDir: workingDirectory, ct: ct, keptChars: HostOutputKeptChars);
                     return new CommanderToolResult((await FitAsync(tool, MaskHostText(r.Format(int.MaxValue)), ct)).ToString()) { Succeeded = r.Success };
@@ -2365,12 +2368,14 @@ namespace Omnipotent.Services.Demiurge
                     if (await RequireHostCodeApprovalAsync(tool, bash, workingDirectory, ct) is { } refused) return refused;
                     if ((bool?)a["detach"] == true)
                     {
-                        var d = await HostShell.RunBashDetachedAsync(bash, workingDir: workingDirectory, ct: ct);
-                        return new CommanderToolResult(d.Format());
+                        return await StartHostJobAsync("bash", bash, workingDirectory, ct);
                     }
                     var r = await HostShell.RunBashAsync(bash, TimeSpan.FromSeconds(Math.Clamp(secs, 1, 900)), workingDir: workingDirectory, ct: ct, keptChars: HostOutputKeptChars);
                     return new CommanderToolResult((await FitAsync(tool, MaskHostText(r.Format(int.MaxValue)), ct)).ToString()) { Succeeded = r.Success };
                 }
+
+                case "background_jobs":
+                    return LookAtBackgroundJobs(((string?)a["action"] ?? "list").Trim().ToLowerInvariant(), ((string?)a["job"] ?? "").Trim());
 
                 // ── stimulus hook CRUD (§5.1 — Commander side) ──
 
@@ -3967,6 +3972,94 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>What a host script may print before the middle of it is dropped.</summary>
         private const int HostOutputKeptChars = 1024 * 1024;
+
+        /// <summary>Runs a command in the acting agent's computer. Null where there is none.</summary>
+        internal Func<string, int, CancellationToken, Task<CommanderToolResult>>? RunInComputerAsync { get; set; }
+
+        private async Task<CommanderToolResult> ConvertToPdfAsync(string path, string destination, bool landscape, CancellationToken ct)
+        {
+            if (Files == null) return FailedResult("Shared Steward files are unavailable.");
+            if (path.Length == 0) return FailedResult("Provide 'path': the file to convert.");
+            if (RunInComputerAsync == null) return FailedResult("The conversion runs in your computer, and none is available here.");
+            string id = Guid.NewGuid().ToString("N")[..10];
+            string folder = StewardAgentRuntime.HostPath(steward.StewardID, RuntimeSegment, StewardDocumentPrinter.FolderName, id);
+            string inComputer = $"{StewardAgentRuntime.ContainerRoot}/{StewardDocumentPrinter.FolderName}/{id}";
+            try
+            {
+                string source = Files.NormalizeStewardPath(steward.StewardID, path);
+                if (destination.Length == 0) destination = Path.ChangeExtension(path, ".pdf");
+                else if (!destination.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)) destination += ".pdf";
+                string? page;
+                using (var stream = Files.OpenRead(steward.StewardID, path))
+                {
+                    if (stream.Length > StewardDocumentPrinter.MaxSourceBytes) return FailedResult($"{source} is too large to convert ({StewardToolOutput.Size(stream.Length)}).");
+                    page = StewardDocumentPrinter.PageFor(source, stream, landscape);
+                }
+                StewardAgentRuntime.EnsureNoLinks(steward.StewardID, folder);
+                Directory.CreateDirectory(folder);
+                if (page != null) await File.WriteAllTextAsync(Path.Combine(folder, "page.html"), page, ct);
+                var printed = await RunInComputerAsync(StewardDocumentPrinter.PrintCommand(inComputer,
+                    page == null ? StewardDocumentPrinter.UrlOf(source) : $"file://{inComputer}/page.html"), 200, ct);
+                string pdf = Path.Combine(folder, "out.pdf");
+                StewardAgentRuntime.EnsureNoLinks(steward.StewardID, pdf);
+                if (!printed.Succeeded || !File.Exists(pdf)) return FailedResult($"{source} was not converted: {printed.ResultText}");
+                byte[] bytes = await File.ReadAllBytesAsync(pdf, ct);
+                if (!bytes.AsSpan().StartsWith("%PDF-"u8)) return FailedResult($"{source} was not converted: the browser wrote something other than a PDF.");
+                var actor = FileActor();
+                var entry = await Files.WriteBytesAsync(steward.StewardID, destination, bytes, "application/pdf", actor, ct);
+                StewardFileTimeline.Append(eventLog, steward.StewardID, actor, StewardFileOperation.Write, [entry.Path], entry.Size, wakeID: wakeID);
+                return new CommanderToolResult($"Converted {source} to {entry.Path} ({StewardToolOutput.Size(entry.Size)})."
+                    + (page == null && landscape ? " landscape has no effect on an HTML file: set it there with CSS, @page { size: A4 landscape }." : ""));
+            }
+            catch (NotSupportedException ex) { return FailedResult(ex.Message); }
+            catch (Exception ex) { return FileToolError(ex); }
+            finally { try { if (Directory.Exists(folder)) Directory.Delete(folder, recursive: true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } }
+        }
+
+        // ── commands left running ──
+
+        internal const string BackgroundStartedAdvice =
+            "You are woken when it ends, with its exit code and its last output. Do not poll it or set a timer for it: do other work, or end this wake. "
+            + "background_jobs shows its output so far or stops it.";
+
+        private async Task<CommanderToolResult> StartHostJobAsync(string interpreter, string script, string? workingDirectory, CancellationToken ct)
+        {
+            if (BackgroundJobs == null) return FailedResult("Background commands are unavailable here. Run the script without detach.");
+            try
+            {
+                var job = await BackgroundJobs.StartOnHostAsync(steward.StewardID, actingAgentID, RuntimeSegment, interpreter, script, workingDirectory, ct);
+                return new CommanderToolResult($"Background command {job.JobID} is running on the host (pid {job.Pid}). {BackgroundStartedAdvice}");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException) { return FailedResult($"The script did not start: {ex.Message}"); }
+        }
+
+        private CommanderToolResult LookAtBackgroundJobs(string action, string jobID)
+        {
+            if (BackgroundJobs == null) return FailedResult("Background commands are unavailable here.");
+            if (action == "list")
+            {
+                var all = BackgroundJobs.List(steward.StewardID, actingAgentID);
+                if (all.Count == 0) return new CommanderToolResult("No background commands are running, and none ended in the last day.");
+                return new CommanderToolResult(string.Join("\n", all.Take(30).Select(job =>
+                    $"- {job.JobID} {(job.OnComputer ? "computer" : "host")}{(job.AgentID == actingAgentID ? "" : " of " + job.AgentID)}: "
+                    + (job.EndedUtc == null ? $"running for {StewardBackgroundJobs.Spell(DateTime.UtcNow - job.StartedUtc)}"
+                        + (job.EndsByUtc is { } by ? $", ended by its time limit in {StewardBackgroundJobs.Spell(by - DateTime.UtcNow)}" : "") : job.Ending)
+                    + $": {job.Command}")));
+            }
+            if (jobID.Length == 0) return FailedResult($"Provide 'job' for action={action}: the id that starting the command returned (action=list shows them).");
+            if (BackgroundJobs.Find(steward.StewardID, actingAgentID, jobID) is not { } found)
+                return FailedResult($"There is no background command '{jobID}'. action=list shows the running ones and those of the last day.");
+            if (found.EndedUtc != null)
+                return new CommanderToolResult($"Background command {found.JobID} {found.Ending}. Its report was sent when it ended.");
+            switch (action)
+            {
+                case "output": return new CommanderToolResult($"Still running {found.Where} after {StewardBackgroundJobs.Spell(DateTime.UtcNow - found.StartedUtc)}.\n{BackgroundJobs.OutputSoFar(found)}");
+                case "stop":
+                    BackgroundJobs.Stop(found);
+                    return new CommanderToolResult($"Background command {found.JobID} is being ended. You are told with its last output once it has.");
+                default: return FailedResult($"Unknown action '{action}'. Use list, output or stop.");
+            }
+        }
 
         private string RuntimeSegment => StewardAgentRuntime.Segment(steward.DesktopAllocation, actingAgentID);
 

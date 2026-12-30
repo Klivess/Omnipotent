@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Text;
 using System.Text.RegularExpressions;
 
@@ -19,11 +20,6 @@ namespace Omnipotent.Services.Demiurge
             + @"cloudflare|captcha|rate\s*limit(?:ed)?|request\s+(?:was\s+)?(?:blocked|denied))\b",
             RegexOptions.Compiled);
 
-        private static readonly Regex EmptyPattern = new(
-            @"(?i)\b(?:no\s+(?:results?|matches|sources?|hits)\b|0\s+results?\b|returned\s+nothing|"
-            + @"search\s+(?:failed|unavailable)|nothing\s+(?:was\s+)?found)",
-            RegexOptions.Compiled);
-
         /// <summary>True when a fetch produced an anti-bot wall or an error page rather than content.</summary>
         public static bool LooksBlocked(string? text)
         {
@@ -34,13 +30,24 @@ namespace Omnipotent.Services.Demiurge
             return BlockedPattern.IsMatch(trimmed);
         }
 
-        /// <summary>True when a search produced nothing usable.</summary>
-        public static bool LooksEmpty(string? text)
+        private static readonly Regex SearchWallPattern = new(
+            @"(?i)\b(?:bots\s+use|unusual\s+traffic|not\s+a\s+robot|verify\s+(?:that\s+)?you(?:'re|\s+are)\s+(?:a\s+)?human|"
+            + @"complete\s+the\s+following\s+challenge|one\s+last\s+step)\b", RegexOptions.Compiled);
+
+        /// <summary>True when a search engine's page asks for proof of being human instead of listing results.</summary>
+        public static bool LooksLikeSearchWall(string? text) =>
+            LooksBlocked(text) || text!.Trim().Length <= 4000 && SearchWallPattern.IsMatch(text);
+
+        /// <summary>Result pages a browser can open for a search, best first.</summary>
+        public static IReadOnlyList<(string Engine, string Url)> BrowserSearches(string query, string? timeRange)
         {
-            if (string.IsNullOrWhiteSpace(text)) return true;
-            string trimmed = text.Trim();
-            if (trimmed.Length > 600) return false;
-            return EmptyPattern.IsMatch(trimmed) || trimmed.Length < 40;
+            string q = Uri.EscapeDataString(query.Trim());
+            string? age = timeRange?.Trim().ToLowerInvariant() switch { "day" => "d", "week" => "w", "month" => "m", "year" => "y", _ => null };
+            return new[]
+            {
+                ("DuckDuckGo", $"https://html.duckduckgo.com/html/?q={q}{(age == null ? "" : "&df=" + age)}"),
+                ("Bing", $"https://www.bing.com/search?q={q}"),
+            };
         }
 
         public static string Summarize(string? text, int max = 220)

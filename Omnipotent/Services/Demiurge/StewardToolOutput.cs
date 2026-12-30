@@ -26,6 +26,19 @@ internal static class StewardAgentRuntime
     internal static string HostPath(string stewardID, string segment, params string[] below) =>
         Path.Combine([StewardWorkspaceLocator.HostRoot(stewardID), ".klive", "agent-runtime", segment, .. below]);
 
+    /// <summary>
+    /// Throws when <paramref name="path"/> leads through a link. The agent's computer can write anywhere in its runtime
+    /// folder, so a link there could make the host read or write a file of its own.
+    /// </summary>
+    internal static void EnsureNoLinks(string stewardID, string path)
+    {
+        string root = Path.GetFullPath(StewardWorkspaceLocator.HostRoot(stewardID));
+        for (string? at = Path.GetFullPath(path); at != null && at.Length > root.Length; at = Path.GetDirectoryName(at))
+            if ((File.Exists(at) || Directory.Exists(at) || new FileInfo(at).LinkTarget != null)
+                && (File.GetAttributes(at) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException($"{Path.GetFileName(at)} in the runtime folder is a link.");
+    }
+
     /// <summary>/agent-runtime/x as the same file's path in the Steward volume; any other path unchanged.</summary>
     internal static string ToVolumePath(string segment, string path)
     {
@@ -113,6 +126,7 @@ internal static class StewardToolOutput
     private static async Task<string> SaveAsync(string stewardID, string segment, string tool, string text, CancellationToken ct)
     {
         string folder = StewardAgentRuntime.HostPath(stewardID, segment, FolderName);
+        StewardAgentRuntime.EnsureNoLinks(stewardID, folder);
         Directory.CreateDirectory(folder);
         if (new DriveInfo(Path.GetPathRoot(folder)!).AvailableFreeSpace < DiskReserveBytes)
             throw new IOException("the server's disk is nearly full.");
@@ -158,7 +172,7 @@ internal static class StewardToolOutput
         foreach (string runtime in Directory.EnumerateDirectories(runtimes))
         {
             string folder = Path.Combine(runtime, FolderName);
-            if (Directory.Exists(folder)) Trim(folder, null, now);
+            if (new DirectoryInfo(folder) is { Exists: true, LinkTarget: null }) Trim(folder, null, now);
         }
     }
 

@@ -1,13 +1,10 @@
 using System.Diagnostics;
-using System.Text.RegularExpressions;
-using Newtonsoft.Json;
 using Omnipotent.Data_Handling;
-using Omnipotent.Services.Demiurge;
 
 namespace Omnipotent.Tests.Demiurge
 {
-    /// <summary>Feature #3: run_shell detach mode — a detached host job returns a PID immediately, is not
-    /// registered for the caller's timeout tree-kill, and completes on its own (sentinel-file contract).</summary>
+    /// <summary>A background host script returns a PID immediately, is not registered for the caller's timeout
+    /// tree-kill, and completes on its own. What its agent hears of it: StewardBackgroundJobsTests.</summary>
     [Collection("DemiurgeSerial")]
     public class HostShellDetachTests
     {
@@ -20,6 +17,7 @@ namespace Omnipotent.Tests.Demiurge
         {
             private readonly string stem = Path.Combine(Path.GetTempPath(), "omni-detach-test-" + Guid.NewGuid().ToString("N"));
             private string ReleaseFile => stem + ".release";
+            public string Folder => stem;
             public string Sentinel => stem + ".done";
 
             // Gives up after five minutes, so a test run that dies cannot leave it running for good.
@@ -36,6 +34,7 @@ namespace Omnipotent.Tests.Demiurge
                 if (!File.Exists(Sentinel)) { try { Release(); } catch { } return; }
                 TryDelete(Sentinel);
                 TryDelete(ReleaseFile);
+                try { Directory.Delete(Folder, true); } catch { }
             }
         }
 
@@ -43,7 +42,7 @@ namespace Omnipotent.Tests.Demiurge
         public async Task Detach_ReturnsPidImmediately_WithoutWaitingForTheJob()
         {
             using var job = new HeldJob();
-            var result = await HostShell.RunPowerShellDetachedAsync(job.Script).WaitAsync(CallLimit);
+            var result = await HostShell.StartPowerShellAsync(job.Script, job.Folder).WaitAsync(CallLimit);
 
             Assert.True(result.Pid > 0);
             Assert.Equal("powershell", result.Interpreter);
@@ -62,7 +61,7 @@ namespace Omnipotent.Tests.Demiurge
         public async Task Detach_ChildIsNotSubjectToCallerTimeout_AndCompletesOnItsOwn()
         {
             using var job = new HeldJob();
-            var result = await HostShell.RunPowerShellDetachedAsync(job.Script).WaitAsync(CallLimit);
+            var result = await HostShell.StartPowerShellAsync(job.Script, job.Folder).WaitAsync(CallLimit);
 
             // The parent call has already RETURNED; a caller-side timeout (any duration) would fire now.
             // The detached child was never registered for a kill, so it must still be alive and
@@ -89,39 +88,6 @@ namespace Omnipotent.Tests.Demiurge
             }
         }
 
-        [WindowsFact]
-        public async Task RunPowershellTool_DetachMode_ReturnsPidImmediately()
-        {
-            var (tools, _) = NewTools();
-            using var job = new HeldJob();
-            var r = await tools.DispatchAsync("run_powershell",
-                JsonConvert.SerializeObject(new { script = job.Script, detach = true }),
-                CancellationToken.None).WaitAsync(CallLimit);
-
-            Assert.True(r.Succeeded, r.ResultText);
-            Assert.Contains("DETACHED", r.ResultText);
-            var m = Regex.Match(r.ResultText, @"pid (\d+)");
-            Assert.True(m.Success, r.ResultText);
-            int pid = int.Parse(m.Groups[1].Value);
-
-            using (var proc = Process.GetProcessById(pid))
-            {
-                Assert.False(proc.HasExited);
-            }
-
-            job.Release();
-            Assert.True(await WaitForFileAsync(job.Sentinel, TimeSpan.FromSeconds(120)), "sentinel file never appeared");
-        }
-
-        [Fact]
-        public void DetachedResultFormat_ExplainsTheReapContract()
-        {
-            var text = new HostShell.DetachedShellResult(4242, "powershell").Format();
-            Assert.Contains("DETACHED", text);
-            Assert.Contains("4242", text);
-            Assert.Contains("sentinel-file contract", text);
-        }
-
         // ---- helpers ----
 
         private static async Task<bool> WaitForFileAsync(string path, TimeSpan timeout)
@@ -138,27 +104,6 @@ namespace Omnipotent.Tests.Demiurge
         private static void TryDelete(string path)
         {
             try { File.Delete(path); } catch { }
-        }
-
-        private static (StewardCommanderTools tools, string pid) NewTools(StewardStatus status = StewardStatus.Active)
-        {
-            var store = new StewardStore(_ => { });
-            var log = new StewardEventLogStore(_ => { });
-            var digests = new StewardDigestStore(_ => { });
-            var subAgents = new StewardSubAgentManager(store, log);
-            var gates = new StewardGateManager(log, _ => { });
-            gates.GateOpened += gate => gates.ResolveGate(
-                gate.StewardID,
-                gate.GateID,
-                new GateResolution(GateDecision.Approve, "Approved by the detach test fixture.", "test"));
-            var fetcher = new OpenRouterCostFetcher(() => Task.FromResult<string?>(null), _ => { });
-            var budget = new StewardBudgetLedger(store, log, fetcher, _ => { });
-            var vault = new StewardVault(_ => { });
-            var p = store.CreateSteward("t", "goal", 100, 100, 10, 5);
-            p.Status = status;
-            store.SaveSteward(p);
-            var tools = new StewardCommanderTools(p, log, digests, subAgents, gates, budget, vault, store, "commander", "wake1");
-            return (tools, p.StewardID);
         }
     }
 }

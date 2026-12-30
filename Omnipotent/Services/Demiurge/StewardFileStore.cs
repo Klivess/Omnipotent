@@ -702,11 +702,19 @@ public sealed class StewardFileStore
         }
     }
 
-    public async Task<StewardFileEntry> WriteTextAsync(string stewardID, string path, string content, StewardFileActor actor, CancellationToken ct = default)
+    public Task<StewardFileEntry> WriteTextAsync(string stewardID, string path, string content, StewardFileActor actor, CancellationToken ct = default)
     {
         string normalized = NormalizeStewardPath(stewardID, path);
-        string normalizedContent = NormalizeUnixText(normalized, content ?? "");
-        byte[] bytes = Encoding.UTF8.GetBytes(normalizedContent);
+        return WriteCoreAsync(stewardID, normalized, Encoding.UTF8.GetBytes(NormalizeUnixText(normalized, content ?? "")),
+            "text/plain; charset=utf-8", actor, ct);
+    }
+
+    /// <summary>Writes a file the host made, such as a PDF, and records it like any other write.</summary>
+    public Task<StewardFileEntry> WriteBytesAsync(string stewardID, string path, byte[] bytes, string mediaType, StewardFileActor actor, CancellationToken ct = default) =>
+        WriteCoreAsync(stewardID, NormalizeStewardPath(stewardID, path), bytes, mediaType, actor, ct);
+
+    private async Task<StewardFileEntry> WriteCoreAsync(string stewardID, string normalized, byte[] bytes, string mediaType, StewardFileActor actor, CancellationToken ct)
+    {
         if (bytes.LongLength > options.MaxFileBytes) throw new StewardFileException("File exceeds the configured maximum size.");
         EnsureFreeDiskSpace(bytes.LongLength);
         var gate = Gate("steward:" + stewardID);
@@ -735,7 +743,7 @@ public sealed class StewardFileStore
                     using var transaction = connection.BeginTransaction();
                     EnsureParentEntries(connection, transaction, stewardID, normalized, actor, OriginFor(actor), null);
                     var prior = LoadEntry(connection, stewardID, normalized, transaction);
-                    entry = EntryForFile(stewardID, normalized, physical, "text/plain; charset=utf-8",
+                    entry = EntryForFile(stewardID, normalized, physical, mediaType,
                         Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant(), actor, OriginFor(actor), prior, UtcNow());
                     UpsertEntry(connection, transaction, entry);
                     TouchParentEntries(connection, transaction, stewardID, normalized, actor);

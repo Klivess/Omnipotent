@@ -244,6 +244,44 @@ namespace Omnipotent.Tests.AuditFixes.KliveRAGWeb
             Assert.Equal(staysReady, container.IsReady);
         }
 
+        // ── a search that did not work is not an empty answer ──
+
+        private const string TimedOut = """{"results":[],"unresponsive_engines":[["google","timeout"],["bing","timeout"]]}""";
+        private const string ShutOut = """{"results":[],"unresponsive_engines":[["google","Suspended: CAPTCHA"]]}""";
+        private const string Nothing = """{"results":[],"unresponsive_engines":[]}""";
+        private const string One = """{"results":[{"title":"t","url":"https://example.com/"}],"unresponsive_engines":[["bing","timeout"]]}""";
+
+        [Theory]
+        [InlineData(new[] { TimedOut, One }, 2, true, "https://example.com/")]
+        [InlineData(new[] { TimedOut, TimedOut }, 2, false, "did not answer (google: timeout, bing: timeout)")]
+        [InlineData(new[] { ShutOut }, 1, false, "Suspended")]
+        [InlineData(new[] { Nothing }, 1, true, "No results for \"q\"")]
+        [InlineData(new[] { One }, 1, true, "unresponsive engines: bing: timeout")]
+        public async Task Search_TellsBrokenFromEmpty_AndTriesATimeOutAgain(string[] answers, int asked, bool answered, string says)
+        {
+            var pause = SearxngClient.RetryPause;
+            SearxngClient.RetryPause = TimeSpan.Zero;
+            try
+            {
+                int calls = 0;
+                var http = new HttpClient(new StubHandler(() => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(answers[calls++]) }));
+                var container = new SearxngContainerManager(http, _ => { });
+                static void Set(object target, string field, object value) =>
+                    target.GetType().GetField(field, BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(target, value);
+                Set(container, "ready", true);
+                var rag = new global::Omnipotent.Services.KliveRAG.KliveRAG();
+                Set(rag, "searxngClient", new SearxngClient(container, http, _ => { }));
+                Set(rag, "webIngest", new WebIngestPipeline(db, writer, new WebFetcher(_ => false), _ => { }));
+
+                var result = await rag.SearchWebAsync("q", 5, 0, null);
+
+                Assert.Equal(asked, calls);
+                Assert.Equal(answered, result.Answered);
+                Assert.Contains(says, result.Text);
+            }
+            finally { SearxngClient.RetryPause = pause; }
+        }
+
         private sealed class StubHandler(Func<HttpResponseMessage> answer) : HttpMessageHandler
         {
             protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) => Task.FromResult(answer());

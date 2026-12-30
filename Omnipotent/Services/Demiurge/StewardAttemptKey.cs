@@ -62,7 +62,7 @@ namespace Omnipotent.Services.Demiurge
             "computer_browser_inspect", "ensure_desktop_ready",
             "query_events", "cross_steward_search", "get_checkpoint", "get_grand_plan",
             "list_files", "stat_file", "read_file", "resolve_steward_path",
-            "list_steward_directives", "list_observables", "list_stimulus_hooks",
+            "list_steward_directives", "list_observables", "list_stimulus_hooks", "background_jobs",
             "account_list", "vault_list", "get_shortcuts",
             "recall_memories", "recall_memories_by_tag",
             "read_code_file", "list_code_directory", "get_global_path", "search_code",

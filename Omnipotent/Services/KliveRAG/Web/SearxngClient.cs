@@ -1,7 +1,9 @@
 using Newtonsoft.Json.Linq;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Net.Http;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -14,6 +16,8 @@ namespace Omnipotent.Services.KliveRAG.Web
     /// </summary>
     public sealed class SearxngClient
     {
+        private static readonly Regex ShutOut = new("suspended|captcha|denied|too many requests", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
         private readonly SearxngContainerManager container;
         private readonly HttpClient http;
         private readonly Action<string> log;
@@ -30,9 +34,26 @@ namespace Omnipotent.Services.KliveRAG.Web
             public List<WebSearchResult> Results { get; } = new();
             public List<string> UnresponsiveEngines { get; } = new();
             public string? Error { get; set; }
+            /// <summary>Nothing was found because the search did not work: SearXNG gave an error, or engines failed and
+            /// none of the others had a result. An empty answer from working engines is not a failure.</summary>
+            public bool Failed => Results.Count == 0 && (Error != null || UnresponsiveEngines.Count > 0);
+            /// <summary>The same search a moment later can work.</summary>
+            internal bool Passing { get; set; }
         }
 
+        internal static TimeSpan RetryPause { get; set; } = TimeSpan.FromSeconds(2);
+
+        /// <summary>One search. When it failed in a way that passes (engines timed out), it is tried once more.</summary>
         public async Task<SearchResponse> SearchAsync(string query, int maxResults, string? timeRange, CancellationToken ct)
+        {
+            var first = await SearchOnceAsync(query, maxResults, timeRange, ct);
+            if (!first.Failed || !first.Passing || ct.IsCancellationRequested) return first;
+            log($"KliveRAG: web search failed ({first.Error ?? string.Join(", ", first.UnresponsiveEngines)}); trying once more.");
+            await Task.Delay(RetryPause, ct);
+            return await SearchOnceAsync(query, maxResults, timeRange, ct);
+        }
+
+        private async Task<SearchResponse> SearchOnceAsync(string query, int maxResults, string? timeRange, CancellationToken ct)
         {
             var resp = new SearchResponse();
             if (string.IsNullOrWhiteSpace(query)) { resp.Error = "Empty query."; return resp; }
@@ -51,6 +72,7 @@ namespace Omnipotent.Services.KliveRAG.Web
                 using var httpResp = await http.GetAsync(url, timeout.Token);
                 if (!httpResp.IsSuccessStatusCode)
                 {
+                    resp.Passing = (int)httpResp.StatusCode >= 500;
                     resp.Error = $"SearXNG returned {(int)httpResp.StatusCode}. If this persists, verify search.formats includes 'json' in settings.yml.";
                     return resp;
                 }
@@ -68,7 +90,9 @@ namespace Omnipotent.Services.KliveRAG.Web
                 var root = JObject.Parse(body);
                 if (root["unresponsive_engines"] is JArray ue)
                     foreach (var e in ue)
-                        resp.UnresponsiveEngines.Add(e.Type == JTokenType.Array ? string.Join(":", e) : e.ToString());
+                        resp.UnresponsiveEngines.Add(e.Type == JTokenType.Array ? string.Join(": ", e) : e.ToString());
+                // An engine that has shut us out (captcha, access denied, suspended for a while) does so for longer than a moment.
+                resp.Passing = resp.UnresponsiveEngines.Any(e => !ShutOut.IsMatch(e));
 
                 if (root["results"] is JArray results)
                 {
