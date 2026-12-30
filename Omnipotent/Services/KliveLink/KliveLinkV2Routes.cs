@@ -323,8 +323,9 @@ public sealed class KliveLinkV2Routes
         {
             try
             {
-                var manifest = _parent.Updates.GetCurrent();
-                await req.ReturnResponse(JsonConvert.SerializeObject(manifest), "application/json");
+                var (payload, code) = UpdatesCurrentResponse(_parent.Updates.GetCurrent());
+                if (code == HttpStatusCode.NotFound) { await req.ReturnResponse(payload, "application/json", null, code); return; }
+                await req.ReturnResponse(payload, "application/json");
             }
             catch (Exception ex) { await Fail(req, ex); }
         }, HttpMethod.Get, KliveLinkPerms.AgentsView);
@@ -746,6 +747,22 @@ public sealed class KliveLinkV2Routes
 
     private static async Task NotFound(Omnipotent.Services.KliveAPI.KliveAPI.UserRequest req, string message)
         => await req.ReturnResponse(JsonConvert.SerializeObject(new { error = message }), "application/json", null, HttpStatusCode.NotFound);
+
+    /// <summary>What /klivelink/v2/updates/current answers for the stored manifest.</summary>
+    internal const string NoUpdateManifestMessage = "No update manifest configured";
+
+    /// <summary>
+    /// No manifest configured is a missing record, not an empty one. Serialising the null directly
+    /// answered 200 with the bare word null, which KliveAPI.ReturnResponse re-encodes (it only treats
+    /// {...} / [...] as JSON) into the 6-byte string "null" - so a client reading .version/.url got a
+    /// null deref and could not tell "no update configured" from a fault. Every other GET in this
+    /// family answers 404 + {"error": ...} for a missing record, and POST /agents/update below uses
+    /// this same wording.
+    /// </summary>
+    internal static (string Body, HttpStatusCode Code) UpdatesCurrentResponse(V2UpdateManifest? manifest)
+        => manifest == null
+            ? (JsonConvert.SerializeObject(new { error = NoUpdateManifestMessage }), HttpStatusCode.NotFound)
+            : (JsonConvert.SerializeObject(manifest), HttpStatusCode.OK);
 
     private static async Task Fail(Omnipotent.Services.KliveAPI.KliveAPI.UserRequest req, Exception ex)
         => await req.ReturnResponse(JsonConvert.SerializeObject(new { error = ex.Message }), "application/json", null, HttpStatusCode.InternalServerError);
