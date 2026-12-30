@@ -347,10 +347,15 @@ namespace Omnipotent.Services.KliveAgent
             {
                 try
                 {
-                    var body = JsonConvert.DeserializeObject<dynamic>(req.userMessageContent);
-                    string requestId = body?.requestId;
-                    string message = body?.message;
-                    string clientMessageId = body?.clientMessageId;
+                    Newtonsoft.Json.Linq.JObject? body = KliveAgentBody.TryParseBody(req.userMessageContent, out string? bodyError);
+                    if (bodyError != null)
+                    {
+                        await req.ReturnResponse(JsonConvert.SerializeObject(new { error = bodyError }), code: HttpStatusCode.BadRequest);
+                        return;
+                    }
+                    if (!KliveAgentBody.TryReadString(body, "requestId", out string? requestId, out string? readError)) { await req.ReturnResponse(JsonConvert.SerializeObject(new { error = readError }), code: HttpStatusCode.BadRequest); return; }
+                    if (!KliveAgentBody.TryReadString(body, "message", out string? message, out readError)) { await req.ReturnResponse(JsonConvert.SerializeObject(new { error = readError }), code: HttpStatusCode.BadRequest); return; }
+                    if (!KliveAgentBody.TryReadString(body, "clientMessageId", out string? clientMessageId, out readError)) { await req.ReturnResponse(JsonConvert.SerializeObject(new { error = readError }), code: HttpStatusCode.BadRequest); return; }
                     if (string.IsNullOrWhiteSpace(requestId) || string.IsNullOrWhiteSpace(message))
                     {
                         await req.ReturnResponse(
@@ -375,7 +380,7 @@ namespace Omnipotent.Services.KliveAgent
                 catch (Exception ex)
                 {
                     await req.ReturnResponse(
-                        JsonConvert.SerializeObject(new ErrorInformation(ex)),
+                        JsonConvert.SerializeObject(new { error = ex.Message }),
                         code: HttpStatusCode.InternalServerError);
                 }
             }, HttpMethod.Post, KliveAgentPerms.ChatUse);
@@ -386,8 +391,13 @@ namespace Omnipotent.Services.KliveAgent
             {
                 try
                 {
-                    var body = JsonConvert.DeserializeObject<dynamic>(req.userMessageContent);
-                    string requestId = body?.requestId;
+                    Newtonsoft.Json.Linq.JObject? body = KliveAgentBody.TryParseBody(req.userMessageContent, out string? bodyError);
+                    if (bodyError != null)
+                    {
+                        await req.ReturnResponse(JsonConvert.SerializeObject(new { error = bodyError }), code: HttpStatusCode.BadRequest);
+                        return;
+                    }
+                    if (!KliveAgentBody.TryReadString(body, "requestId", out string? requestId, out string? readError)) { await req.ReturnResponse(JsonConvert.SerializeObject(new { error = readError }), code: HttpStatusCode.BadRequest); return; }
                     if (string.IsNullOrWhiteSpace(requestId))
                     {
                         await req.ReturnResponse(
@@ -402,7 +412,7 @@ namespace Omnipotent.Services.KliveAgent
                 catch (Exception ex)
                 {
                     await req.ReturnResponse(
-                        JsonConvert.SerializeObject(new ErrorInformation(ex)),
+                        JsonConvert.SerializeObject(new { error = ex.Message }),
                         code: HttpStatusCode.InternalServerError);
                 }
             }, HttpMethod.Post, KliveAgentPerms.ChatUse);
@@ -413,9 +423,14 @@ namespace Omnipotent.Services.KliveAgent
             {
                 try
                 {
-                    var body = JsonConvert.DeserializeObject<dynamic>(req.userMessageContent);
-                    string approvalId = body?.approvalId;
-                    bool approved = body?.approved ?? false;
+                    Newtonsoft.Json.Linq.JObject? body = KliveAgentBody.TryParseBody(req.userMessageContent, out string? bodyError);
+                    if (bodyError != null)
+                    {
+                        await req.ReturnResponse(JsonConvert.SerializeObject(new { error = bodyError }), code: HttpStatusCode.BadRequest);
+                        return;
+                    }
+                    if (!KliveAgentBody.TryReadString(body, "approvalId", out string? approvalId, out string? readError)) { await req.ReturnResponse(JsonConvert.SerializeObject(new { error = readError }), code: HttpStatusCode.BadRequest); return; }
+                    if (!KliveAgentBody.TryReadBool(body, "approved", out bool approved, out readError)) { await req.ReturnResponse(JsonConvert.SerializeObject(new { error = readError }), code: HttpStatusCode.BadRequest); return; }
                     if (string.IsNullOrWhiteSpace(approvalId))
                     {
                         await req.ReturnResponse(
@@ -430,7 +445,7 @@ namespace Omnipotent.Services.KliveAgent
                 catch (Exception ex)
                 {
                     await req.ReturnResponse(
-                        JsonConvert.SerializeObject(new ErrorInformation(ex)),
+                        JsonConvert.SerializeObject(new { error = ex.Message }),
                         code: HttpStatusCode.InternalServerError);
                 }
             }, HttpMethod.Post, KliveAgentPerms.ChatUse);
@@ -441,9 +456,15 @@ namespace Omnipotent.Services.KliveAgent
             {
                 try
                 {
-                    var body = JsonConvert.DeserializeObject<dynamic>(req.userMessageContent);
-                    string approvalId = body?.approvalId;
-                    string outcome = body?.outcome ?? "done";
+                    Newtonsoft.Json.Linq.JObject? body = KliveAgentBody.TryParseBody(req.userMessageContent, out string? bodyError);
+                    if (bodyError != null)
+                    {
+                        await req.ReturnResponse(JsonConvert.SerializeObject(new { error = bodyError }), code: HttpStatusCode.BadRequest);
+                        return;
+                    }
+                    if (!KliveAgentBody.TryReadString(body, "approvalId", out string? approvalId, out string? readError)) { await req.ReturnResponse(JsonConvert.SerializeObject(new { error = readError }), code: HttpStatusCode.BadRequest); return; }
+                    if (!KliveAgentBody.TryReadString(body, "outcome", out string? outcome, out readError)) { await req.ReturnResponse(JsonConvert.SerializeObject(new { error = readError }), code: HttpStatusCode.BadRequest); return; }
+                    if (outcome == null) outcome = "done";
                     if (string.IsNullOrWhiteSpace(approvalId))
                     {
                         await req.ReturnResponse(
@@ -459,7 +480,7 @@ namespace Omnipotent.Services.KliveAgent
                 catch (Exception ex)
                 {
                     await req.ReturnResponse(
-                        JsonConvert.SerializeObject(new ErrorInformation(ex)),
+                        JsonConvert.SerializeObject(new { error = ex.Message }),
                         code: HttpStatusCode.InternalServerError);
                 }
             }, HttpMethod.Post, KliveAgentPerms.ChatUse);
@@ -1221,6 +1242,63 @@ namespace Omnipotent.Services.KliveAgent
             }
 
             return Math.Clamp(parsed, 1, 50);
+        }
+
+
+        /// <summary>Pure static readers for the KliveAgent chat bodies. Before this, the four chat
+        /// handlers deserialised into dynamic and cast each field (body?.requestId, body?.approved),
+        /// so a field of the wrong JSON type threw a Newtonsoft conversion error into the handler's
+        /// catch-all and answered HTTP 500. These keep every success path identical: an ABSENT or
+        /// JSON-null field leaves the caller's old default in place, a correctly typed field reads
+        /// exactly as before, and anything else returns false with a message naming the field so the
+        /// route answers 400.</summary>
+        public static class KliveAgentBody
+        {
+            internal static bool TryReadString(Newtonsoft.Json.Linq.JObject? body, string field, out string? value, out string? error)
+            {
+                value = null;
+                error = null;
+                if (body == null) return true;
+                Newtonsoft.Json.Linq.JToken? token = body[field];
+                if (token == null || token.Type == Newtonsoft.Json.Linq.JTokenType.Null) return true;
+                if (token.Type != Newtonsoft.Json.Linq.JTokenType.String)
+                {
+                    error = "Field '" + field + "' must be a string.";
+                    return false;
+                }
+                value = (string?)token;
+                return true;
+            }
+
+            internal static bool TryReadBool(Newtonsoft.Json.Linq.JObject? body, string field, out bool value, out string? error)
+            {
+                value = false;
+                error = null;
+                if (body == null) return true;
+                Newtonsoft.Json.Linq.JToken? token = body[field];
+                if (token == null || token.Type == Newtonsoft.Json.Linq.JTokenType.Null) return true;
+                if (token.Type != Newtonsoft.Json.Linq.JTokenType.Boolean)
+                {
+                    error = "Field '" + field + "' must be true or false.";
+                    return false;
+                }
+                value = (bool)token;
+                return true;
+            }
+
+            internal static Newtonsoft.Json.Linq.JObject? TryParseBody(string? raw, out string? error)
+            {
+                error = null;
+                if (string.IsNullOrWhiteSpace(raw)) return null;
+                try
+                {
+                    Newtonsoft.Json.Linq.JToken token = Newtonsoft.Json.Linq.JToken.Parse(raw);
+                    if (token.Type == Newtonsoft.Json.Linq.JTokenType.Object) return (Newtonsoft.Json.Linq.JObject)token;
+                }
+                catch { }
+                error = "The request body must be a JSON object.";
+                return null;
+            }
         }
 
         // Outcome of the last /kliveagent/reindex, shown on /kliveagent/status as "reindex" (null until one runs).
