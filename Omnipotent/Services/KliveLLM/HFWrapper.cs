@@ -202,6 +202,11 @@ namespace Omnipotent.Services.KliveLLM
             // envelope used on the continuation request.
             [JsonIgnore]
             internal string GemmaAuthoredName { get; set; }
+
+            // Set on a call whose arguments were not a JSON object and could not be read as one: what was
+            // wrong, for the tool result. Such a call must not run. The history holds a placeholder instead.
+            [JsonIgnore]
+            public string? ArgumentsProblem { get; set; }
         }
 
         public class HFFunctionCall

@@ -1476,6 +1476,9 @@ namespace Omnipotent.Services.KliveAgent
         /// arguments text if it isn't the expected {"code": "..."} shape (some models send bare code).</summary>
         private static string ExtractCodeFromToolCall(HFWrapper.HFToolCall toolCall)
         {
+            // Half a script is never run: it fails at once with what was wrong with the call.
+            if (toolCall?.ArgumentsProblem is { } problem)
+                return "throw new Error(" + System.Text.Json.JsonSerializer.Serialize("This script did not run: " + problem) + ");";
             var args = toolCall?.function?.arguments;
             if (string.IsNullOrWhiteSpace(args)) return string.Empty;
             try

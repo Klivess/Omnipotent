@@ -80,6 +80,11 @@ public static class StewardToolContract
         };
     }
 
+    /// <summary>The tool result for a call whose arguments KliveLLM could not read as one JSON object, or null.
+    /// Such a call never runs, also when the part that did arrive would pass for a whole one.</summary>
+    internal static string? UnreadableArguments(HFWrapper.HFToolCall call) => call.ArgumentsProblem == null ? null
+        : new StewardToolContractError(InvalidJson, "$", "This call did not run: " + call.ArgumentsProblem).ToToolResult();
+
     private static readonly IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> LegacyAliases =
         new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal)
         {

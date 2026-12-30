@@ -3187,6 +3187,13 @@ namespace Omnipotent.Services.Demiurge
             catch { return null; }
         }
 
+        /// <summary>Ends an agent's LLM conversation, so its next wake opens a new one from the durable state.</summary>
+        internal async Task DropConversationAsync(string sessionID)
+        {
+            try { (await GetKliveLLM())?.ResetSession(sessionID); }
+            catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: could not end the conversation {sessionID}"); }
+        }
+
         private async Task<CommanderToolResult> DispatchComputerToolAsync(
             Steward steward, string actingAgentID, string toolName, string argsJson, CancellationToken ct,
             string? approvedSummary = null)

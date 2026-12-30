@@ -1986,7 +1986,7 @@ namespace Omnipotent.Services.KliveLLM
                     }
                 }
                 using var laneGate = await EnterLaneGateAsync(who, plan.Decision.MaxParallel, call.Trace, cancellationToken);
-                response = await SendRemoteToolRequestAsync(snapshot, tools, maxTokensOverride,
+                Task<HFWrapper.HFLLMInferenceResponse> SendAsync() => SendRemoteToolRequestAsync(snapshot, tools, maxTokensOverride,
                     cacheSessionId: sessionId, previousCacheMessageCount: previousCacheMessageCount, modelOverride: modelOverride,
                     cancellationToken: cancellationToken, onToken: onToken,
                     thinkingOverride: thinkingOverride, onToolCallComplete: onToolCallComplete,
@@ -2003,6 +2003,31 @@ namespace Omnipotent.Services.KliveLLM
                     plan: plan,
                     lane: who,
                     streamLongAnswer: streamLongAnswer);
+                try { response = await SendAsync(); }
+                // A request refused over its own history is refused again however long the caller waits. Put the
+                // history right and ask once more; a history with nothing wrong in it is not what was refused.
+                catch (RemoteLLMException ex) when (ex.Kind is RemoteLLMFailureKind.InvalidRequest
+                    or RemoteLLMFailureKind.ProviderUnavailable or RemoteLLMFailureKind.Unknown)
+                {
+                    string? healed;
+                    lock (sessions)
+                    {
+                        healed = ToolCallArguments.HealHistory(session.structuredMessages);
+                        if (healed != null)
+                        {
+                            snapshot = new List<HFWrapper.HFMessage>(session.structuredMessages);
+                            session.cacheEpochID = cacheEpochID = Guid.NewGuid().ToString("N");
+                            session.cacheEpochTurnIndex = 0;
+                            cacheEpochTurnIndex = 1;
+                            previousCacheMessageCount = 0;
+                            call.Trace.CacheEpoch = cacheEpochID;
+                            call.Trace.CacheEpochTurn = 1;
+                        }
+                    }
+                    if (healed == null) throw;
+                    try { await ServiceLog($"{who}: the provider refused this conversation's history ({ex.Kind}). Put right and sent again: {healed}."); } catch { }
+                    response = await SendAsync();
+                }
             }
             catch (Exception ex)
             {
@@ -2054,7 +2079,11 @@ namespace Omnipotent.Services.KliveLLM
             }
 
             var content = normalized.Content;
-            var toolCalls = normalized.ToolCalls;
+            // What is stored goes back to the provider with every later request, so it holds only calls with
+            // arguments that are a JSON object. The caller is told about a call it must not run.
+            var (storedCalls, toolCalls, callNotes) = ToolCallArguments.Settle(normalized.ToolCalls, response.choices[0].finish_reason);
+            if (callNotes.Count > 0)
+                try { await ServiceLog($"{who}: tool-call arguments that were not valid JSON from {response.model}: {string.Join("; ", callNotes)}"); } catch { }
             if (normalized.Adapted && onToolCallComplete != null && toolCalls != null)
                 foreach (var toolCall in toolCalls)
                     try { onToolCallComplete(toolCall); } catch { }
@@ -2066,7 +2095,7 @@ namespace Omnipotent.Services.KliveLLM
                 {
                     role = "assistant",
                     content = content, // "" not null — strict providers reject null content
-                    tool_calls = toolCalls,
+                    tool_calls = storedCalls,
                     GemmaTextualToolTurn = normalized.Adapted,
                     // Anthropic's own blocks, replayed as they came (thinking signatures included).
                     AnthropicBlocks = normalized.Adapted ? null : msg?.AnthropicBlocks,
