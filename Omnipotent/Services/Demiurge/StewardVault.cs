@@ -45,6 +45,9 @@ namespace Omnipotent.Services.Demiurge
         {
             public string Name { get; set; } = "";
             public string CipherB64 { get; set; } = ""; // nonce | tag | ciphertext
+            /// <summary>The site whose API it may be sent to; null until it is sent for the first time.</summary>
+            [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+            public string? Site { get; set; }
         }
 
         private sealed class VaultFile
@@ -176,14 +179,15 @@ namespace Omnipotent.Services.Demiurge
 
         // ── public API (mirrors EncryptedMemoryStore's contract, Steward-scoped) ──
 
-        public void Save(string stewardID, string name, string value)
+        /// <param name="site">The site its API calls go to. Without one it belongs to the first it is sent to.</param>
+        public void Save(string stewardID, string name, string value, string? site = null)
         {
             if (string.IsNullOrWhiteSpace(name)) throw new ArgumentException("Vault entry name is required.", nameof(name));
             lock (LockFor(stewardID))
             {
                 var file = LoadLocked(stewardID, forWrite: true);
                 file.Entries.RemoveAll(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase));
-                file.Entries.Add(new VaultEntry { Name = name, CipherB64 = Encrypt(stewardID, value ?? "") });
+                file.Entries.Add(new VaultEntry { Name = name, CipherB64 = Encrypt(stewardID, value ?? ""), Site = site });
                 SaveLocked(stewardID, file);
             }
         }
@@ -197,6 +201,35 @@ namespace Omnipotent.Services.Demiurge
                 var entry = file.Entries.FirstOrDefault(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase));
                 return entry == null ? null : Decrypt(stewardID, entry.CipherB64);
             }
+        }
+
+        /// <summary>The site a secret belongs to, or null.</summary>
+        public string? SiteOf(string stewardID, string name)
+        {
+            lock (LockFor(stewardID))
+                return LoadLocked(stewardID).Entries.FirstOrDefault(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase))?.Site;
+        }
+
+        /// <summary>Ties a secret that belongs to no site yet to this one. Returns the site it belongs to now, which is
+        /// another when a call at the same moment was first.</summary>
+        public string? Bind(string stewardID, string name, string site)
+        {
+            lock (LockFor(stewardID))
+            {
+                var entry = LoadLocked(stewardID).Entries.FirstOrDefault(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase));
+                if (entry == null || !string.IsNullOrEmpty(entry.Site)) return entry?.Site;
+                var file = LoadLocked(stewardID, forWrite: true);
+                file.Entries.First(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase)).Site = site;
+                SaveLocked(stewardID, file);
+                return site;
+            }
+        }
+
+        /// <summary>What there is, with the site each belongs to.</summary>
+        public List<(string Name, string? Site)> List(string stewardID)
+        {
+            lock (LockFor(stewardID))
+                return LoadLocked(stewardID).Entries.Select(e => (e.Name, e.Site)).OrderBy(e => e.Name, StringComparer.OrdinalIgnoreCase).ToList();
         }
 
         public List<string> ListNames(string stewardID)

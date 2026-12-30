@@ -70,9 +70,9 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>Attaches files (as shown to the agent, and on disk) to the Steward's Discord channel. Returns for each
         /// the reason it was not attached, or null.</summary>
         public Func<IReadOnlyList<(string Shown, string OnDisk)>, Task<IReadOnlyList<string?>>>? SendFilesToKlivesAsync { get; set; }
-        /// <summary>Holds money for an API call that costs some (amount, host, what for): why not, or how to settle it once the
-        /// outcome is known (true it happened, false it did not, null nobody can tell), which returns what to tell the agent.</summary>
-        public Func<double, string, string, (string? Refusal, Func<bool?, string?>? Settle)>? HoldMoney { get; set; }
+        /// <summary>Holds money for an API call that costs some (amount, host, which order, what for): why not, or how to settle it
+        /// once the outcome is known (true it happened, false it did not, null nobody can tell), which returns what to tell the agent.</summary>
+        public Func<double, string, string, string, (string? Refusal, Func<bool?, string?>? Settle)>? HoldMoney { get; set; }
         /// <summary>A key went to a host nothing but the agent's word ties it to.</summary>
         internal Action<StewardSensitiveInputPolicy.SecretUse, string>? KeySent { get; set; }
         /// <summary>Klives' browser-first rule: writes over HTTP only to an official API with an own key.</summary>
@@ -271,8 +271,10 @@ namespace Omnipotent.Services.Demiurge
                 var (text, cut) = await ReadBoundedTextAsync(resp.Content, HttpResponseMaxBytes, budget, deadline.Token, ct);
                 string? note = null;
                 if (readAnswer != null) (text, note) = readAnswer((int)resp.StatusCode, resp.Headers, text);
-                var shown = fit != null ? await fit(text)
-                    : new FittedOutput(DemiurgeContextBudget.TruncateToTokens(text, DemiurgeContextBudget.ToolResultBudget), null);
+                FittedOutput? shown = null;
+                try { if (fit != null) shown = await fit(text); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // it cannot be kept whole, which is no failure of the request
+                shown ??= new FittedOutput(DemiurgeContextBudget.TruncateToTokens(text, DemiurgeContextBudget.ToolResultBudget), null);
                 return new CommanderToolResult($"HTTP {(int)resp.StatusCode} {resp.StatusCode}{cut}\n" + (note == null ? "" : note + "\n") +
                     FenceUntrusted("http response", shown.Text) + (shown.Note == null ? "" : "\n" + shown.Note))
                 { Succeeded = resp.IsSuccessStatusCode };
@@ -296,6 +298,11 @@ namespace Omnipotent.Services.Demiurge
             catch (Exception) when (deadline.IsCancellationRequested && !ct.IsCancellationRequested)
             {
                 cut = $" [body cut: it had not ended after {budget.TotalSeconds:0} seconds; {total} bytes were read]";
+            }
+            // The status has arrived, and with it the outcome: a connection that breaks now does not take that back.
+            catch (Exception ex) when (ex is IOException or HttpRequestException)
+            {
+                cut = $" [body cut: the connection broke after {total} bytes]";
             }
             Encoding encoding = Encoding.UTF8;
             try
@@ -538,7 +545,7 @@ namespace Omnipotent.Services.Demiurge
                 {
                     string message = ((string?)a["message"] ?? "").Trim();
                     if (message.Length == 0) return FailedResult("Provide 'message' — what Klives should read.");
-                    var (files, filesError) = FilesToSend(a["files"]);
+                    var (files, tooMany, filesError) = FilesToSend(a["files"]);
                     if (filesError != null) return FailedResult(filesError + " Nothing was sent.");
                     eventLog.Append(Evt(StewardEventTypes.CommanderMessage, "commander", message
                         + (files.Count == 0 ? "" : "\n\n📎 " + string.Join(", ", files.Select(x => x.Shown)))));
@@ -547,7 +554,7 @@ namespace Omnipotent.Services.Demiurge
                         try { await ReplyToKlivesAsync(message); }
                         catch { /* the event log already carries it to the website */ }
                     }
-                    string sent = await SendFilesAsync(files);
+                    string sent = await SendFilesAsync(files, tooMany);
                     return new CommanderToolResult(
                         "Delivered to Klives (Steward chat + Discord). " + sent + "Your wake is still running — continue working now; " +
                         "only stop if you are genuinely blocked on his answer.");
@@ -1380,14 +1387,18 @@ namespace Omnipotent.Services.Demiurge
                     string name = (string?)a["name"] ?? "";
                     string value = (string?)a["value"] ?? "";
                     if (string.IsNullOrWhiteSpace(name)) return new CommanderToolResult("Provide a name.");
-                    vault.Save(steward.StewardID, name, value);
-                    return new CommanderToolResult($"Saved secret '{name}'. Reference it as {{{name}}} in typed text; its value is never shown to you again.");
+                    string? site = null;
+                    if (((string?)a["site"] ?? "").Trim() is { Length: > 0 } stated && (site = StewardApiRequest.SiteNamed(stated)) == null)
+                        return FailedResult("'site' has to be the domain of the service, such as printful.com. Nothing was saved.");
+                    vault.Save(steward.StewardID, name, value, site);
+                    return new CommanderToolResult($"Saved secret '{name}'. Reference it as {{{name}}} in typed text or in http_request; its value is never shown to you again. "
+                        + (site == null ? "In http_request it belongs to the first site it is sent to and goes to no other." : $"http_request sends it to {site} only."));
                 }
 
                 case "vault_list":
                 {
-                    var names = vault.ListNames(steward.StewardID);
-                    return new CommanderToolResult(names.Count == 0 ? "Vault is empty." : "Vault secrets: " + string.Join(", ", names));
+                    var stored = vault.List(steward.StewardID);
+                    return new CommanderToolResult(stored.Count == 0 ? "Vault is empty." : "Vault secrets: " + string.Join(", ", stored.Select(s => s.Name + (s.Site == null ? "" : $" (for {s.Site})"))));
                 }
 
                 case "request_human":

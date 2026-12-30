@@ -2835,7 +2835,7 @@ namespace Omnipotent.Services.Demiurge
                 ReplyToKlivesAsync = DiscordManager == null ? null
                     : message => DiscordManager.PostCommanderReplyAsync(steward, message),
                 SendFilesToKlivesAsync = DiscordManager == null ? null : files => DiscordManager.PostFilesAsync(steward, files),
-                HoldMoney = (usd, host, what) => HoldMoneyForApi(steward, actingAgentID, usd, host, what),
+                HoldMoney = (usd, host, order, what) => HoldMoneyForApi(steward, actingAgentID, usd, host, order, what),
                 KeySent = (use, host) => NoteSecretTyped(steward, actingAgentID, use, host, null, "sent"),
                 WritesNeedOwnKey = Settings.Get(steward.StewardID).DesktopFirstWebsiteInteraction,
                 HookStore = Hooks,
@@ -2972,32 +2972,34 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>
         /// Room in the money budget for an API call that costs something, held while the call is on its way. Afterwards it is
         /// charged like a purchase made on a page: once, under an ID the Commander can correct it by, and recognised when an
-        /// agent records it as well. Nobody is asked; what does not fit the budget is not sent.
+        /// agent records it as well. Nobody is asked; what does not fit the budget is not sent. Asking again for the very same
+        /// thing after nobody could tell whether the first call was carried out is the same order; any other call is another.
         /// </summary>
-        private (string? Refusal, Func<bool?, string?>? Settle) HoldMoneyForApi(Steward steward, string agentID, double usd, string host, string what)
+        private (string? Refusal, Func<bool?, string?>? Settle) HoldMoneyForApi(Steward steward, string agentID, double usd, string host, string order, string what)
         {
             string id = steward.StewardID;
             bool commander = string.Equals(agentID, "commander", StringComparison.OrdinalIgnoreCase);
             double Limit() => Store.GetSteward(id)?.MoneyBudgetUsd ?? 0;
-            bool held = PurchaseLedger.TryReserve(id, usd, () => Limit() - Budget.GetSpend(id).MoneySpendUsd, out double available);
-            if (!held && !PurchaseLedger.TakeApproval(id, agentID, usd, false, DateTime.UtcNow))
-                return ($"MONEY_BUDGET: nothing was sent. It would spend ${usd:0.00}, but only ${available:0.00} of the ${Limit():0.00} money budget is left. "
+            var press = new StewardPurchaseLedger.Press(agentID, host, "") { Order = order };
+            double held = 0;
+            if (PurchaseLedger.TryReserve(id, press, usd, () => Limit() - Budget.GetSpend(id).MoneySpendUsd, DateTime.UtcNow, out double due, out double available)) held = due;
+            else if (!PurchaseLedger.TakeApproval(id, agentID, usd, false, DateTime.UtcNow))
+                return ($"MONEY_BUDGET: nothing was sent. It would spend ${due:0.00}, but only ${available:0.00} of the ${Limit():0.00} money budget is left. "
                     + "Choose something the budget covers, or go on with work that needs no spending; "
                     + (commander ? "request_budget_increase kind=money is there if this is essential." : "tell the commander with send_agent_message if this is essential."), null);
-            return (null, happened =>
+            return (null, happened => PurchaseLedger.Settle(id, held, () =>
             {
-                if (held) PurchaseLedger.Release(id, usd);
                 if (happened == false) return null;
                 string description = "API call " + what;
                 // An order nobody can confirm stays open, so sending it again is not charged a second time.
-                var (charged, entry) = PurchaseLedger.Book(id, new StewardPurchaseLedger.Press(agentID, host, ""), usd, false, happened == true,
+                var (charged, entry) = PurchaseLedger.Book(id, press, usd, false, happened == true,
                     description, DateTime.UtcNow, due => SpendMade(id, due, description), null, null);
                 double spent = Budget.GetSpend(id).MoneySpendUsd;
                 return (charged <= 0 ? $"MONEY: this ${usd:0.00} is already on the money budget (purchase {entry.ID}); it was not charged again."
                         : $"MONEY: ${charged:0.00} was charged to the money budget (${spent:0.00} of ${Limit():0.00} used), so record_money_spend is not needed for it.")
                     + $" If it cost less{(happened == null ? " or did not go through" : "")}, {(commander ? "correct it once" : "the commander can correct it once")}: "
                     + $"record_money_spend with purchase={entry.ID} and the exact amount.";
-            });
+            }));
         }
 
         /// <summary>Puts money that is already spent on the budget. Over the budget it is recorded all the same, and

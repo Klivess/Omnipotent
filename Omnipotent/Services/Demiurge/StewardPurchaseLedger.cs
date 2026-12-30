@@ -30,6 +30,9 @@ namespace Omnipotent.Services.Demiurge
             /// <summary>IDs of earlier tries at this order that were given to an agent.</summary>
             public List<string> FormerIDs { get; set; } = new();
             public string AgentID { get; set; } = "";
+            /// <summary>For an API call: what was asked for, at what price (see <see cref="StewardApiRequest.Order"/>).</summary>
+            [JsonProperty(NullValueHandling = NullValueHandling.Ignore)]
+            public string? Order { get; set; }
             /// <summary>Hosts its order was pressed on, first the one it began on; empty for a bare
             /// record_money_spend. A shop that pays on a hosted page gives an order two.</summary>
             public List<string> Sites { get; set; } = new();
@@ -82,6 +85,9 @@ namespace Omnipotent.Services.Demiurge
         {
             /// <summary>What was written down when it was sent.</summary>
             public PendingPress? Pending { get; init; }
+            /// <summary>For an API call: what it asks for. Two such calls are the same order only when this is the same;
+            /// nothing a page shows can tell them apart, or join them to a press.</summary>
+            public string? Order { get; init; }
         }
 
         /// <summary>A press of an order button that was sent and is not settled yet. It is no part of any order
@@ -169,6 +175,28 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
+        /// <summary>The same for a whole order: holds only what the budget does not have for it yet, so trying again after an
+        /// unknown outcome needs no second room.</summary>
+        public bool TryReserve(string stewardID, Press press, double usd, Func<double> remaining, DateTime nowUtc, out double due, out double available)
+        {
+            lock (gate)
+            {
+                due = Outstanding(stewardID, press, usd, false, nowUtc);
+                return TryReserve(stewardID, due, remaining, out available);
+            }
+        }
+
+        /// <summary>Lets go of what was held once <paramref name="book"/> has put it on the budget. Nobody can reserve in
+        /// between, when it would be neither held nor spent.</summary>
+        public T Settle<T>(string stewardID, double held, Func<T> book)
+        {
+            lock (gate)
+            {
+                try { return book(); }
+                finally { Release(stewardID, held); }
+            }
+        }
+
         public void Release(string stewardID, double usd)
         {
             lock (gate) reserved[stewardID] = Math.Max(0, reserved.GetValueOrDefault(stewardID) - usd);
@@ -204,14 +232,15 @@ namespace Omnipotent.Services.Demiurge
         private static (Entry? Entry, double Due, Entry? Pressed) Match(Document document, Press press, double usd, bool approximate, DateTime now, Entry? known = null)
         {
             bool Holds(Entry e) => e.ChargedUsd > 0 && SameAmount(e.ChargedUsd, usd, approximate || e.Approximate);
-            bool Open(Entry e) => e.Pressed && !e.Aside && !e.Confirmed && now - e.AtUtc <= SameOrderWindow && SameAgent(e, press.AgentID);
+            bool Open(Entry e) => e.Pressed && !e.Aside && !e.Confirmed && e.Order == press.Order && now - e.AtUtc <= SameOrderWindow && SameAgent(e, press.AgentID);
             bool provider = IsPaymentProvider(press.Site);
             bool OnItsSite(Entry e) => e.Sites.Contains(press.Site)
                 && (!provider || e.Tabs.TryGetValue(press.TabID, out bool wentElsewhere) && !wentElsewhere
                     || usd > 0 && SameAmount(e.Usd, usd, approximate || e.Approximate));
             var pressed = known
-                ?? document.Entries.LastOrDefault(e => Open(e) && Continues(e, press, usd, approximate))
-                ?? document.Entries.LastOrDefault(e => Open(e) && OnItsSite(e));
+                ?? (press.Order != null ? document.Entries.LastOrDefault(Open)
+                    : document.Entries.LastOrDefault(e => Open(e) && Continues(e, press, usd, approximate))
+                        ?? document.Entries.LastOrDefault(e => Open(e) && OnItsSite(e)));
             if (pressed != null && Holds(pressed)) return (pressed, 0, pressed);
             var recorded = document.Entries.LastOrDefault(e => !e.Pressed && now - e.AtUtc <= RecordedAheadWindow && Holds(e)
                 && (pressed == null || !IsNotFor(e, pressed)));
@@ -300,6 +329,7 @@ namespace Omnipotent.Services.Demiurge
             // In the same save as what the press came to, so that a stop right after it is not a second order.
             if (press.Pending != null) document.Pending.Remove(press.Pending);
             entry.AgentID = press.AgentID;
+            entry.Order = press.Order;
             if (!entry.Sites.Contains(press.Site)) entry.Sites.Add(press.Site);
             if (press.TabID.Length == 0) return;
             entry.Tabs[press.TabID] = false;
@@ -324,7 +354,8 @@ namespace Omnipotent.Services.Demiurge
         {
             static bool BeganOn(Entry order, Entry other) =>
                 order.Sites.Count > 0 && !IsPaymentProvider(order.Sites[0]) && other.Sites.Contains(order.Sites[0]);
-            foreach (var other in document.Entries.Where(e => e != kept && e.Pressed && e.ChargedUsd <= 0 && !e.Unpriced && !e.Aside && SameAgent(e, kept.AgentID)
+            if (kept.Order != null) return;
+            foreach (var other in document.Entries.Where(e => e != kept && e.Pressed && e.ChargedUsd <= 0 && !e.Unpriced && !e.Aside && e.Order == null && SameAgent(e, kept.AgentID)
                 && (e.Tabs.Any(t => !t.Value && kept.Tabs.TryGetValue(t.Key, out bool wentElsewhere) && !wentElsewhere)
                     || BeganOn(e, kept) || BeganOn(kept, e))).ToList())
                 Join(document, kept, other);
