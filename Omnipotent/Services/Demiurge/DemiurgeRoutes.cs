@@ -61,6 +61,94 @@ namespace Omnipotent.Services.Demiurge
             catch { return null; }
         }
 
+        /// <summary>Reads one string field of a Demiurge memory/message body into <paramref name="value"/>.
+        /// Absent or null takes <paramref name="fallback"/> (what the old <c>(string?)body["x"] ?? ""</c> did).
+        /// A token of any OTHER JSON type is REJECTED naming the field: a JSON boolean must not be
+        /// silently coerced to the string "True", and an object/array/number must not throw into the
+        /// 500 catch-all. No trimming here. Returns true without touching anything for a null body.</summary>
+        internal static bool MemoryText(Newtonsoft.Json.Linq.JObject? body, string field, string fallback, out string value, out string? error)
+        {
+            value = fallback;
+            error = null;
+            if (body == null) return true;
+            var token = body[field];
+            if (token == null || token.Type == Newtonsoft.Json.Linq.JTokenType.Null) return true;
+            if (token.Type != Newtonsoft.Json.Linq.JTokenType.String)
+            {
+                error = "'" + field + "' must be a string.";
+                return false;
+            }
+            value = token.Value<string>() ?? "";
+            return true;
+        }
+
+        /// <summary>Reads one boolean field. Absent or null keeps <paramref name="fallback"/>; a boolean
+        /// token, or the string "true"/"false" (which <c>(bool?)</c> also accepted), is read; anything
+        /// else is rejected naming the field instead of throwing a Boolean FormatException.</summary>
+        internal static bool MemoryFlag(Newtonsoft.Json.Linq.JObject? body, string field, bool fallback, out bool value, out string? error)
+        {
+            value = fallback;
+            error = null;
+            if (body == null) return true;
+            var token = body[field];
+            if (token == null || token.Type == Newtonsoft.Json.Linq.JTokenType.Null) return true;
+            if (token.Type == Newtonsoft.Json.Linq.JTokenType.Boolean)
+            {
+                value = token.Value<bool>();
+                return true;
+            }
+            if (token.Type == Newtonsoft.Json.Linq.JTokenType.String &&
+                bool.TryParse(token.ToString(), out bool parsed))
+            {
+                value = parsed;
+                return true;
+            }
+            error = "'" + field + "' must be true or false.";
+            return false;
+        }
+
+        /// <summary>Reads one whole-number field into <paramref name="value"/>, truncating a float the way
+        /// <c>(int?)</c> did. Absent or null keeps <paramref name="fallback"/> ("100" for priority); a wrong
+        /// JSON type, a non-numeric string, or anything outside Int32 is rejected naming the field.</summary>
+        internal static bool MemoryInt32(Newtonsoft.Json.Linq.JObject? body, string field, int fallback, out int value, out string? error)
+        {
+            value = fallback;
+            error = null;
+            if (body == null) return true;
+            var token = body[field];
+            if (token == null || token.Type == Newtonsoft.Json.Linq.JTokenType.Null) return true;
+            double number;
+            try
+            {
+                if (token.Type == Newtonsoft.Json.Linq.JTokenType.Integer || token.Type == Newtonsoft.Json.Linq.JTokenType.Float)
+                {
+                    number = token.Value<double>();
+                }
+                else if (token.Type == Newtonsoft.Json.Linq.JTokenType.String &&
+                         double.TryParse(token.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsed))
+                {
+                    number = parsed;
+                }
+                else
+                {
+                    error = "'" + field + "' must be a whole number.";
+                    return false;
+                }
+            }
+            catch
+            {
+                error = "'" + field + "' must be a whole number.";
+                return false;
+            }
+            if (double.IsNaN(number) || double.IsInfinity(number) || number < int.MinValue || number > int.MaxValue)
+            {
+                error = "'" + field + "' must be a whole number.";
+                return false;
+            }
+            value = (int)number;
+            return true;
+        }
+
         public DemiurgeRoutes(Demiurge parent)
         {
             this.parent = parent;
@@ -1778,15 +1866,28 @@ namespace Omnipotent.Services.Demiurge
                 try
                 {
                     if (!RequireSteward(req, out var steward)) return;
-                    var body = JObject.Parse(req.userMessageContent ?? "{}");
-                    string text = ((string?)body["text"] ?? "").Trim();
+                    var body = ParseBody(req);
+                    string? badField = null;
+                    if (!MemoryText(body, "text", "", out string rawText, out badField))
+                    {
+                        await req.ReturnResponse(badField ?? "the request body has a field of the wrong type", code: HttpStatusCode.BadRequest);
+                        return;
+                    }
+                    string text = rawText.Trim();
                     if (text.Length == 0)
                     {
                         await req.ReturnResponse("text required", code: HttpStatusCode.BadRequest);
                         return;
                     }
-                    string? key = ((string?)body["key"])?.Trim();
-                    int priority = Math.Clamp((int?)body["priority"] ?? 100, -1000, 1000);
+                    if (!MemoryText(body, "key", "", out string rawKey, out badField) ||
+                        !MemoryInt32(body, "priority", 100, out int rawPriority, out badField))
+                    {
+                        await req.ReturnResponse(badField ?? "the request body has a field of the wrong type", code: HttpStatusCode.BadRequest);
+                        return;
+                    }
+                    string? key = body == null || body["key"] == null || body["key"]!.Type == Newtonsoft.Json.Linq.JTokenType.Null
+                        ? null : rawKey.Trim();
+                    int priority = Math.Clamp(rawPriority, -1000, 1000);
                     var receipt = parent.MessageStewardWithReceipt(steward!.StewardID, text,
                         StewardDirectiveKind.Rule, remember: true, key: key, priority: priority);
                     await req.ReturnResponse(Json(new { ok = receipt.Accepted, receipt }));
@@ -1799,14 +1900,27 @@ namespace Omnipotent.Services.Demiurge
                 try
                 {
                     if (!RequireSteward(req, out var steward)) return;
-                    var body = JObject.Parse(req.userMessageContent ?? "{}");
-                    string directiveID = ((string?)body["directiveID"] ?? "").Trim();
+                    var body = ParseBody(req);
+                    string? badField = null;
+                    if (!MemoryText(body, "directiveID", "", out string rawDirectiveID, out badField))
+                    {
+                        await req.ReturnResponse(badField ?? "the request body has a field of the wrong type", code: HttpStatusCode.BadRequest);
+                        return;
+                    }
+                    string directiveID = rawDirectiveID.Trim();
                     if (directiveID.Length == 0)
                     {
                         await req.ReturnResponse("directiveID required", code: HttpStatusCode.BadRequest);
                         return;
                     }
-                    var revoked = parent.Directives.Revoke(steward!.StewardID, directiveID, (string?)body["reason"]);
+                    if (!MemoryText(body, "reason", "", out string rawReason, out badField))
+                    {
+                        await req.ReturnResponse(badField ?? "the request body has a field of the wrong type", code: HttpStatusCode.BadRequest);
+                        return;
+                    }
+                    string? reason = body == null || body["reason"] == null || body["reason"]!.Type == Newtonsoft.Json.Linq.JTokenType.Null
+                        ? null : rawReason;
+                    var revoked = parent.Directives.Revoke(steward!.StewardID, directiveID, reason);
                     if (revoked == null)
                     {
                         await req.ReturnResponse("unknown directiveID", code: HttpStatusCode.NotFound);
@@ -1830,18 +1944,31 @@ namespace Omnipotent.Services.Demiurge
                 try
                 {
                     if (!RequireSteward(req, out var steward)) return;
-                    var body = JObject.Parse(req.userMessageContent ?? "{}");
-                    string agentID = ((string?)body["agentID"] ?? "").Trim();
-                    string text = ((string?)body["text"] ?? "").Trim();
+                    var body = ParseBody(req);
+                    string? badField = null;
+                    if (!MemoryText(body, "agentID", "", out string rawAgentID, out badField) ||
+                        !MemoryText(body, "text", "", out string rawText, out badField))
+                    {
+                        await req.ReturnResponse(badField ?? "the request body has a field of the wrong type", code: HttpStatusCode.BadRequest);
+                        return;
+                    }
+                    string agentID = rawAgentID.Trim();
+                    string text = rawText.Trim();
                     if (agentID.Length == 0 || text.Length == 0)
                     {
                         await req.ReturnResponse("agentID and text required", code: HttpStatusCode.BadRequest);
                         return;
                     }
-                    var kind = ParseDirectiveKind((string?)body["kind"], StewardDirectiveKind.Task);
-                    int priority = Math.Clamp((int?)body["priority"] ?? 100, -1000, 1000);
+                    if (!MemoryText(body, "kind", "", out string rawKind, out badField) ||
+                        !MemoryInt32(body, "priority", 100, out int rawPriority, out badField))
+                    {
+                        await req.ReturnResponse(badField ?? "the request body has a field of the wrong type", code: HttpStatusCode.BadRequest);
+                        return;
+                    }
+                    var kind = ParseDirectiveKind(rawKind.Length == 0 ? null : rawKind, StewardDirectiveKind.Task);
+                    int priority = Math.Clamp(rawPriority, -1000, 1000);
                     var receipt = parent.MessageAgentWithReceipt(steward!.StewardID, agentID, text, kind,
-                        priority, ParseStringArray(body["expectedArtifactPaths"]));
+                        priority, ParseStringArray(body?["expectedArtifactPaths"]));
                     await req.ReturnResponse(Json(new { ok = receipt.Accepted, receipt }));
                 }
                 catch (Exception ex) { await Err(req, ex); }
@@ -1855,22 +1982,40 @@ namespace Omnipotent.Services.Demiurge
                 try
                 {
                     if (!RequireSteward(req, out var steward)) return;
-                    var body = JObject.Parse(req.userMessageContent ?? "{}");
-                    string text = ((string?)body["text"] ?? "").Trim();
+                    var body = ParseBody(req);
+                    string? badField = null;
+                    if (!MemoryText(body, "text", "", out string rawText, out badField))
+                    {
+                        await req.ReturnResponse(badField ?? "the request body has a field of the wrong type", code: HttpStatusCode.BadRequest);
+                        return;
+                    }
+                    string text = rawText.Trim();
                     if (string.IsNullOrWhiteSpace(text))
                     {
                         await req.ReturnResponse("text required", code: HttpStatusCode.BadRequest);
                         return;
                     }
-                    bool remember = (bool?)body["remember"] ?? false;
+                    if (!MemoryFlag(body, "remember", false, out bool remember, out badField))
+                    {
+                        await req.ReturnResponse(badField ?? "the request body has a field of the wrong type", code: HttpStatusCode.BadRequest);
+                        return;
+                    }
                     // Do not infer "one-off" from punctuation: “Can you send a PDF report?” is
                     // still a deliverable. Callers that truly want transient chat can set kind=steering.
                     var defaultKind = StewardDirectiveKind.Task;
-                    var kind = ParseDirectiveKind((string?)body["kind"], defaultKind);
-                    string? key = ((string?)body["key"])?.Trim();
-                    int priority = Math.Clamp((int?)body["priority"] ?? 100, -1000, 1000);
+                    if (!MemoryText(body, "kind", "", out string rawKind, out badField) ||
+                        !MemoryText(body, "key", "", out string rawKey, out badField) ||
+                        !MemoryInt32(body, "priority", 100, out int rawPriority, out badField))
+                    {
+                        await req.ReturnResponse(badField ?? "the request body has a field of the wrong type", code: HttpStatusCode.BadRequest);
+                        return;
+                    }
+                    var kind = ParseDirectiveKind(rawKind.Length == 0 ? null : rawKind, defaultKind);
+                    string? key = body == null || body["key"] == null || body["key"]!.Type == Newtonsoft.Json.Linq.JTokenType.Null
+                        ? null : rawKey.Trim();
+                    int priority = Math.Clamp(rawPriority, -1000, 1000);
                     string pid = steward!.StewardID;
-                    var expected = ParseStringArray(body["expectedArtifactPaths"]);
+                    var expected = ParseStringArray(body?["expectedArtifactPaths"]);
                     var trace = NewTrace("message");
                     var (done, receipt) = await RunLifecycleActionAsync(req, trace, () =>
                         SendMessage(trace, pid, "deliver-message", late =>
