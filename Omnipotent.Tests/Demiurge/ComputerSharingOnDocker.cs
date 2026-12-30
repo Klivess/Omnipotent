@@ -102,8 +102,14 @@ namespace Omnipotent.Tests.Demiurge
                 Say($"pages back after {stopping.Elapsed.TotalSeconds:0.0} s: {tabs}");
                 string starts = await Run(manager, steward, "a", "computer_terminal", new { command = "cat /agent-runtime/starts; cat /tmp/on-start.log" }, limit.Token);
                 Say("start-up script: " + starts);
-                string page = await Run(manager, steward, "a", "computer_browser_inspect", new { mode = "dom" }, limit.Token, mustWork: false);
-                Say("page: " + page);
+                // On a busy machine a tab is there well before its page. A page that lost its cookies writes new ones, with another time.
+                string page = "";
+                for (int i = 0; i < 40 && Cookies(page) == ""; i++)
+                {
+                    if (i > 0) await Task.Delay(1500, limit.Token);
+                    page = await Run(manager, steward, "a", "computer_browser_inspect", new { mode = "dom" }, limit.Token, mustWork: false);
+                }
+                Say($"page after {stopping.Elapsed.TotalSeconds:0.0} s: {page}");
                 Say($"cookies before: {before}; after: {Cookies(page)}");
                 Assert.Contains("visit=", before);
                 Assert.Equal(before, Cookies(page));
