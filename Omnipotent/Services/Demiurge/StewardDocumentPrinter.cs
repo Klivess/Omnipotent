@@ -69,18 +69,17 @@ internal static class StewardDocumentPrinter
         return $"<base href=\"{(slash < 0 ? "file:///project/" : UrlOf(volumePath[..slash]) + "/")}\">";
     }
 
-    private static readonly Regex Doctype = new(@"^\s*(?:(?:<!--.*?-->|<\?[^>]*>)\s*)*<!doctype[^>]*>", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex Doctype = new(@"^\s*(?:(?:<!--.*?-->|<\?[^>]*>)\s*)*(<!doctype[^>]*>)", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
 
-    /// <summary>An HTML file under the <see cref="Rules"/>, which have to stand before anything of its own; only its doctype
-    /// stays first, for without it in front the browser lays the page out as in the nineties.</summary>
+    /// <summary>An HTML file under the <see cref="Rules"/>, which have to stand before anything of its own. Only its doctype is
+    /// repeated in front of them, for without it there the browser lays the page out as in the nineties.</summary>
     private static string Guarded(string volumePath, string html, bool landscape)
     {
         // The rules do not stop a page from sending the browser on to another one, which would have none. That takes an attribute
         // of this name; written like this it is none, and reads the same wherever it is part of the text.
         html = Regex.Replace(html, "http-equiv", found => found.Value.Replace("-", "&#45;"), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-        string first = Doctype.Match(html).Value;
-        return first + Rules + (Regex.IsMatch(html, @"<base\b", RegexOptions.IgnoreCase) ? "" : Base(volumePath))
-            + (landscape ? "<style>@page { size: A4 landscape; }</style>" : "") + html[first.Length..];
+                return Doctype.Match(html).Groups[1].Value + Rules + (Regex.IsMatch(html, @"<base\b", RegexOptions.IgnoreCase) ? "" : Base(volumePath))
+            + (landscape ? "<style>@page { size: A4 landscape; }</style>" : "") + html;
     }
 
     /// <summary>The text of an HTML file, whatever encoding it says it is in.</summary>

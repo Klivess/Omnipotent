@@ -8,6 +8,9 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>A write, or an upload of files, may take a service longer than reading a page does.</summary>
         private static readonly TimeSpan HttpWriteBudget = TimeSpan.FromSeconds(60), HttpUploadBudget = TimeSpan.FromMinutes(5);
 
+        /// <summary>Stands in for the internet in tests.</summary>
+        internal HttpClient? Http { get; set; }
+
         private async Task<CommanderToolResult> HttpRequestAsync(JObject a, CancellationToken ct)
         {
             string method = (((string?)a["method"]) is { Length: > 0 } stated ? stated : "GET").Trim().ToUpperInvariant();
@@ -110,7 +113,7 @@ namespace Omnipotent.Services.Demiurge
 
             try
             {
-                return await SendBoundedAsync(request.CarriesKey ? keyedHttp : publicHttp, request.Message,
+                return await SendBoundedAsync(Http ?? (request.CarriesKey ? keyedHttp : publicHttp), request.Message,
                     request.HasFiles ? HttpUploadBudget : request.Writes || request.CostUsd > 0 ? HttpWriteBudget : HttpRequestBudget, ct,
                     text => FitAsync("http_request", text, ct), Read);
             }
@@ -152,7 +155,7 @@ namespace Omnipotent.Services.Demiurge
         private const int MostFilesInAReply = 10;
 
         /// <summary>The files of a reply, those beyond the most one takes, and why nothing can be sent at all.</summary>
-        private (List<(string Shown, string OnDisk)> Files, List<string> TooMany, string? Error) FilesToSend(JToken? files)
+        internal (List<(string Shown, string OnDisk)> Files, List<string> TooMany, string? Error) FilesToSend(JToken? files)
         {
             var found = new List<(string, string)>();
             var paths = files is JArray list ? list.Select(x => x.ToString()) : files?.Type == JTokenType.String ? new[] { files.Value<string>()! } : Enumerable.Empty<string>();

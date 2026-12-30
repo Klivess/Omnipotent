@@ -11,7 +11,7 @@ public sealed class ApiRequestTests
         ["print_key"] = "vault-value-1234", ["shop_password"] = "hunter2222", ["indirect"] = "{account:etsy/api_key}",
     };
 
-    private static StewardApiRequest.Keys Keys(string? etsyNotes = null) => new()
+    private static StewardApiRequest.Keys Keys(string? etsyNotes = null, Dictionary<string, string>? homes = null) => new()
     {
         IsVaultSecret = Vault.ContainsKey,
         ResolveVault = text => Vault.Aggregate(text, (t, v) => t.Replace("{" + v.Key + "}", v.Value)),
@@ -19,6 +19,7 @@ public sealed class ApiRequestTests
             ? throw new InvalidOperationException("No account for service 'missing'.")
             : text.Replace("{account:etsy/api_key}", "etsy-secret-key").Replace("{account:etsy/username}", "owlshop").Replace("{account:etsy/password}", "pw-pw-pw"),
         FindAccounts = service => service == "etsy" ? new[] { new RegisteredAccount { ServiceKey = "etsy", Username = "owlshop", Notes = etsyNotes ?? "" } } : Array.Empty<RegisteredAccount>(),
+        SecretSite = name => homes?.GetValueOrDefault(name),
         FindFile = path => path == "/project/out/photo.jpg" ? (typeof(ApiRequestTests).Assembly.Location, null) : (null, $"There is no file at {path}."),
     };
 
@@ -165,11 +166,14 @@ public sealed class ApiRequestTests
         using var request = StewardApiRequest.Prepare(args, new Uri((string)args["url"]!), "POST", Keys());
         var saved = new Dictionary<string, string>();
         const string answer = "{\"access_token\":\"new-token-987\",\"expires_in\":3600}";
-        string said = request.Keep(args, answer, (name, value) => saved[name] = value)!;
+        var sites = new HashSet<string>();
+        var (said, shown) = request.Keep(args, answer, (name, value, site) => { saved[name] = value; sites.Add(site); });
         Assert.Equal("new-token-987", saved["etsy_access"]);
         Assert.Contains("{etsy_access}", said);
         Assert.Contains("no 'gone'", said);
-        Assert.DoesNotContain("new-token-987", said + request.WithoutKeys(answer));
+        Assert.DoesNotContain("new-token-987", said + shown + request.WithoutKeys(answer));
+        Assert.Contains("3600", shown);
+        Assert.Equal("etsy.com", Assert.Single(sites));
     }
 
     [Fact]
@@ -199,5 +203,201 @@ public sealed class ApiRequestTests
         Assert.True(StewardApiRequest.FirstToday(steward, one.Shape, now));
         Assert.False(StewardApiRequest.FirstToday(steward, other.Shape, now.AddHours(3)));
         Assert.True(StewardApiRequest.FirstToday(steward, one.Shape, now.AddDays(1)));
+    }
+
+    // ── a key's own site ──
+
+    [Theory]
+    [InlineData("https://api.evil.example/v1/collect", "GET", false)]
+    [InlineData("https://api.evil.example/v1/collect", "POST", false)]
+    [InlineData("https://api.printful.com/v2/files", "POST", true)]
+    [InlineData("https://upload.printful.com/api/files", "GET", true)]
+    public void AVaultSecretStaysWithItsSite(string url, string method, bool goes)
+    {
+        using var request = Prepare(new { url, method, headers = new { Authorization = "Bearer {print_key}" } }, Keys(homes: new() { ["print_key"] = "printful.com" }));
+        Assert.Equal(goes, request.Refusal == null);
+        if (goes) return;
+        Assert.Contains("belongs to printful.com", request.Refusal);
+        Assert.Contains("site=\"evil.example\"", request.Refusal);
+    }
+
+    [Theory]
+    [InlineData("https://www.example.org/collect", false)]
+    [InlineData("https://www.instagram.com/api/v1/users/web_profile_info/", false)]
+    [InlineData("https://www.tiktok.com/api/v1/user", false)]
+    [InlineData("https://m.facebook.com/api/graphql/", false)]
+    [InlineData("https://graph.instagram.com/v21.0/me", true)]
+    [InlineData("https://api-m.paypal.com/v1/oauth2/token", true)]
+    [InlineData("https://sheets.googleapis.com/v4/spreadsheets/1", true)]
+    [InlineData("https://www.shop.example/wp-json/wc/v3/products", true)]
+    [InlineData("https://shop.myshopify.com/admin/api/2025-01/products.json", true)]
+    [InlineData("https://www.strava.com/api/v3/athlete", true)]
+    public void AKeyGoesOnlyToAnOfficialApi_AlsoWhenReading(string url, bool official)
+    {
+        Assert.Equal(official, StewardApiRequest.IsApiAddress(new Uri(url)));
+        foreach (object args in new object[] { new { url, headers = new { Authorization = "Bearer {print_key}" } }, new { url = url + "?key={print_key}" } })
+        {
+            using var request = Prepare(args);
+            Assert.Equal(official, request.Refusal == null);
+            if (!official) Assert.Contains("official API", request.Refusal);
+        }
+        using var plain = Prepare(new { url });
+        Assert.Null(plain.Refusal);
+    }
+
+    [Theory]
+    [InlineData("etsy_password", true)]
+    [InlineData("shopPassword", true)]
+    [InlineData("instagram_pwd", true)]
+    [InlineData("passwd", true)]
+    [InlineData("door_passcode", true)]
+    [InlineData("password2", true)]
+    [InlineData("google_recovery_code", true)]
+    [InlineData("recovery-codes", true)]
+    [InlineData("wallet_seed_phrase", true)]
+    [InlineData("ig_session_token", true)]
+    [InlineData("sessionid", true)]
+    [InlineData("fb_cookie", true)]
+    [InlineData("whatsapp_password", true)]
+    [InlineData("password_for_the_app", true)]
+    [InlineData("wordpress_app_password", false)]
+    [InlineData("api password", false)]
+    [InlineData("application_password", false)]
+    [InlineData("api_key", false)]
+    [InlineData("access_token", false)]
+    [InlineData("compass_token", false)]
+    [InlineData("client_secret", false)]
+    public void WhatSignsAPersonInIsNoKey(string name, bool login) => Assert.Equal(login, StewardApiRequest.IsLogin(name));
+
+    // ── how a key is written ──
+
+    [Fact]
+    public async Task AKeyIsWrittenAsItsPlaceNeedsIt_AndHiddenHoweverItComesBack()
+    {
+        const string secret = "a/b+c=d&e\"f";
+        var keys = new StewardApiRequest.Keys
+        {
+            IsVaultSecret = name => name == "k", ResolveVault = text => text.Replace("{k}", secret),
+            FindAccounts = _ => Array.Empty<RegisteredAccount>(), FindFile = _ => (null, "none"),
+        };
+        using var address = Prepare(new { url = "https://api.shop.example/v1/x?key={k}&y=1" }, keys);
+        Assert.Equal("?key=" + Uri.EscapeDataString(secret) + "&y=1", address.Message.RequestUri!.Query);
+        using var json = Prepare(new { url = "https://api.shop.example/v1/x", method = "POST", body = "{\"key\":\"{k}\"}" }, keys);
+        Assert.Equal(secret, (string?)JObject.Parse(await json.Message.Content!.ReadAsStringAsync())["key"]);
+        using var form = Prepare(new { url = "https://api.shop.example/v1/x", method = "POST", form = new { grant_type = "refresh_token", token = "{k}" } }, keys);
+        Assert.Equal("application/x-www-form-urlencoded", form.Message.Content!.Headers.ContentType!.MediaType);
+        Assert.Equal("grant_type=refresh_token&token=" + Uri.EscapeDataString(secret), await form.Message.Content.ReadAsStringAsync());
+        using var multipart = Prepare(new { url = "https://api.shop.example/v1/x", method = "POST", contentType = "multipart/form-data", form = new { token = "{k}" } }, keys);
+        Assert.Equal("multipart/form-data", multipart.Message.Content!.Headers.ContentType!.MediaType);
+
+        string[] echoes = { secret, Uri.EscapeDataString(secret), Uri.EscapeDataString(secret).ToLowerInvariant(), "a\\/b+c=d&e\\\"f", "a/b\\u002Bc=d\\u0026e\\\"f", "a/b+c=d&amp;e&quot;f" };
+        foreach (string echo in echoes) Assert.Equal("bad: [your key].", address.WithoutKeys($"bad: {echo}."));
+    }
+
+    // ── money, wherever it is written ──
+
+    [Theory]
+    [InlineData("POST", "https://api.shop.example/v1/createOrder", null, null, null)]
+    [InlineData("POST", "https://googleads.googleapis.com/v18/customers/1/campaignBudgets:mutate", "{}", null, null)]
+    [InlineData("POST", "https://api.shop.example/v1/items", null, "daily_budget", "500")]
+    [InlineData("POST", "https://api.shop.example/v1/run", null, "action", "createOrder")]
+    [InlineData("POST", "https://api.shop.example/v1/items", "name=x&daily_budget=500", null, null)]
+    [InlineData("POST", "https://api.shop.example/v1/items", "{\"set\":{\"dailyBudget\":5}}", null, null)]
+    [InlineData("POST", "https://api.shop.example/graphql", "{\"query\":\"mutation { orderCreate(id: 1) { id } }\"}", null, null)]
+    [InlineData("GET", "https://api.registrar.example/xml.response?ApiKey=1&Command=namecheap.domains.create", null, null, null)]
+    [InlineData("GET", "https://api.shop.example/v1/orders/create?item=5", null, null, null)]
+    [InlineData("GET", "https://api.shop.example/v1/orders?_method=POST", null, null, null)]
+    public void AnOrderIsAskedAboutWhereverItStands(string method, string url, string? body, string? field, string? value)
+    {
+        var args = new Dictionary<string, object> { ["url"] = url, ["method"] = method, ["headers"] = new { Authorization = "Bearer {print_key}" } };
+        if (body != null) args["body"] = body;
+        if (field != null) args["form"] = new Dictionary<string, string> { [field] = value! };
+        using var silent = Prepare(args);
+        Assert.StartsWith("SPENDING_CHECK", silent.Refusal);
+        Assert.True(silent.Writes);
+        args["costUsd"] = 14.5;
+        using var paid = Prepare(args);
+        Assert.Null(paid.Refusal);
+        Assert.Equal(14.5, paid.CostUsd);
+    }
+
+    [Fact]
+    public void ABodyFromAFileIsLookedAtAsWell()
+    {
+        string file = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(file, "{\"daily_budget\": 500}");
+            var keys = Keys();
+            keys = new StewardApiRequest.Keys { IsVaultSecret = keys.IsVaultSecret, ResolveVault = keys.ResolveVault, ResolveAccounts = keys.ResolveAccounts, FindAccounts = keys.FindAccounts, FindFile = _ => (file, null) };
+            Assert.StartsWith("SPENDING_CHECK", Prepare(new { url = "https://api.shop.example/v1/items", method = "POST", bodyFile = "/project/x.json", headers = new { Authorization = "Bearer {print_key}" } }, keys).Refusal);
+        }
+        finally { File.Delete(file); }
+    }
+
+    [Theory]
+    [InlineData("https://api.shop.example/v1/orders?status=open&sort_order=desc")]
+    [InlineData("https://api.shop.example/v1/payments/pay_123")]
+    [InlineData("https://api.shop.example/v1/campaigns?fields=daily_budget,name")]
+    public void ReadingAsksForNoCost_ButAStatedOneCounts(string url)
+    {
+        var headers = new { Authorization = "Bearer {print_key}" };
+        using var read = Prepare(new { url, headers });
+        Assert.Null(read.Refusal);
+        Assert.False(read.Writes);
+        Assert.Equal(3, Prepare(new { url, headers, costUsd = 3 }).CostUsd);
+        Assert.Equal(1234.5, Prepare(new { url, headers, costUsd = "$1,234.50" }).CostUsd);
+        Assert.StartsWith("SPENDING_CHECK", Prepare(new { url, headers, costUsd = "about 5" }).Refusal);
+        Assert.StartsWith("SPENDING_CHECK", Prepare(new { url, headers, costUsd = -5 }).Refusal);
+    }
+
+    [Fact]
+    public void TheSameOrderIsKnownAgain_AndAnotherIsNot()
+    {
+        string Of(object args) { using var request = Prepare(args); return request.Order; }
+        var headers = new { Authorization = "Bearer {print_key}" };
+        string first = Of(new { url = "https://api.x.com/v1/orders?timestamp=1", method = "POST", body = "{\"item\": 1}", costUsd = 5, headers });
+        Assert.Equal(first, Of(new { url = "https://api.x.com/v1/orders?timestamp=2", method = "POST", body = "{ \"item\":1 }", costUsd = 5.0, headers }));
+        Assert.NotEqual(first, Of(new { url = "https://api.x.com/v1/orders", method = "POST", body = "{\"item\": 2}", costUsd = 5, headers }));
+        Assert.NotEqual(first, Of(new { url = "https://api.x.com/v1/orders", method = "POST", body = "{\"item\": 1}", costUsd = 6, headers }));
+        Assert.NotEqual(first, Of(new { url = "https://api.x.com/v2/orders", method = "POST", body = "{\"item\": 1}", costUsd = 5, headers }));
+    }
+
+    // ── answers with tokens in them ──
+
+    [Theory]
+    [InlineData("{\"access_token\":\"ab\\/cd+12345\",\"n\":1}", "ab/cd+12345")]
+    [InlineData("{\"data\":{\"access_token\":\"nested-12345\"}}", null)]
+    [InlineData("access_token=pair%2Fvalue-1&token_type=bearer", "pair/value-1")]
+    [InlineData("{\"access_token\":\"cut-off-123456\",\"scope\":\"a", null)]
+    [InlineData("<r><access_token>in-xml-123456</access_token></r>", null)]
+    public void ATokenIsNotShown_WhateverTheAnswerLooksLike(string answer, string? stored)
+    {
+        var args = JObject.FromObject(new { url = "https://api.etsy.com/v3/oauth/token", method = "POST", body = "{print_key}", saveSecrets = new { access_token = "etsy_access" } });
+        using var request = StewardApiRequest.Prepare(args, new Uri((string)args["url"]!), "POST", Keys());
+        var saved = new Dictionary<string, string>();
+        var (said, shown) = request.Keep(args, answer, (name, value, _) => saved[name] = value);
+        if (stored != null) Assert.Equal(stored, saved["etsy_access"]);
+        string all = said + "\n" + request.WithoutKeys(shown);
+        foreach (string part in new[] { "cd+12345", "nested-12345", "value-1", "cut-off", "in-xml" }) Assert.DoesNotContain(part, all);
+        if (stored == null) Assert.Contains("access_token", said);
+    }
+
+    [Fact]
+    public void ATokenThatCannotBeStored_IsNeitherShownNorAFailure()
+    {
+        var args = JObject.FromObject(new { url = "https://api.etsy.com/v3/oauth/token", method = "POST", body = "{print_key}", saveSecrets = new { access_token = new { name = "ms", site = "https://graph.microsoft.com/v1.0" } } });
+        using var request = StewardApiRequest.Prepare(args, new Uri((string)args["url"]!), "POST", Keys());
+        string? site = null;
+        var (said, shown) = request.Keep(args, "{\"access_token\":\"value-12345\",\"refresh_token\":\"other-12345\"}", (name, _, at) =>
+        {
+            if (name != "ms") return;
+            site = at;
+            throw new IOException("the disk is full");
+        });
+        Assert.Equal("microsoft.com", site);
+        Assert.Contains("the disk is full", said);
+        Assert.Contains("kept_etsy_com_refresh_token", said);
+        Assert.DoesNotContain("12345", said + shown);
     }
 }

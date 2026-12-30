@@ -189,10 +189,7 @@ internal sealed class StewardBackgroundJobs : IDisposable
         }
         // The supervisor shows its sign of life and then looks for this file; here it is the other way round. One of the two
         // sees the other, however close they are.
-        try
-        {
-            AskToStop(job);
-        }
+        try { AskToStop(job); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             log($"Background job {job.JobID} could not be called off: {ex.Message}");

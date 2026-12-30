@@ -3856,8 +3856,11 @@ namespace Omnipotent.Services.Demiurge
                     }
                 }
                 ContainerToolAdapter.ContainerToolResult result;
-                if (background is { } launching) BackgroundJobs!.Launching(launching.Job);
-                try { result = await adapter.ExecuteAsync(toolName, background?.ArgsJson ?? argsJson, ct); }
+                try
+                {
+                    if (background is { } launching) BackgroundJobs!.Launching(launching.Job);
+                    result = await adapter.ExecuteAsync(toolName, background?.ArgsJson ?? argsJson, ct);
+                }
                 catch
                 {
                     if (background is { } cut) _ = BackgroundJobs!.ConfirmStartAsync(cut.Job, false);
@@ -3867,16 +3870,19 @@ namespace Omnipotent.Services.Demiurge
                 if (background is { } started)
                 {
                     var became = await BackgroundJobs!.ConfirmStartAsync(started.Job, result.Success && result.Text.Contains(StewardBackgroundJobs.StartedMarker, StringComparison.Ordinal));
-                    result = became switch
+                    string text = became switch
                     {
-                        StewardBackgroundJobs.Start.Running => new(true, $"Background command {started.Job.JobID} is running in your computer, for at most "
-                            + $"{StewardBackgroundJobs.Spell(started.Job.EndsByUtc!.Value - started.Job.StartedUtc)}. {StewardCommanderTools.BackgroundStartedAdvice}"),
-                        StewardBackgroundJobs.Start.Stopping => new(false, $"Background command {started.Job.JobID} started too late and is being stopped again. "
-                            + "You are told when it has ended; start it again after that."),
-                        StewardBackgroundJobs.Start.Unknown => new(false, $"{result.Text}\nWhether the background command {started.Job.JobID} started is not known. "
-                            + "Look for it with background_jobs or ps before you start it again."),
-                        _ => new(false, $"{result.Text}\nThe background command is not running and will not start later. Nothing of it was carried out, so it can be started again."),
+                        StewardBackgroundJobs.Start.Running => $"Background command {started.Job.JobID} is running in your computer, for at most "
+                            + $"{StewardBackgroundJobs.Spell(started.Job.EndsByUtc!.Value - started.Job.StartedUtc)}. {StewardCommanderTools.BackgroundStartedAdvice}",
+                        StewardBackgroundJobs.Start.Stopping => $"Background command {started.Job.JobID} started too late and is being stopped again. "
+                            + "You are told when it has ended; start it again after that.",
+                        StewardBackgroundJobs.Start.Unknown => $"{result.Text}\nWhether the background command {started.Job.JobID} started is not known. "
+                            + "Look for it with background_jobs or ps before you start it again.",
+                        _ => $"{result.Text}\nThe background command is not running and will not start later. Nothing of it was carried out, so it can be started again.",
                     };
+                    result = became == StewardBackgroundJobs.Start.Running
+                        ? result with { Success = true, Text = text, WholeText = null, FailureKind = ContainerToolAdapter.ContainerToolFailureKind.None }
+                        : result with { Success = false, Text = text, WholeText = null };
                 }
                 if (result.WholeText != null)
                     result = result with
