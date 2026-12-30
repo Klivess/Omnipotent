@@ -297,6 +297,14 @@ public class StewardToolFacadeTests
         Assert.DoesNotContain("grand_plan", offered.Select(t => t.function.name));
     }
 
+    /// <summary>An operation without a definition is left out in silence, and no agent ever learns that it is there.</summary>
+    [Fact]
+    public void EveryOperationHasADefinition()
+    {
+        Assert.Empty(StewardToolFacade.CoveredCanonicalTools.Except(CommanderCanonical().Select(t => t.function.name)));
+        Assert.Contains("to_pdf", OpsOf("manage_files"));
+    }
+
     [Fact]
     public void EveryFoldedToolDeclaresItsOpSelector()
     {
