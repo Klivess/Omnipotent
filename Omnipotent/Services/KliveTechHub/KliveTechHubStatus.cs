@@ -214,6 +214,15 @@ namespace Omnipotent.Services.KliveTechHub
             enrolmentAllowances.Clear();
         }
 
+        /// <summary>The adapter is looked for after hubs can already connect, so the reset cannot say.</summary>
+        private void SetBluetoothAvailable()
+        {
+            lock (hubStatusLock)
+            {
+                hubBluetoothAvailable = true;
+            }
+        }
+
         internal void RecordHubEvent(
             string kind,
             string tone,

@@ -84,13 +84,16 @@ namespace Omnipotent.Services.OmniTrader.Screening
             this.err = err;
         }
 
+        /// <summary>A blank filter is no filter: '?symbol=' / '?alertId=' answer "" rather than null.</summary>
+        internal static string? NotBlank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+
         public Task<List<MarketAlert>> ListAsync(string? symbol = null, CancellationToken ct = default)
-            => alerts.QueryAsync(new DocumentQuery { K1 = symbol, OrderBy = "t1", Limit = 1000 }, ct);
+            => alerts.QueryAsync(new DocumentQuery { K1 = NotBlank(symbol), OrderBy = "t1", Limit = 1000 }, ct);
 
         public Task<MarketAlert?> GetAsync(string id, CancellationToken ct = default) => alerts.GetAsync(id, ct);
 
         public Task<List<AlertEvent>> EventsAsync(string? alertId = null, int limit = 200, CancellationToken ct = default)
-            => events.QueryAsync(new DocumentQuery { K1 = alertId, OrderBy = "t1", Limit = Math.Clamp(limit, 1, 2000) }, ct);
+            => events.QueryAsync(new DocumentQuery { K1 = NotBlank(alertId), OrderBy = "t1", Limit = Math.Clamp(limit, 1, 2000) }, ct);
 
         public static List<string> Validate(MarketAlert a)
         {

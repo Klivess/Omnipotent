@@ -174,7 +174,7 @@ namespace Omnipotent.Services.OmniTrader.Api
             await Get("/terminal/breadth", OmniTraderPerms.TerminalRead, async req =>
             {
                 Live();
-                await Json(req, await Hub.GetBreadthAsync(req.userParameters.Get("universe") ?? "sp500"));
+                await Json(req, await Hub.GetBreadthAsync(WithDefault(req.userParameters.Get("universe"), "sp500")));
             });
 
             await Get("/terminal/news", OmniTraderPerms.TerminalRead, async req =>
@@ -413,7 +413,7 @@ namespace Omnipotent.Services.OmniTrader.Api
             await Get("/terminal/movers", OmniTraderPerms.TerminalRead, async req =>
             {
                 Live();
-                string screen = req.userParameters.Get("screen") ?? "day_gainers";
+                string screen = WithDefault(req.userParameters.Get("screen"), "day_gainers");
                 int count = ParseInt(req.userParameters.Get("count"), 25, 5, 100);
                 await JsonOrNotFound(req, await Hub.GetMoversAsync(screen, count));
             });
@@ -421,7 +421,7 @@ namespace Omnipotent.Services.OmniTrader.Api
             await Get("/terminal/trending", OmniTraderPerms.TerminalRead, async req =>
             {
                 Live();
-                var symbols = await Hub.GetTrendingAsync(req.userParameters.Get("region") ?? "US") ?? new();
+                var symbols = await Hub.GetTrendingAsync(WithDefault(req.userParameters.Get("region"), "US")) ?? new();
                 var quotes = symbols.Count == 0 ? new() : await Hub.GetQuotesAsync(symbols);
                 await Json(req, new { Symbols = symbols, Quotes = quotes });
             });
@@ -470,14 +470,14 @@ namespace Omnipotent.Services.OmniTrader.Api
             await Get("/terminal/crypto/dvol", OmniTraderPerms.TerminalRead, async req =>
             {
                 Live();
-                string currency = (req.userParameters.Get("currency") ?? "BTC").ToUpperInvariant();
+                string currency = WithDefault(req.userParameters.Get("currency"), "BTC").ToUpperInvariant();
                 await Json(req, await Hub.GetDvolAsync(currency, ParseInt(req.userParameters.Get("days"), 365, 7, 2000)) ?? new());
             });
 
             await Get("/terminal/crypto/options", OmniTraderPerms.TerminalRead, async req =>
             {
                 Live();
-                await JsonOrNotFound(req, await Hub.GetCryptoOptionSurfaceAsync((req.userParameters.Get("currency") ?? "BTC").ToUpperInvariant()));
+                await JsonOrNotFound(req, await Hub.GetCryptoOptionSurfaceAsync(WithDefault(req.userParameters.Get("currency"), "BTC").ToUpperInvariant()));
             });
 
             await Get("/terminal/crypto/orderbook", OmniTraderPerms.TerminalRead, async req =>
@@ -486,7 +486,8 @@ namespace Omnipotent.Services.OmniTrader.Api
                 Live();
                 int rows = ParseInt(req.userParameters.Get("rows") ?? req.userParameters.Get("depth"), 20, 5, 50);
                 decimal? group = decimal.TryParse(req.userParameters.Get("group"), NumberStyles.Float, CultureInfo.InvariantCulture, out var g) && g > 0 ? g : null;
-                await JsonOrNotFound(req, await Hub.GetOrderBookAsync(s, rows, group));
+                try { await JsonOrNotFound(req, await Hub.GetOrderBookAsync(s, rows, group)); }
+                catch (Exception ex) when (UnknownSpotSymbolError(ex, s) is not null) { await Bad(req, UnknownSpotSymbolError(ex, s)!); }
             });
         }
 
@@ -529,6 +530,16 @@ namespace Omnipotent.Services.OmniTrader.Api
             try { await handler(req); }
             catch (ArgumentException ex) { await Bad(req, ex.Message); }
             catch (InvalidOperationException ex) { await Bad(req, ex.Message); }
+            catch (HttpRequestException ex) when (YahooSymbolStatusCode(ex) is not null)
+            {
+                // An unknown or malformed symbol is the caller's bad input (Yahoo answered 404 for a
+                // ticker it does not list, 400 for a symbol it cannot parse), not a gateway failure.
+                // Any other upstream failure (a Yahoo 5xx, a timeout, a socket error) does not match the
+                // filter above and reaches the 500 path below unchanged.
+                HttpStatusCode symbolStatus = YahooSymbolStatusCode(ex).Value;
+                if (symbolStatus == HttpStatusCode.NotFound) await NotFound(req, YahooSymbolMessage(symbolStatus));
+                else await Bad(req, YahooSymbolMessage(symbolStatus));
+            }
             catch (Exception ex)
             {
                 await parent.ServiceLogError(ex, $"OmniTrader route {req.route} failed");
@@ -580,6 +591,37 @@ namespace Omnipotent.Services.OmniTrader.Api
             return string.IsNullOrWhiteSpace(s) ? null : s.Trim().ToUpperInvariant();
         }
 
+        /// <summary>An unlisted Binance spot pair is the caller's bad input, not a gateway failure: DataHttp
+        /// throws HttpRequestException("binance-spot 400", StatusCode=BadRequest) and this route used to
+        /// echo it as a 500. Returns the 400 message for exactly that refusal and null for everything
+        /// else (a timeout, a ban, a rate limit, a 5xx) so those stay 500s.</summary>
+        internal static string? UnknownSpotSymbolError(Exception ex, string symbol)
+            => ex is HttpRequestException h && h.StatusCode == HttpStatusCode.BadRequest ? "unknown symbol: " + symbol : null;
+
+        /// <summary>YahooData.GetAsync (Data/Equities/YahooData.cs:176) throws an
+        /// HttpRequestException carrying the raw upstream status as its message, with no StatusCode
+        /// set, for any status >= 400. An upstream 400 means the symbol Yahoo cannot parse (a control
+        /// character, a typo); an upstream 404 means the ticker is not listed. Both are the caller's
+        /// bad input, not a gateway failure, and this route family already answers 404 for a ticker
+        /// with no data.</summary>
+        /// <returns>The status this refusal should answer with: 404 for a ticker Yahoo does not list,
+        /// 400 for a symbol it cannot parse. Null for everything else -- a Yahoo 5xx, a timeout, a
+        /// socket failure, any other exception -- so those keep answering 500 exactly as before.
+        /// The message match is exact and ordinal: this text is formatted in one place only, and a
+        /// real upstream outage must not be downgraded to a 4xx.</returns>
+        internal static HttpStatusCode? YahooSymbolStatusCode(Exception ex)
+        {
+            if (ex is not HttpRequestException h) return null;
+            string message = h.Message;
+            if (message == "Yahoo 400") return HttpStatusCode.BadRequest;
+            if (message == "Yahoo 404") return HttpStatusCode.NotFound;
+            return null;
+        }
+
+        /// <summary>The body message for a classified Yahoo symbol refusal (see YahooSymbolStatusCode).</summary>
+        internal static string YahooSymbolMessage(HttpStatusCode status)
+            => status == HttpStatusCode.NotFound ? "unknown symbol" : "invalid symbol";
+
         private static List<string> Csv(UserRequest req, string key)
             => (req.userParameters.Get(key) ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
                 .Select(s => s.ToUpperInvariant()).Distinct().ToList();
@@ -589,6 +631,11 @@ namespace Omnipotent.Services.OmniTrader.Api
              : long.TryParse(raw, out var unix) && unix > 100_000_000 ? DateTimeOffset.FromUnixTimeSeconds(unix).UtcDateTime
              : DateTime.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var dt) ? dt : null;
 
+        /// <summary>A blank query value is an absent one: '?currency=' answers "", not null, so
+        /// `raw ?? "BTC"` kept "" and the default was only ever honoured for a missing parameter.</summary>
+        internal static string WithDefault(string? raw, string fallback)
+            => string.IsNullOrWhiteSpace(raw) ? fallback : raw.Trim();
+
         private static int ParseInt(string? raw, int fallback, int min, int max)
             => int.TryParse(raw, out var v) ? Math.Clamp(v, min, max) : fallback;
 
@@ -597,8 +644,11 @@ namespace Omnipotent.Services.OmniTrader.Api
         private static double? ParseDouble(string? raw)
             => double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : null;
 
-        private static bool ParseBool(string? raw, bool fallback = false)
-            => raw == null ? fallback : raw is "1" or "true" or "yes" or "on";
+        /// <summary>A blank query value is an absent one: '?starred=' answers "", not null, so only a
+        /// missing parameter reached the fallback and the route default was lost. Tokens are read
+        /// case-insensitively; a non-blank value that is not a recognised token is still false, as before.</summary>
+        internal static bool ParseBool(string? raw, bool fallback = false)
+            => string.IsNullOrWhiteSpace(raw) ? fallback : raw.Trim().ToLowerInvariant() is "1" or "true" or "yes" or "on";
 
         private static long Unix(DateTime utc) => new DateTimeOffset(DateTime.SpecifyKind(utc, DateTimeKind.Utc)).ToUnixTimeSeconds();
 

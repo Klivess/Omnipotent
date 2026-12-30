@@ -6,6 +6,7 @@ using Omnipotent.Profiles.Permissions;
 using Omnipotent.Service_Manager;
 using Omnipotent.Services.KliveAPI.Caching;
 using Omnipotent.Services.KliveLLM.Telemetry;
+using Omnipotent.Data_Handling;
 using System.Collections.Specialized;
 using System.Globalization;
 using System.Net;
@@ -22,6 +23,27 @@ namespace Omnipotent.Services.KliveLLM
     internal static class KliveLLMRoutes
     {
         private const long MaxBodyBytes = 512 * 1024;
+
+        // The overview re-aggregates the whole telemetry window from the ledger on every call (aggregate
+        // passes over the window plus the previous window, and the marks leg reads the same range again).
+        // A short-TTL memo of the rendered payload is safe: the ledger is append-only, so a viewer sees
+        // data at most 30 s old. Klives' review of PR #19 asked for one build per key (the first version
+        // admitted as many builders as processors) and for the payload to carry the time it was built
+        // rather than the current clock -- both come from SingleFlightMemo.
+        private static readonly SingleFlightMemo<OverviewPage> OverviewMemo = new(TimeSpan.FromSeconds(30));
+
+        /// <summary>The two expensive legs of /klivellm/overview, built together so one time describes both.</summary>
+        private sealed record OverviewPage(object Data, object Marks);
+
+        /// <summary>The part of the request that decides the aggregation: the resolved window and every parameter.</summary>
+        private static string OverviewKey(UserRequest req, LlmQuerySpec spec)
+        {
+            var p = req.userParameters ?? new NameValueCollection();
+            var parts = new List<string> { spec.FromMs.ToString(CultureInfo.InvariantCulture), spec.ToMs.ToString(CultureInfo.InvariantCulture) };
+            foreach (string k in (p.AllKeys ?? Array.Empty<string>()).Where(k => k != null).OrderBy(k => k, StringComparer.Ordinal))
+                parts.Add(k + "=" + p[k]);
+            return "llm:overview:" + string.Join("&", parts);
+        }
 
         private static readonly JsonSerializerSettings Json = new()
         {
@@ -75,15 +97,21 @@ namespace Omnipotent.Services.KliveLLM
             {
                 var (ledger, queries) = Require(llm);
                 var spec = Spec(req, ledger, "24h");
+                // One build per window + query: callers asking for the same page at the same time share a
+                // single aggregation, and a repeat inside 30 s is answered from memory. asOf is the time
+                // the payload was built, not the current clock, so the page never looks fresher than it is.
+                var page = await OverviewMemo.GetOrBuildAsync(OverviewKey(req, spec), () => Task.FromResult(new OverviewPage(
+                    Data: queries.Overview(spec),
+                    // Routing changes, restarts and imports in the window, for the charts to mark.
+                    Marks: ledger.Db.ReadMarks(spec.FromMs, spec.ToMs, 300)
+                        .Select(m => new { id = m.Id, ts = m.Ts, kind = m.Kind, title = m.Title, detail = m.Detail }).ToList())));
                 await Ok(req, new
                 {
-                    asOf = Now(),
+                    asOf = new DateTimeOffset(page.BuiltUtc).ToUnixTimeMilliseconds(),
                     ledger = ledger.Stats(),
                     routing = RoutingSummary(llm),
-                    data = queries.Overview(spec),
-                    // Routing changes, restarts and imports in the window, for the charts to mark.
-                    marks = ledger.Db.ReadMarks(spec.FromMs, spec.ToMs, 300)
-                        .Select(m => new { id = m.Id, ts = m.Ts, kind = m.Kind, title = m.Title, detail = m.Detail }).ToList(),
+                    data = page.Value.Data,
+                    marks = page.Value.Marks,
                 });
             }, KliveLLMPerms.OverviewView);
 
@@ -231,7 +259,7 @@ namespace Omnipotent.Services.KliveLLM
             {
                 var body = Body(req);
                 var next = ReadDocument(body);
-                long? baseRevision = body.Value<long?>("baseRevision");
+                long? baseRevision = BodyLong(body, "baseRevision");
                 string? invalid = Validate(llm, next);
                 var current = llm.Routing.Current;
                 var nextRouters = LlmRouterRegistry.Merge(next.Routers);
@@ -272,8 +300,8 @@ namespace Omnipotent.Services.KliveLLM
             {
                 var body = Body(req);
                 var next = ReadDocument(body);
-                long? baseRevision = body.Value<long?>("baseRevision");
-                var result = llm.Routing.Apply(next, baseRevision, By(req), body.Value<string?>("note"), doc => ValidateWholeDocument(llm, req, doc));
+                long? baseRevision = BodyLong(body, "baseRevision");
+                var result = llm.Routing.Apply(next, baseRevision, By(req), BodyString(body, "note"), doc => ValidateWholeDocument(llm, req, doc));
                 if (!result.Ok)
                     throw new RouteError(result.Error ?? "The routing could not be applied.", result.Conflict ? HttpStatusCode.Conflict : HttpStatusCode.BadRequest,
                         new { revision = result.Document.Revision, conflict = result.Conflict });
@@ -283,10 +311,10 @@ namespace Omnipotent.Services.KliveLLM
             await Post("/klivellm/routing/revert", async req =>
             {
                 var body = Body(req);
-                long revision = body.Value<long?>("revision") ?? throw new RouteError("Which revision?");
+                long revision = BodyLong(body, "revision") ?? throw new RouteError("Which revision?");
                 var entry = llm.Routing.HistoryEntry(revision) ?? throw new RouteError($"Revision {revision} is not in the history.", HttpStatusCode.NotFound);
-                var target = (body.Value<bool?>("before") == true ? entry.Before : entry.After) ?? throw new RouteError("That history entry has no document to restore.");
-                var result = llm.Routing.Apply(target, llm.Routing.Revision, By(req), body.Value<string?>("note") ?? $"Restored revision {revision}", doc => ValidateWholeDocument(llm, req, doc));
+                var target = (BodyBool(body, "before") == true ? entry.Before : entry.After) ?? throw new RouteError("That history entry has no document to restore.");
+                var result = llm.Routing.Apply(target, llm.Routing.Revision, By(req), BodyString(body, "note") ?? $"Restored revision {revision}", doc => ValidateWholeDocument(llm, req, doc));
                 if (!result.Ok) throw new RouteError(result.Error ?? "The routing could not be restored.");
                 await Ok(req, new { ok = true, revision = result.Document.Revision, entry = Summary(result.Entry), routing = RoutingView(llm, result.Document) });
             }, KliveLLMPerms.RoutingManage);
@@ -294,24 +322,24 @@ namespace Omnipotent.Services.KliveLLM
             await Post("/klivellm/routing/override", async req =>
             {
                 var body = Body(req);
-                bool clear = body.Value<bool?>("clear") == true;
+                bool clear = BodyBool(body, "clear") == true;
                 var result = llm.Routing.Mutate(doc =>
                 {
                     if (clear) { doc.Override = null; return null; }
-                    string router = body.Value<string?>("router") ?? "";
+                    string router = BodyString(body, "router") ?? "";
                     if (llm.RouterById(router) == null) return $"There is no router '{router}'.";
-                    int minutes = Math.Clamp(body.Value<int?>("minutes") ?? 60, 5, 7 * 24 * 60);
+                    int minutes = Math.Clamp(BodyInt(body, "minutes") ?? 60, 5, 7 * 24 * 60);
                     doc.Override = new LlmEmergencyOverride
                     {
                         Router = router,
-                        Model = string.IsNullOrWhiteSpace(body.Value<string?>("model")) ? null : body.Value<string>("model")!.Trim(),
+                        Model = string.IsNullOrWhiteSpace(BodyString(body, "model")) ? null : BodyString(body, "model")!.Trim(),
                         UntilUtc = DateTime.UtcNow.AddMinutes(minutes),
-                        Reason = body.Value<string?>("reason"),
+                        Reason = BodyString(body, "reason"),
                         SetBy = By(req),
                         Services = (body["services"] as JArray)?.Select(s => (string?)s).Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s!).ToList(),
                     };
                     return null;
-                }, By(req), clear ? "Override cleared" : body.Value<string?>("reason") ?? "Override set", doc => Validate(llm, doc));
+                }, By(req), clear ? "Override cleared" : BodyString(body, "reason") ?? "Override set", doc => Validate(llm, doc));
                 if (!result.Ok) throw new RouteError(result.Error ?? "The override could not be saved.");
                 await Ok(req, new { ok = true, revision = result.Document.Revision, routing = RoutingView(llm, result.Document) });
             }, KliveLLMPerms.RoutingManage);
@@ -319,10 +347,10 @@ namespace Omnipotent.Services.KliveLLM
             await Post("/klivellm/service/pause", async req =>
             {
                 var body = Body(req);
-                string service = body.Value<string?>("service") ?? throw new RouteError("Which service?");
-                string? lane = body.Value<string?>("lane");
-                bool paused = body.Value<bool?>("paused") ?? true;
-                string? reason = body.Value<string?>("reason");
+                string service = BodyString(body, "service") ?? throw new RouteError("Which service?");
+                string? lane = BodyString(body, "lane");
+                bool paused = BodyBool(body, "paused") ?? true;
+                string? reason = BodyString(body, "reason");
                 var result = llm.Routing.Mutate(doc =>
                 {
                     var map = lane == null ? doc.Services : doc.Lanes;
@@ -340,7 +368,7 @@ namespace Omnipotent.Services.KliveLLM
             await Post("/klivellm/budgets/save", async req =>
             {
                 var body = Body(req);
-                string scope = body.Value<string?>("scope") ?? throw new RouteError("Whose budget? Pass scope (a service or Service/lane).");
+                string scope = BodyString(body, "scope") ?? throw new RouteError("Whose budget? Pass scope (a service or Service/lane).");
                 var budget = body["budget"] is JObject b ? b.ToObject<LlmBudget>() : null;
                 var result = llm.Routing.Mutate(doc =>
                 {
@@ -357,8 +385,8 @@ namespace Omnipotent.Services.KliveLLM
             {
                 if (!req.Can(KliveLLMPerms.ContentRead)) throw new RouteError("Keeping prompt text needs the 'Read kept prompt and reply text' permission too.", HttpStatusCode.Forbidden);
                 var body = Body(req);
-                string scope = body.Value<string?>("scope") ?? throw new RouteError("Whose text? Pass scope (a service or Service/lane).");
-                int minutes = body.Value<int?>("minutes") ?? 60;
+                string scope = BodyString(body, "scope") ?? throw new RouteError("Whose text? Pass scope (a service or Service/lane).");
+                int minutes = BodyInt(body, "minutes") ?? 60;
                 var result = llm.Routing.Mutate(doc =>
                 {
                     if (minutes <= 0) { doc.Capture.Remove(scope); return null; }
@@ -377,8 +405,8 @@ namespace Omnipotent.Services.KliveLLM
             await Post("/klivellm/circuits/reset", async req =>
             {
                 var body = Body(req);
-                llm.Circuits.Reset(body.Value<string?>("lane"), body.Value<string?>("router"));
-                if (body.Value<string?>("lane") == null) llm.Gates.ClearProviders(body.Value<string?>("router"));
+                llm.Circuits.Reset(BodyString(body, "lane"), BodyString(body, "router"));
+                if (BodyString(body, "lane") == null) llm.Gates.ClearProviders(BodyString(body, "router"));
                 await Ok(req, new { ok = true, circuits = llm.Circuits.Describe() });
             }, KliveLLMPerms.RoutingManage);
 
@@ -448,7 +476,7 @@ namespace Omnipotent.Services.KliveLLM
             await Post("/klivellm/routers/delete", async req =>
             {
                 var body = Body(req);
-                string id = body.Value<string?>("id") ?? throw new RouteError("Which router?");
+                string id = BodyString(body, "id") ?? throw new RouteError("Which router?");
                 if (LlmRouterIds.IsBuiltIn(id)) throw new RouteError("A built-in router can be switched off, not removed.");
                 var result = llm.Routing.Mutate(doc =>
                 {
@@ -478,10 +506,10 @@ namespace Omnipotent.Services.KliveLLM
             await Post("/klivellm/routers/key", async req =>
             {
                 var body = Body(req);
-                string id = body.Value<string?>("id") ?? throw new RouteError("Which router?");
+                string id = BodyString(body, "id") ?? throw new RouteError("Which router?");
                 var router = llm.RouterById(id) ?? throw new RouteError($"There is no router '{id}'.", HttpStatusCode.NotFound);
                 if (router.IsLocal) throw new RouteError("The local model has no key.");
-                string key = (body.Value<string?>("key") ?? "").Trim();
+                string key = (BodyString(body, "key") ?? "").Trim();
                 if (key.Length > 4096) throw new RouteError("That key is too long.");
                 await llm.SaveRouterKeyAsync(router, key, By(req));
                 try { _ = llm.ServiceLog($"KliveLLM: {By(req)} {(key.Length == 0 ? "removed" : "replaced")} the key of {router.Name}."); } catch { }
@@ -492,9 +520,9 @@ namespace Omnipotent.Services.KliveLLM
             await Post("/klivellm/routers/test", async req =>
             {
                 var body = Body(req);
-                string id = body.Value<string?>("id") ?? throw new RouteError("Which router?");
+                string id = BodyString(body, "id") ?? throw new RouteError("Which router?");
                 var router = llm.RouterById(id) ?? throw new RouteError($"There is no router '{id}'.", HttpStatusCode.NotFound);
-                await Ok(req, await TestRouterAsync(llm, router, body.Value<string?>("model"), body.Value<bool?>("completion") == true));
+                await Ok(req, await TestRouterAsync(llm, router, BodyString(body, "model"), BodyBool(body, "completion") == true));
             }, KliveLLMPerms.RoutersManage);
 
             // ── prices and settings ──
@@ -517,19 +545,19 @@ namespace Omnipotent.Services.KliveLLM
             await Post("/klivellm/settings", async req =>
             {
                 var body = Body(req);
-                if (body.Value<int?>("callRetentionDays") is int days)
+                if (BodyInt(body, "callRetentionDays") is int days)
                 {
                     days = Math.Clamp(days, 7, 730);
                     await llm.SaveOwnSettingAsync("KliveLLM_LedgerCallRetentionDays", days.ToString(CultureInfo.InvariantCulture), OmniSettingType.Int, By(req));
                     if (llm.Ledger != null) llm.Ledger.Options.CallRetentionDays = days;
                 }
-                if (body.Value<int?>("keptTextRetentionDays") is int textDays)
+                if (BodyInt(body, "keptTextRetentionDays") is int textDays)
                 {
                     textDays = Math.Clamp(textDays, 1, 14);
                     await llm.SaveOwnSettingAsync("KliveLLM_KeptTextRetentionDays", textDays.ToString(CultureInfo.InvariantCulture), OmniSettingType.Int, By(req));
                     if (llm.Ledger?.Content != null) llm.Ledger.Content.RetentionDays = textDays;
                 }
-                if (body.Value<bool?>("routerProbes") is bool probes)
+                if (BodyBool(body, "routerProbes") is bool probes)
                     await llm.SaveOwnSettingAsync("KliveLLM_RouterProbes", probes ? "true" : "false", OmniSettingType.Bool, By(req));
                 await Ok(req, new { ok = true });
             }, KliveLLMPerms.SettingsManage);
@@ -577,6 +605,73 @@ namespace Omnipotent.Services.KliveLLM
         {
             try { return string.IsNullOrWhiteSpace(req.userMessageContent) ? new JObject() : JObject.Parse(req.userMessageContent); }
             catch (JsonException) { throw new RouteError("The request body is not JSON."); }
+        }
+
+        // Tolerant readers for a JSON body field. An ABSENT or null field returns null, exactly as the
+        // old Newtonsoft Value<T?>("x") did, so every existing ?? fallback and Math.Clamp stays put.
+        // A field that is PRESENT with the accepted shape reads as before (native number / numeric
+        // string / boolean or "true"/"false" / string). A field that is PRESENT with any OTHER type
+        // throws this route's own 400 RouteError naming the field, instead of letting Newtonsoft's
+        // FormatException / InvalidCastException / OverflowException reach the generic catch at
+        // RegisterAsync:62-66, which answered HTTP 500 echoing ex.Message.
+        private static bool Present(JObject body, string name, out JToken token)
+        {
+            token = body[name]!;
+            return token != null && token.Type != JTokenType.Null;
+        }
+
+        internal static int? BodyInt(JObject body, string name)
+        {
+            if (!Present(body, name, out var token)) return null;
+            if (token.Type == JTokenType.Integer || token.Type == JTokenType.Float)
+            {
+                double d;
+                try { d = token.Value<double>(); }
+                catch { throw new RouteError("'" + name + "' must be a whole number."); }
+                if (double.IsNaN(d) || double.IsInfinity(d) || d < int.MinValue || d > int.MaxValue)
+                    throw new RouteError("'" + name + "' must be a whole number.");
+                return (int)d;
+            }
+            if (token.Type == JTokenType.String &&
+                int.TryParse(token.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed)) return parsed;
+            throw new RouteError("'" + name + "' must be a whole number.");
+        }
+
+        internal static long? BodyLong(JObject body, string name)
+        {
+            if (!Present(body, name, out var token)) return null;
+            if (token.Type == JTokenType.Integer)
+            {
+                try { return token.Value<long>(); }
+                catch { throw new RouteError("'" + name + "' must be a whole number."); }
+            }
+            if (token.Type == JTokenType.Float)
+            {
+                double d;
+                try { d = token.Value<double>(); }
+                catch { throw new RouteError("'" + name + "' must be a whole number."); }
+                if (double.IsNaN(d) || double.IsInfinity(d) || d < long.MinValue || d > long.MaxValue)
+                    throw new RouteError("'" + name + "' must be a whole number.");
+                return (long)d;
+            }
+            if (token.Type == JTokenType.String &&
+                long.TryParse(token.ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed)) return parsed;
+            throw new RouteError("'" + name + "' must be a whole number.");
+        }
+
+        internal static bool? BodyBool(JObject body, string name)
+        {
+            if (!Present(body, name, out var token)) return null;
+            if (token.Type == JTokenType.Boolean) return token.Value<bool>();
+            if (token.Type == JTokenType.String && bool.TryParse(token.ToString(), out bool parsed)) return parsed;
+            throw new RouteError("'" + name + "' must be true or false.");
+        }
+
+        internal static string? BodyString(JObject body, string name)
+        {
+            if (!Present(body, name, out var token)) return null;
+            if (token.Type == JTokenType.String) return token.Value<string>();
+            throw new RouteError("'" + name + "' must be text.");
         }
 
         private static LlmRoutingDocument ReadDocument(JObject body)

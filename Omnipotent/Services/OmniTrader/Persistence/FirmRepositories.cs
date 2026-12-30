@@ -173,20 +173,28 @@ namespace Omnipotent.Services.OmniTrader.Persistence
             CacheDeps.NoteRead(CacheKey);
             await using var conn = await db.OpenAsync(ct);
             await using var cmd = conn.CreateCommand();
-            cmd.CommandText = @"SELECT ts, venue, environment, account_id, COALESCE(equity, balance, 0), json
-                                FROM account_snapshots
-                                WHERE ($f IS NULL OR ts >= $f) ORDER BY ts";
-            cmd.Parameters.AddWithValue("$f", FirmJson.Nullable(fromUtc));
+            // The date bound is a plain predicate so SQLite seeks idx_account_snapshots_ts
+            // (SEARCH ... (ts>?)); the old `($f IS NULL OR ts >= $f)` form could not use the index
+            // and scanned the whole table, which on the real store took 212 s and once timed out
+            // at 300 s. The currency is lifted out of the json blob by SQLite (json_extract)
+            // instead of deserialising every row's whole VenueAccountSnapshot just to read it.
+            cmd.CommandText = fromUtc == null
+                ? @"SELECT ts, venue, environment, account_id, COALESCE(equity, balance, 0),
+                            COALESCE(json_extract(json, '$.BaseCurrency'), 'USD')
+                            FROM account_snapshots ORDER BY ts"
+                : @"SELECT ts, venue, environment, account_id, COALESCE(equity, balance, 0),
+                            COALESCE(json_extract(json, '$.BaseCurrency'), 'USD')
+                            FROM account_snapshots WHERE ts >= $f ORDER BY ts";
+            if (fromUtc != null) cmd.Parameters.AddWithValue("$f", FirmJson.Nullable(fromUtc));
             await using var reader = await cmd.ExecuteReaderAsync(ct);
             var list = new List<(DateTime, VenueId, string, string, string, decimal)>();
             while (await reader.ReadAsync(ct))
             {
-                var snapshot = FirmJson.Read<VenueAccountSnapshot>(reader.GetString(5));
                 list.Add((FirmJson.Utc(reader.GetString(0)),
                           Enum.TryParse<VenueId>(reader.GetString(1), out var v) ? v : VenueId.Internal,
                           reader.GetString(2),
                           reader.GetString(3),
-                          snapshot?.BaseCurrency ?? "USD",
+                          reader.IsDBNull(5) ? "USD" : reader.GetString(5),
                           (decimal)reader.GetDouble(4)));
             }
             return list;
