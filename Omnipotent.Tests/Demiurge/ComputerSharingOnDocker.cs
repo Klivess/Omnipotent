@@ -84,12 +84,14 @@ namespace Omnipotent.Tests.Demiurge
                 string before = Cookies(await Run(manager, steward, "a", "computer_browser_inspect", new { mode = "dom" }, limit.Token));
 
                 var record = manager.Registry.ForSteward(steward.StewardID).Single();
+                // The first start may have run the script too: it was written while the computer still came up.
+                await Run(manager, steward, "a", "computer_terminal", new { command = "rm /agent-runtime/starts" }, limit.Token);
                 var stopping = Stopwatch.StartNew();
                 await manager.SleepForTests(record, "someone else needed it", limit.Token);
                 Say($"asleep after {stopping.Elapsed.TotalSeconds:0.0} s");
                 stopping.Restart();
-                string starts = await Run(manager, steward, "a", "computer_terminal", new { command = "cat /agent-runtime/starts; cat /tmp/on-start.log; ls -a $OMNIPOTENT_BROWSER_PROFILE | grep klive; echo end" }, limit.Token);
-                Say($"woken after {stopping.Elapsed.TotalSeconds:0.0} s: {starts}");
+                await Run(manager, steward, "a", "computer_terminal", new { command = "true" }, limit.Token);
+                Say($"woken after {stopping.Elapsed.TotalSeconds:0.0} s");
                 Say("notes: " + manager.TakeNotes(record.ContainerID));
                 string tabs = "";
                 for (int i = 0; i < 40 && !(tabs.Contains("?two") && tabs.Contains("?ask")); i++)
@@ -98,6 +100,8 @@ namespace Omnipotent.Tests.Demiurge
                     tabs = await Run(manager, steward, "a", "computer_browser_inspect", new { mode = "tabs" }, limit.Token, mustWork: false);
                 }
                 Say($"pages back after {stopping.Elapsed.TotalSeconds:0.0} s: {tabs}");
+                string starts = await Run(manager, steward, "a", "computer_terminal", new { command = "cat /agent-runtime/starts; cat /tmp/on-start.log" }, limit.Token);
+                Say("start-up script: " + starts);
                 string page = await Run(manager, steward, "a", "computer_browser_inspect", new { mode = "dom" }, limit.Token, mustWork: false);
                 Say("page: " + page);
                 Say($"cookies before: {before}; after: {Cookies(page)}");
@@ -105,7 +109,7 @@ namespace Omnipotent.Tests.Demiurge
                 Assert.Equal(before, Cookies(page));
                 Assert.Contains("?two", tabs);
                 Assert.Contains("?ask", tabs);
-                Assert.Equal(2, starts.Split("started").Length - 1);
+                Assert.Single(starts.Split('\n'), line => line.StartsWith("started "));
             }
             finally { await CleanUp(manager, steward, dir); }
         }
@@ -213,8 +217,8 @@ namespace Omnipotent.Tests.Demiurge
             var ready = new ConcurrentDictionary<string, SemaphoreSlim>();
             var warned = new ConcurrentDictionary<string, bool>();
             var sentAway = new ConcurrentDictionary<string, int>();
-            manager.ComputerReady = (_, agent, _) => ready.GetOrAdd(agent, _ => new(0)).Release();
-            manager.TellAgent = (record, text) => { warned[record.AgentID] = true; Say($"told {record.AgentID}: {text}"); return true; };
+            manager.CallAgent = (_, agent, _) => ready.GetOrAdd(agent, _ => new(0)).Release();
+            manager.TellAgent = (_, agent, text) => { warned[agent] = true; Say($"told {agent}: {text}"); return true; };
             using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(14));
             int most = 0, unwarned = 0;
             using var watching = CancellationTokenSource.CreateLinkedTokenSource(limit.Token);

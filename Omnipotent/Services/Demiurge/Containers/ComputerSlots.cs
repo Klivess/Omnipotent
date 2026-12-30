@@ -29,8 +29,9 @@ namespace Omnipotent.Services.Demiurge.Containers
             public TimeSpan QuietMoment { get; init; } = TimeSpan.FromSeconds(15);
             /// <summary>...and between any two actions once the pause has not come for this long.</summary>
             public TimeSpan QuietMomentWithin { get; init; } = TimeSpan.FromMinutes(10);
-            /// <summary>A program its agent started in the background keeps a computer this long past its turn.</summary>
-            public TimeSpan BackgroundWorkWithin { get; init; } = TimeSpan.FromHours(1);
+            /// <summary>A command its agent left running in the background keeps a computer from everybody for this
+            /// long. After that it is asked for back like any other, and the agent is told that the command ends with it.</summary>
+            public TimeSpan BackgroundWorkWithin { get; init; } = TimeSpan.FromHours(3);
             /// <summary>A work period often follows the one before within a minute, so the computer waits this long.</summary>
             public TimeSpan AfterTurn { get; init; } = TimeSpan.FromSeconds(90);
             /// <summary>How long a computer started for an agent that was waiting is kept for it.</summary>
@@ -58,16 +59,28 @@ namespace Omnipotent.Services.Demiurge.Containers
             public bool WarnedUnused;
             public bool WithoutTurns;
             public readonly HashSet<string> Agents = new(StringComparer.Ordinal);
+            public string? LastAgent;
         }
 
         private sealed class Waiter
         {
             public required string Owner;
             public required Steward Steward;
-            public required string AgentID;
             public bool First;
             public DateTime Since, LastAsked;
+            // Several agents may want the one computer they share, each with its own calls.
+            public readonly List<Wish> Wishes = new();
+            public bool Asking => Wishes.Any(w => w.Asking > 0);
+            public string AgentID => Wishes.Count > 0 ? Wishes[0].AgentID : "";
+        }
+
+        /// <summary>One agent's part in a place: how many of its calls wait right now, and whether it was told to go on
+        /// with other work until it is called.</summary>
+        private sealed class Wish
+        {
+            public required string AgentID;
             public int Asking;
+            public bool Promised;
         }
 
         /// <summary>Why a computer may be stopped to make room.</summary>
@@ -83,10 +96,18 @@ namespace Omnipotent.Services.Demiurge.Containers
         public enum TurnChange { TurnEndsSoon, UnusedEndsSoon, MayStay }
 
         /// <summary>Something the agent holding a computer should be told.</summary>
-        public sealed record TurnNote(string ContainerID, TurnChange Change, TimeSpan Left);
+        /// <param name="Agents">Who is using it, several for a shared one, or who used it last.</param>
+        /// <param name="Works">Whether a command left in the background runs there, which ends when the computer sleeps.</param>
+        public sealed record TurnNote(string ContainerID, TurnChange Change, TimeSpan Left, IReadOnlyList<string> Agents, bool Works = false);
 
-        /// <summary>An agent with a place in line that is not standing there right now.</summary>
-        public sealed record NextInLine(string Owner, Steward Steward, string AgentID);
+        /// <summary>A place in line where nobody is standing right now, and the agents it is for.</summary>
+        public sealed record NextInLine(string Owner, Steward Steward, IReadOnlyList<string> Agents)
+        {
+            public string AgentID => Agents[0];
+        }
+
+        /// <summary>A place that outlives a restart: its agents were told that they will be called.</summary>
+        public sealed record PromisedPlace(string Owner, string StewardID, List<string> Agents, DateTime Since);
 
         private readonly object gate = new();
         private readonly Dictionary<string, Hold> holds = new(StringComparer.Ordinal);
@@ -113,7 +134,13 @@ namespace Omnipotent.Services.Demiurge.Containers
         {
             if (!holds.TryGetValue(containerID, out var hold))
                 holds[containerID] = hold = new Hold { ContainerID = containerID, Owner = owner, TurnStarted = now, WithoutTurns = withoutTurns };
-            else if (hold.Offered != null || !SomeoneWaitedSince(hold)
+            else if (withoutTurns && !hold.WithoutTurns)
+            {
+                // Klives looks in. That neither starts nor ends anything of the agent whose computer it is.
+                hold.LastUsed = now;
+                return hold;
+            }
+            else if (!withoutTurns && hold.WithoutTurns || hold.Offered != null || !SomeoneWaitedSince(hold)
                 && (hold.Ended is { } ended && now - ended > times.AfterTurn
                     || !hold.WithoutTurns && now - hold.LastUsed > times.ForgottenAfter && hold.Running == 0))
             {
@@ -123,11 +150,10 @@ namespace Omnipotent.Services.Demiurge.Containers
             hold.Owner = owner;
             hold.Ended = null;
             hold.Offered = null;
-            // Klives looking in does not turn an agent's work period into something that ends by itself.
             if (!withoutTurns) { hold.WithoutTurns = false; hold.Agents.Add(agentID); }
             hold.LastUsed = now;
             // It was asked back because nobody used it, and now somebody does.
-            if (hold.Warned != null && hold.WarnedUnused && now - hold.TurnStarted < times.TurnLength) hold.Warned = null;
+            if (hold.WarnedUnused) hold.Warned = null;
             return hold;
         }
 
@@ -167,9 +193,18 @@ namespace Omnipotent.Services.Demiurge.Containers
         {
             lock (gate)
             {
-                var hold = TouchLocked(containerID, owner, agentID, now, withoutTurns: false);
-                hold.Offered = now;
+                if (holds.TryGetValue(containerID, out var had) && (had.Running > 0 || !IsFree(had, now))) return; // somebody is at it already
+                holds.Remove(containerID);
+                TouchLocked(containerID, owner, agentID, now, withoutTurns: false).Offered = now;
             }
+        }
+
+        /// <summary>A computer known only by the command that runs on it: this program started after the command did.</summary>
+        public void Adopt(string containerID, string owner, DateTime now)
+        {
+            lock (gate)
+                if (!holds.ContainsKey(containerID))
+                    holds[containerID] = new Hold { ContainerID = containerID, Owner = owner, TurnStarted = bornUtc, LastUsed = bornUtc, Ended = now };
         }
 
         /// <summary>An agent's work period is over, so its computer can go to someone else.</summary>
@@ -179,14 +214,15 @@ namespace Omnipotent.Services.Demiurge.Containers
                 foreach (var hold in holds.Values.Where(h => h.Owner == owner && h.Ended == null && h.Offered == null))
                 {
                     hold.Agents.Remove(agentID);
+                    hold.LastAgent = agentID;
                     // A computer several agents share is free when the last of them is done.
                     if (hold.Agents.Count > 0 || hold.WithoutTurns) continue;
+                    // A warning stays: it is the turn that ends, and the next work period often starts within a minute.
                     hold.Ended = now;
-                    hold.Warned = null;
                 }
         }
 
-        /// <summary>The computer was stopped or removed.</summary>
+        /// <summary>The computer was stopped or removed, or is about to be started: whoever had it, it is a new turn.</summary>
         public void Gone(string containerID) { lock (gate) holds.Remove(containerID); }
 
         /// <summary>When the computer was last used, as known in memory.</summary>
@@ -201,27 +237,39 @@ namespace Omnipotent.Services.Demiurge.Containers
         private bool IsFree(Hold hold, DateTime now)
         {
             if (hold.Offered is { } offered) return now - offered >= times.OfferLasts;
-            if (hold.Ended is { } ended) return now - Later(ended, hold.LastUsed) >= times.AfterTurn;
+            if (hold.Ended is { } ended)
+                // With its turn over and others in line it does not wait for the next work period.
+                return OthersWait(hold) && (hold.Warned != null || now - hold.TurnStarted >= times.TurnLength)
+                    ? now - hold.LastUsed >= times.QuietMoment
+                    : now - Later(ended, hold.LastUsed) >= times.AfterTurn;
             return now - hold.LastUsed >= (hold.WithoutTurns ? times.WithoutTurnsAfter : times.ForgottenAfter);
         }
+
+        private bool OthersWait(Hold hold) => line.Any(w => w.Owner != hold.Owner);
+
+        /// <summary>
+        /// Whether a command left running since <paramref name="started"/> keeps the computer from others. Not one that
+        /// was started when the turn was over and others were already waiting: one after the other would keep it for good.
+        /// </summary>
+        private bool Protects(Hold hold, DateTime started, DateTime now) => now - started < times.BackgroundWorkWithin
+            && (started <= hold.TurnStarted + times.TurnLength || !line.Any(w => w.Owner != hold.Owner && w.Since < started));
 
         private static DateTime Later(DateTime a, DateTime b) => a > b ? a : b;
 
         /// <summary>Whether this computer may be stopped so that another can run.</summary>
-        /// <param name="hasBackgroundWork">Whether a program its agent started in the background still runs.</param>
-        public Stoppable MayStop(DesktopContainerRecord record, DateTime now, Func<string, bool>? hasBackgroundWork = null)
+        /// <param name="commands">Since when each command left in the background of a computer has been running.</param>
+        public Stoppable MayStop(DesktopContainerRecord record, DateTime now, Func<string, IReadOnlyList<DateTime>>? commands = null)
         {
+            var running = commands?.Invoke(record.ContainerID) ?? Array.Empty<DateTime>();
             lock (gate)
             {
                 if (!holds.TryGetValue(record.ContainerID, out var hold))
                     // Not used since this program started: whoever had it before has not come back for it.
-                    return now - Later(record.LastUsedAt, bornUtc) >= DesktopCapacityPolicy.MinIdleBeforeEviction ? Stoppable.Free : Stoppable.No;
-                if (hold.Running > 0) return Stoppable.No;
-                bool works = hasBackgroundWork?.Invoke(record.ContainerID) == true;
-                if (IsFree(hold, now)) return works && now - hold.LastUsed < times.BackgroundWorkWithin ? Stoppable.No : Stoppable.Free;
+                    return running.Count == 0 && now - Later(record.LastUsedAt, bornUtc) >= DesktopCapacityPolicy.MinIdleBeforeEviction ? Stoppable.Free : Stoppable.No;
+                if (hold.Running > 0 || running.Any(started => Protects(hold, started, now))) return Stoppable.No;
+                if (running.Count == 0 && IsFree(hold, now)) return Stoppable.Free;
                 if (hold.Warned is not { } warned || now - warned < times.Notice) return Stoppable.No;
                 var over = now - warned - times.Notice;
-                if (works && over < times.BackgroundWorkWithin) return Stoppable.No;
                 var quiet = over < times.QuietMomentWithin ? times.QuietMoment : TimeSpan.FromSeconds(3);
                 return now - hold.LastUsed >= quiet ? Stoppable.TurnOver : Stoppable.No;
             }
@@ -234,31 +282,85 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// <param name="first">Klives and KliveAgent, who answers him, go before the Stewards.</param>
         public IDisposable Ask(string owner, Steward steward, string agentID, DateTime now, bool first = false)
         {
-            Waiter waiter;
+            Wish wish;
             lock (gate)
             {
-                waiter = line.FirstOrDefault(w => w.Owner == owner)!;
-                if (waiter == null) line.Add(waiter = new Waiter { Owner = owner, Steward = steward, AgentID = agentID, Since = now });
-                waiter.Steward = steward;
-                waiter.First |= first;
-                waiter.LastAsked = now;
-                waiter.Asking++;
+                wish = WishLocked(owner, steward, agentID, now, now, first);
+                wish.Asking++;
             }
-            return new InUse(() => { lock (gate) waiter.Asking--; });
+            return new InUse(() => { lock (gate) wish.Asking--; });
         }
 
-        /// <summary>Gives up the place: the computer runs, or it is no longer wanted.</summary>
-        public void Leave(string owner) { lock (gate) line.RemoveAll(w => w.Owner == owner); }
+        private Wish WishLocked(string owner, Steward steward, string agentID, DateTime since, DateTime now, bool first)
+        {
+            var waiter = line.FirstOrDefault(w => w.Owner == owner);
+            if (waiter == null) line.Add(waiter = new Waiter { Owner = owner, Steward = steward, Since = since });
+            waiter.Steward = steward;
+            waiter.First |= first;
+            waiter.LastAsked = now;
+            var wish = waiter.Wishes.FirstOrDefault(w => w.AgentID == agentID);
+            if (wish == null) waiter.Wishes.Add(wish = new Wish { AgentID = agentID });
+            return wish;
+        }
+
+        /// <summary>The agent was told to go on with other work: it is called when the computer runs.</summary>
+        public void Promise(string owner, string agentID)
+        {
+            lock (gate)
+                if (line.FirstOrDefault(w => w.Owner == owner)?.Wishes.FirstOrDefault(w => w.AgentID == agentID) is { } wish) wish.Promised = true;
+        }
+
+        /// <summary>The computer runs: nobody waits for it any more. Returns the agents that were promised a call, which
+        /// the one that got it is not.</summary>
+        public IReadOnlyList<string> Leave(string owner, string? gotIt = null)
+        {
+            lock (gate)
+            {
+                var called = line.Where(w => w.Owner == owner).SelectMany(w => w.Wishes).Where(w => w.Promised && w.AgentID != gotIt).Select(w => w.AgentID).ToList();
+                line.RemoveAll(w => w.Owner == owner);
+                return called;
+            }
+        }
+
+        /// <summary>One agent no longer waits. The place stays while another call or another agent counts on it.</summary>
+        /// <param name="evenPromised">It is not wanted at all any more. Otherwise only one call was broken off, and what
+        /// the agent was promised before still holds.</param>
+        public void Withdraw(string owner, string agentID, bool evenPromised = false)
+        {
+            lock (gate)
+                foreach (var waiter in line.Where(w => w.Owner == owner).ToList())
+                {
+                    waiter.Wishes.RemoveAll(w => w.AgentID == agentID && w.Asking == 0 && (evenPromised || !w.Promised));
+                    if (waiter.Wishes.Count == 0) line.Remove(waiter);
+                }
+        }
+
+        /// <summary>The places whose agents count on being called, to be kept over a restart.</summary>
+        public List<PromisedPlace> Promised()
+        {
+            lock (gate)
+                return line.Where(w => w.Wishes.Any(a => a.Promised))
+                    .Select(w => new PromisedPlace(w.Owner, w.Steward.StewardID, w.Wishes.Where(a => a.Promised).Select(a => a.AgentID).ToList(), w.Since)).ToList();
+        }
+
+        /// <summary>Takes up a place of the run before this one.</summary>
+        public void Restore(PromisedPlace place, Steward steward, DateTime now)
+        {
+            lock (gate)
+                foreach (string agent in place.Agents) WishLocked(place.Owner, steward, agent, place.Since, now, first: false).Promised = true;
+        }
 
         /// <summary>Everyone with a place who is not asking right now.</summary>
         public IReadOnlyList<NextInLine> Absent(DateTime now)
         {
             lock (gate)
             {
-                line.RemoveAll(w => w.Asking == 0 && now - w.LastAsked > times.PlaceLasts);
-                return InOrder().Where(w => w.Asking == 0).Select(w => new NextInLine(w.Owner, w.Steward, w.AgentID)).ToList();
+                line.RemoveAll(w => !w.Asking && now - w.LastAsked > times.PlaceLasts);
+                return InOrder().Where(w => !w.Asking).Select(Described).ToList();
             }
         }
+
+        private static NextInLine Described(Waiter w) => new(w.Owner, w.Steward, w.Wishes.Select(a => a.AgentID).ToList());
 
         private IEnumerable<Waiter> InOrder() => line.OrderByDescending(w => w.First).ThenBy(w => w.Since);
 
@@ -281,7 +383,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             lock (gate)
             {
                 var next = InOrder().FirstOrDefault();
-                return next is { Asking: 0 } ? new NextInLine(next.Owner, next.Steward, next.AgentID) : null;
+                return next is { Asking: false } ? Described(next) : null;
             }
         }
 
@@ -291,30 +393,37 @@ namespace Omnipotent.Services.Demiurge.Containers
         /// </summary>
         /// <param name="running">The computers that run now.</param>
         /// <param name="free">How many can be had without taking one from anybody.</param>
-        public IReadOnlyList<TurnNote> Review(IReadOnlyCollection<string> running, int free, DateTime now)
+        /// <param name="commands">See <see cref="MayStop"/>.</param>
+        public IReadOnlyList<TurnNote> Review(IReadOnlyCollection<string> running, int free, DateTime now, Func<string, IReadOnlyList<DateTime>>? commands = null)
         {
             var notes = new List<TurnNote>();
+            var work = running.ToDictionary(id => id, id => commands?.Invoke(id) ?? Array.Empty<DateTime>(), StringComparer.Ordinal);
             lock (gate)
             {
-                int needed = line.Count - Math.Max(0, free);
-                var held = holds.Values.Where(h => running.Contains(h.ContainerID) && !IsFree(h, now)).ToList();
-                var warned = held.Where(h => h.Warned != null).OrderBy(h => h.Warned).ToList();
-                foreach (var hold in warned.Skip(Math.Max(0, needed)))
+                int needed = Math.Max(0, line.Count - Math.Max(0, free));
+                bool Works(Hold h) => work[h.ContainerID].Count > 0;
+                // One that a command keeps gives nothing back yet, so somebody else is asked.
+                bool Kept(Hold h) => work[h.ContainerID].Any(started => Protects(h, started, now));
+                TurnNote Note(Hold h, TurnChange change, TimeSpan left) =>
+                    new(h.ContainerID, change, left, h.Agents.Count == 0 && h.LastAgent != null ? new[] { h.LastAgent } : h.Agents.ToList(), Works(h));
+                var held = holds.Values.Where(h => work.ContainsKey(h.ContainerID) && (Works(h) || !IsFree(h, now))).ToList();
+                var warned = held.Where(h => h.Warned != null && (needed == 0 || !Kept(h))).OrderBy(h => h.Warned).ToList();
+                foreach (var hold in warned.Skip(needed))
                 {
                     hold.Warned = null;
-                    notes.Add(new TurnNote(hold.ContainerID, TurnChange.MayStay, TimeSpan.Zero));
+                    notes.Add(Note(hold, TurnChange.MayStay, TimeSpan.Zero));
                 }
-                var askable = held.Where(h => h.Warned == null && !h.WithoutTurns && h.Offered == null
+                var askable = held.Where(h => h.Warned == null && (!h.WithoutTurns || Works(h)) && h.Offered == null && !Kept(h)
                         && !notes.Any(n => n.ContainerID == h.ContainerID))
                     .Select(h => (Hold: h, Unused: h.Running == 0 && now - h.LastUsed >= times.UnusedWhileOthersWait, Long: now - h.TurnStarted >= times.TurnLength))
                     .Where(h => h.Unused || h.Long)
                     // One nobody touches first, then whoever has had one longest.
                     .OrderByDescending(h => h.Unused).ThenBy(h => h.Unused ? h.Hold.LastUsed : h.Hold.TurnStarted);
-                foreach (var (hold, unused, _) in askable.Take(Math.Max(0, needed - warned.Count)))
+                foreach (var (hold, unused, over) in askable.Take(Math.Max(0, needed - warned.Count)).ToList())
                 {
                     hold.Warned = now;
-                    hold.WarnedUnused = unused;
-                    notes.Add(new TurnNote(hold.ContainerID, unused ? TurnChange.UnusedEndsSoon : TurnChange.TurnEndsSoon, times.Notice));
+                    hold.WarnedUnused = unused && !over; // using it keeps it, but not beyond the turn
+                    notes.Add(Note(hold, hold.WarnedUnused ? TurnChange.UnusedEndsSoon : TurnChange.TurnEndsSoon, times.Notice));
                 }
             }
             return notes;

@@ -15,10 +15,13 @@ namespace Omnipotent.Tests.Demiurge
 
         private void Pass(double minutes) => now += TimeSpan.FromMinutes(minutes);
         private DesktopContainerRecord Record(string id, double usedMinutesAgo = 600) => new() { ContainerID = id, LastUsedAt = now.AddMinutes(-usedMinutesAgo) };
-        private ComputerSlots.Stoppable MayStop(string id, bool works = false) => slots.MayStop(Record(id), now, _ => works);
+        private readonly Dictionary<string, List<DateTime>> commands = new();
+        private IReadOnlyList<DateTime> Commands(string id) => commands.GetValueOrDefault(id) ?? new();
+        private void Run(string id) { if (!commands.TryAdd(id, new() { now })) commands[id].Add(now); }
+        private ComputerSlots.Stoppable MayStop(string id) => slots.MayStop(Record(id), now, Commands);
         private void Use(string id, string agent) => slots.Touch(id, "s/" + agent, agent, now);
         private IDisposable Ask(string agent, bool first = false) => slots.Ask("s/" + agent, new Steward { StewardID = "s" }, agent, now, first);
-        private IReadOnlyList<ComputerSlots.TurnNote> Review(int free = 0) => slots.Review(running, free, now);
+        private IReadOnlyList<ComputerSlots.TurnNote> Review(int free = 0) => slots.Review(running, free, now, Commands);
 
         [Fact]
         public void AComputerStaysWithItsAgentUntilItsWorkPeriodEnds()
@@ -96,7 +99,6 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Equal(ComputerSlots.Stoppable.No, MayStop("A")); // nine seconds since its last action
             Pass(0.2);
             Assert.Equal(ComputerSlots.Stoppable.TurnOver, MayStop("A"));
-            Assert.Equal(ComputerSlots.Stoppable.No, MayStop("A", works: true)); // a render it started still runs
             Assert.Equal(ComputerSlots.Stoppable.No, MayStop("B"));
         }
 
@@ -199,6 +201,186 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Equal(ComputerSlots.Stoppable.Free, MayStop("B"));
         }
 
+        [Fact]
+        public void AWarningOutlivesABreak_AndAnOverdueTurnEndsAtTheNextOne()
+        {
+            Use("A", "ann"); Pass(1); Use("B", "bob"); Pass(28); Use("A", "ann"); Use("B", "bob");
+            using var asking = Ask("cat");
+            Pass(2); Use("A", "ann"); Use("B", "bob");
+            Assert.Equal("A", Assert.Single(Review()).ContainerID);
+            slots.EndTurn("s/ann", "ann", now); Pass(0.1); Use("A", "ann"); // the next work period, seconds later
+            Pass(5); Use("A", "ann"); Pass(0.3);
+            Assert.Equal(ComputerSlots.Stoppable.TurnOver, MayStop("A"));
+
+            slots.EndTurn("s/bob", "bob", now); // his thirty minutes are over too: no wait for a next work period
+            Assert.Equal(ComputerSlots.Stoppable.Free, MayStop("B"));
+        }
+
+        /// <summary>Five computers in the hands of agents that work in short periods with breaks shorter than what a
+        /// computer is kept for. Each used to keep its own for as long as it went on.</summary>
+        [Theory]
+        [InlineData(240, 60, 1)] [InlineData(240, 60, 3)] [InlineData(180, 45, 1)] [InlineData(180, 45, 3)] [InlineData(120, 30, 1)]
+        [InlineData(120, 30, 3)] [InlineData(270, 20, 1)] [InlineData(270, 20, 3)] [InlineData(600, 60, 1)] [InlineData(600, 60, 3)]
+        public void ShortWorkPeriodsKeepNoComputerFromTheOthers(int work, int gap, int more)
+        {
+            const int step = 5, computers = 5;
+            var agents = Enumerable.Range(0, computers + more).Select(i => "agent" + i).ToArray();
+            var has = new HashSet<string>(agents.Take(computers));
+            var working = new HashSet<string>();
+            var asked = new Dictionary<string, DateTime>();
+            var told = new Dictionary<string, DateTime>();
+            var turns = agents.ToDictionary(a => a, _ => 0);
+            var longest = TimeSpan.Zero;
+            for (int second = 0; second < 12 * 3600; second += step)
+            {
+                now = Start.AddSeconds(second);
+                for (int i = 0; i < agents.Length; i++)
+                {
+                    string agent = agents[i];
+                    int at = (second + i * 37) % (work + gap);
+                    if (at < work)
+                    {
+                        working.Add(agent);
+                        if (at % 20 / step > 0) continue; // it acts every twenty seconds and thinks in between
+                        if (has.Contains(agent)) Use(agent, agent);
+                        else if (asked.TryAdd(agent, now)) Ask(agent).Dispose();
+                    }
+                    else if (working.Remove(agent) && has.Contains(agent)) slots.EndTurn("s/" + agent, agent, now);
+                }
+                foreach (var note in slots.Review(has, computers - has.Count + has.Count(a => MayStop(a) == ComputerSlots.Stoppable.Free), now))
+                    if (note.Change == ComputerSlots.TurnChange.MayStay) told.Remove(note.ContainerID); else told[note.ContainerID] = now;
+                while (slots.NextAbsent(now) is { } next)
+                {
+                    if (has.Count >= computers)
+                    {
+                        if (has.FirstOrDefault(a => MayStop(a) != ComputerSlots.Stoppable.No) is not { } victim) break;
+                        Assert.True(!working.Contains(victim) || told.TryGetValue(victim, out var at) && now - at >= TimeSpan.FromMinutes(5), $"{victim} was stopped at work without notice");
+                        has.Remove(victim); slots.Gone(victim); told.Remove(victim);
+                    }
+                    has.Add(next.AgentID); slots.Leave(next.Owner); slots.Offer(next.AgentID, next.Owner, next.AgentID, now);
+                    turns[next.AgentID]++;
+                    longest = longest > now - asked[next.AgentID] ? longest : now - asked[next.AgentID];
+                    asked.Remove(next.AgentID);
+                }
+            }
+            foreach (var since in asked.Values) longest = longest > now - since ? longest : now - since;
+            Assert.All(agents.Skip(computers), a => Assert.True(turns[a] >= 5, $"{a} had {turns[a]} turns in twelve hours"));
+            Assert.True(longest < TimeSpan.FromMinutes(42), $"somebody waited {longest.TotalMinutes:0} minutes");
+        }
+
+        [Fact]
+        public void ACommandLeftRunningKeepsItsComputerForThreeHours_ThenItsAgentIsAsked()
+        {
+            Use("A", "ann"); Use("B", "bob"); Pass(10); Run("A");
+            slots.EndTurn("s/ann", "ann", now);
+            using var asking = Ask("cat");
+            for (int i = 0; i < 170; i++)
+            {
+                Pass(1); Use("B", "bob");
+                Assert.DoesNotContain(Review(), note => note.ContainerID == "A");
+                Assert.Equal(ComputerSlots.Stoppable.No, MayStop("A"));
+                if (MayStop("B") == ComputerSlots.Stoppable.TurnOver) slots.Gone("B");
+            }
+            slots.Gone("B"); Use("B", "bob"); Pass(11);
+            var note = Review().Single(n => n.ContainerID == "A");
+            Assert.True(note.Works);
+            Assert.Equal((ComputerSlots.TurnChange.TurnEndsSoon, "ann"), (note.Change, Assert.Single(note.Agents)));
+            Pass(4.9);
+            Assert.Equal(ComputerSlots.Stoppable.No, MayStop("A"));
+            Pass(0.2);
+            Assert.Equal(ComputerSlots.Stoppable.TurnOver, MayStop("A"));
+        }
+
+        [Fact]
+        public void WithNobodyWaitingACommandIsNeverCutOff_AndOneStartedAfterTheTurnKeepsNothing()
+        {
+            Use("A", "ann"); Run("A"); slots.EndTurn("s/ann", "ann", now);
+            Pass(11 * 60);
+            Assert.Empty(Review());
+            Assert.Equal(ComputerSlots.Stoppable.No, MayStop("A"));
+
+            Use("B", "bob"); Pass(35); Use("B", "bob");
+            using var asking = Ask("cat");
+            Pass(1); Use("B", "bob"); Run("B");
+            Assert.Contains(slots.Review(new[] { "B" }, 0, now, Commands), note => note.ContainerID == "B");
+        }
+
+        [Fact]
+        public void AfterARestartACommandStillKeepsItsComputer_AndCanBeAskedBack()
+        {
+            commands["A"] = new() { Start.AddHours(-2) }; // started before this program was
+            Pass(20);
+            slots.Adopt("A", "s/ann", now);
+            using var asking = Ask("cat");
+            Assert.Equal(ComputerSlots.Stoppable.No, MayStop("A"));
+            Assert.Empty(Review());
+            Pass(41);
+            Assert.True(Assert.Single(Review()).Works);
+            Pass(5);
+            Assert.Equal(ComputerSlots.Stoppable.TurnOver, MayStop("A"));
+        }
+
+        [Fact]
+        public void KlivesLookingInChangesNothingAboutATurn()
+        {
+            Use("A", "ann"); Pass(5);
+            slots.EndTurn("s/ann", "ann", now);
+            slots.Touch("A", "s/ann", "klives", now, withoutTurns: true);
+            Pass(1.6);
+            Assert.Equal(ComputerSlots.Stoppable.Free, MayStop("A")); // it used to be hers again, with nobody to end it
+
+            slots.Touch("B", "s/bob", "klives", now, withoutTurns: true);
+            Pass(40); Use("B", "bob"); Pass(20); Use("B", "bob");
+            using var asking = Ask("cat");
+            Assert.DoesNotContain(Review(), note => note.ContainerID == "B"); // his turn began when he came
+        }
+
+        [Fact]
+        public void AStartedComputerKnowsNothingOfTheTurnBefore()
+        {
+            Use("A", "ann"); Pass(31); Use("A", "ann");
+            using (Ask("cat")) Assert.Single(Review());
+            slots.Gone("A");
+            slots.Offer("A", "s/ann", "ann", now);
+            Pass(6);
+            Assert.Equal(ComputerSlots.Stoppable.No, MayStop("A"));
+
+            Use("B", "bob"); Pass(1);
+            slots.Offer("B", "s/bob", "eve", now); // two share it, and he was there first
+            Pass(11); Use("B", "bob"); Pass(1);
+            Assert.True(slots.IsHeld("B", now));
+        }
+
+        [Fact]
+        public void EachAgentOfASharedComputerHasItsOwnPartInThePlace()
+        {
+            IDisposable AskShared(string agent) => slots.Ask("s/shared", new Steward { StewardID = "s" }, agent, now);
+            var ann = AskShared("ann"); slots.Promise("s/shared", "ann"); ann.Dispose(); slots.Withdraw("s/shared", "ann");
+            var bob = AskShared("bob");
+            bob.Dispose(); slots.Withdraw("s/shared", "bob"); // his call was cancelled
+            Assert.Equal(new[] { "ann" }, Assert.Single(slots.Absent(now)).Agents);
+
+            var again = AskShared("ann"); again.Dispose(); slots.Withdraw("s/shared", "ann"); // so was her second one
+            Assert.Equal(1, slots.Waiting);
+            bob = AskShared("bob"); slots.Promise("s/shared", "bob"); bob.Dispose();
+            Assert.Equal(new[] { "ann", "bob" }, slots.NextAbsent(now)!.Agents);
+            Assert.Equal(new[] { "ann" }, slots.Leave("s/shared", gotIt: "bob"));
+            Assert.Equal(0, slots.Waiting);
+        }
+
+        [Fact]
+        public void APromisedPlaceOutlivesARestart_WithItsTimeInLine()
+        {
+            Ask("new").Dispose();
+            using var early = Ask("cat"); slots.Promise("s/cat", "cat");
+            var kept = Assert.Single(slots.Promised());
+            Pass(30);
+            var after = new ComputerSlots(now);
+            after.Ask("s/dan", new Steward { StewardID = "s" }, "dan", now).Dispose();
+            after.Restore(kept, new Steward { StewardID = "s" }, now.AddMinutes(1));
+            Assert.Equal("cat", after.NextAbsent(now)!.AgentID);
+        }
+
         /// <summary>A day of eight agents on three computers, minute by minute, each working and pausing as it likes.</summary>
         [Theory]
         [InlineData(1)] [InlineData(2)] [InlineData(3)]
@@ -277,8 +459,8 @@ namespace Omnipotent.Tests.Demiurge
                 })
             {
                 SlotPoll = TimeSpan.FromMilliseconds(40), SlotWait = TimeSpan.FromMilliseconds(300), Usage = new ComputerUsage(null),
-                ComputerReady = (_, agent, text) => { lock (ready) ready.Add((agent, text)); },
-                TellAgent = (record, text) => { lock (told) told.Add(record.AgentID + ": " + text); return listening; },
+                CallAgent = (_, agent, text) => { lock (ready) ready.Add((agent, text)); },
+                TellAgent = (_, agent, text) => { lock (told) told.Add(agent + ": " + text); return listening; },
             };
             foreach (var (agent, i) in new[] { "ann", "bob", "cat" }.Select((a, i) => (a, i)))
             {
@@ -394,6 +576,155 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Contains("All 2 computers", busy.Message);
             Assert.Equal(0, manager.Slots.Waiting);
             Assert.True(Runs("ann") && Runs("bob"));
+        }
+
+        private DesktopContainerRecord RecordOf(string agent) => registry.ForSteward(steward.StewardID).Single(r => r.AgentID == agent);
+        private int Stops => docker.Requests.Count(r => r.EndsWith("/stop"));
+
+        [Fact]
+        public async Task ASlowStopTakesNoSecondComputer_AndIsRoomOnceItIsDone()
+        {
+            await Get("ann"); await Get("bob");
+            var orchestrator = manager.Orchestrator;
+            orchestrator.StopBudget = TimeSpan.FromMilliseconds(200);
+            docker.HoldStop = new TaskCompletionSource();
+            manager.SlotWait = TimeSpan.FromSeconds(30);
+            manager.AgentTurnEnded(steward.StewardID, "ann"); manager.AgentTurnEnded(steward.StewardID, "bob");
+            await Task.Delay(400); // both may go now
+            var waiting = Get("cat");
+            await Until(() => Stops > 0, "one is told to stop");
+            await Task.Delay(1500);
+            Assert.Equal(1, Stops);
+            Assert.False(waiting.IsCompleted); // Docker still has both running
+            Assert.Equal(1, new[] { "ann", "bob" }.Count(Runs));
+            string going = new[] { "ann", "bob" }.Single(a => !Runs(a));
+            Assert.False(manager.Slots.IsHeld(RecordOf(going).ContainerID, DateTime.UtcNow));
+            await manager.MatchRecordsAsync(CancellationToken.None);
+            Assert.False(Runs(going)); // on its way down, not awake again
+
+            docker.States[RecordOf(going).ContainerID] = "exited";
+            await waiting.WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.Equal(1, Stops);
+            Assert.True(Runs("cat"));
+        }
+
+        [Fact]
+        public async Task AComputerIsNotStartedWhileItsStopIsStillUnderWay()
+        {
+            var ann = await Get("ann");
+            manager.Orchestrator.StopBudget = TimeSpan.FromMilliseconds(200);
+            docker.HoldStop = new TaskCompletionSource();
+            manager.AgentTurnEnded(steward.StewardID, "ann");
+            await Task.Delay(400);
+            ann.LastUsedAt = DateTime.UtcNow.AddHours(-1);
+            Assert.True(await manager.SuspendDesktopAsync(ann.ContainerID));
+            var waking = Get("ann");
+            await Task.Delay(500);
+            Assert.False(waking.IsCompleted);
+            docker.States[ann.ContainerID] = "exited";
+            await waking.WaitAsync(TimeSpan.FromSeconds(20));
+            Assert.Equal("running", docker.States[ann.ContainerID]);
+        }
+
+        [Fact]
+        public async Task AnAgentRestartingItsSleepingComputerWaitsLikeTheOthers()
+        {
+            await Get("ann"); await Get("bob");
+            manager.SlotWait = TimeSpan.FromMilliseconds(100);
+            var refused = await Assert.ThrowsAsync<DesktopCapacityException>(() =>
+                manager.RepairComputerAsync(RecordOf("cat").ContainerID, "restart-computer", by: "cat", steward: steward));
+            Assert.Contains("You are next", refused.Message);
+            Assert.Equal(("sharing/cat", 1), (Assert.Single(manager.Slots.Promised()).Owner, manager.Slots.Waiting));
+        }
+
+        [Fact]
+        public async Task EveryAgentThatWasPromisedASharedComputerIsCalled()
+        {
+            await Get("ann"); await Get("bob");
+            steward.DesktopAllocation = DesktopAllocationMode.SharedDesktopWithInputLock;
+            string shared = new('d', 64);
+            docker.States[shared] = "exited";
+            registry.Add(new DesktopContainerRecord { ContainerID = shared, StewardID = steward.StewardID, Suspended = true, CreatedAt = DateTime.UtcNow.AddDays(-1), LastUsedAt = DateTime.UtcNow.AddHours(-1) });
+            manager.SlotWait = TimeSpan.FromMilliseconds(100);
+            await Assert.ThrowsAsync<DesktopCapacityException>(() => Get("eve"));
+            await Assert.ThrowsAsync<DesktopCapacityException>(() => Get("dan"));
+            manager.AgentTurnEnded(steward.StewardID, "ann");
+            await Until(() => { lock (ready) return ready.Count > 1; }, "both are called");
+            Assert.Equal(new[] { "dan", "eve" }, ready.Select(r => r.Agent).Order());
+        }
+
+        [Fact]
+        public async Task WhoWasPromisedAComputerGetsItAfterARestartOfThisProgram()
+        {
+            string file = Path.Combine(folder, "line.json");
+            await Get("ann"); await Get("bob");
+            manager.KeepLineIn(file, _ => steward);
+            manager.SlotWait = TimeSpan.FromMilliseconds(100);
+            await Assert.ThrowsAsync<DesktopCapacityException>(() => Get("cat"));
+            manager.StopSupervision();
+            var called = new List<string>();
+            var next = new ContainerDesktopManager(registry, new ContainerOrchestrator(registry, client, StewardContainerConfig.DockerUriDefault),
+                new DockerRecoveryTests.FakeHost { Engine = DockerEngineState.Answering })
+            { SlotPoll = TimeSpan.FromMilliseconds(40), CallAgent = (_, agent, _) => { lock (called) called.Add(agent); } };
+            try
+            {
+                docker.States[RecordOf("ann").ContainerID] = "exited";
+                RecordOf("ann").Suspended = true;
+                next.KeepLineIn(file, id => id == steward.StewardID ? steward : null);
+                await Until(() => { lock (called) return called.Count > 0; }, "cat is called");
+                Assert.Equal("cat", Assert.Single(called));
+                Assert.True(Runs("cat"));
+                await Until(() => File.ReadAllText(file) == "[]", "the place is given up");
+            }
+            finally { next.StopSupervision(); }
+        }
+
+        [Fact]
+        public async Task LookingAtAComputerThatRunsIsNoWaking()
+        {
+            var ann = await Get("ann");
+            manager.TakeNotes(ann.ContainerID);
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(3)); // nothing shows a screen here
+            await Assert.ThrowsAnyAsync<Exception>(() => manager.ResumeDesktopAsync(ann.ContainerID, limit.Token));
+            Assert.Equal("", manager.TakeNotes(ann.ContainerID));
+        }
+
+        /// <summary>The computer was started for an agent in line, and the agent comes for it while it still boots.</summary>
+        [Fact]
+        public async Task AComputerThatIsStillStartingIsNotRestartedForBeingSlow()
+        {
+            docker.ImageHash = ContainerOrchestrator.ComputeContextHash(ContainerDesktopManager.ResolveBuildContextDirectory());
+            var second = TimeSpan.FromSeconds(1);
+            manager.WatchAwake = new(second, second, second, second * 9);
+            manager.WatchStart = new(second * 60, second * 3, second * 3, second * 9); // nothing shows a screen here
+            await Get("ann"); // started, with nobody watching
+            var ready = await manager.EnsureDesktopReadyAsync(steward, "ann", "img:latest");
+            Assert.False(ready.Ok);
+            Assert.Equal(0, Stops);
+
+            manager.WatchStart = manager.WatchAwake; // long enough ago, and still nothing: now a restart is right
+            await manager.EnsureDesktopReadyAsync(steward, "ann", "img:latest");
+            Assert.Equal(1, Stops);
+        }
+
+        [Fact]
+        public async Task ACommandAboutToBeCutOffIsWorthWakingItsAgentFor()
+        {
+            listening = false;
+            await Get("ann");
+            var since = DateTime.UtcNow.AddHours(-4);
+            string ann = RecordOf("ann").ContainerID;
+            manager.BackgroundCommands = id => id == ann ? new[] { since } : Array.Empty<DateTime>();
+            manager.AgentTurnEnded(steward.StewardID, "ann");
+            await Get("bob");
+            manager.SlotWait = TimeSpan.FromSeconds(30);
+            var waiting = Get("cat");
+            await Until(() => { lock (ready) return ready.Count > 0; }, "ann is woken");
+            var (agent, text) = ready[0];
+            Assert.Equal("ann", agent);
+            Assert.StartsWith("The command you left running in the background of your computer ENDS WHEN IT SLEEPS", text);
+            Assert.True(Runs("ann"));
+            await waiting.WaitAsync(TimeSpan.FromSeconds(20));
         }
 
         [Fact]

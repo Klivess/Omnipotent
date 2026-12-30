@@ -86,7 +86,7 @@ namespace Omnipotent.Services.Demiurge.Containers
         {
             var text = new StringBuilder();
             int number = 0;
-            bool running = false;
+            bool running = false, tabKept = false;
             foreach (var file in Items(root, "downloads"))
             {
                 string state = Str(file, "state"), title = Clip(Str(file, "name"), 160), note = Str(file, "note");
@@ -95,6 +95,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 else if (state == "running")
                 {
                     running = true;
+                    tabKept |= file.TryGetProperty("tabKept", out var kept) && kept.ValueKind == JsonValueKind.True;
                     long total = Number(file, "totalBytes");
                     text.Append($"Still downloading {title} into {Str(file, "folder")}: {Size(Number(file, "bytes"))}{(total > 0 ? " of " + Size(total) : "")} so far");
                 }
@@ -102,7 +103,7 @@ namespace Omnipotent.Services.Demiurge.Containers
                 text.Append('.');
                 if (note.Length > 0) text.Append(' ').Append(Clip(note, 300));
             }
-            if (running) text.Append("\nIt goes on by itself and its tab is kept open. Use op=download with no target to wait for it again.");
+            if (running) text.Append($"\nIt goes on by itself{(tabKept ? ", and the tab it came from is kept open" : "")}. Use op=download with no target to wait for it again.");
             // Said the way a click says it, which is where the purchase guard reads what was pressed.
             if (Object(root, "control") is { } pressed && Str(pressed, "name") is { Length: > 0 } name)
                 text.Append($"\nIt landed on {(Str(pressed, "role") is { Length: > 0 } role ? role : "control")} '{Clip(name.Replace('\'', '’'), 100)}'.");

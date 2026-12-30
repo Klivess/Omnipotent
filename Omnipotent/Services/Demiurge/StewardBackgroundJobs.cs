@@ -372,7 +372,7 @@ internal sealed class StewardBackgroundJobs : IDisposable
         StewardDurableFile.WriteAllText(Path.Combine(FolderOf(job), RecordFile), JsonConvert.SerializeObject(job, Formatting.Indented));
 
     private static void Pin(BackgroundJob job) =>
-        ComputerBackgroundJobs.Begin(job.ContainerID!, job.JobID, (job.EndsByUtc ?? DateTime.UtcNow).AddMinutes(10));
+        ComputerBackgroundJobs.Begin(job.ContainerID!, job.JobID, (job.EndsByUtc ?? DateTime.UtcNow).AddMinutes(10), job.StartedUtc);
 
     private int? ReadExitCode(BackgroundJob job)
     {

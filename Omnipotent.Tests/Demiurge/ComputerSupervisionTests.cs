@@ -543,6 +543,8 @@ namespace Omnipotent.Tests.Demiurge
             /// <summary>The published ports in the list of containers; none by default.</summary>
             public (int Screen, int Service)? ListedPorts;
             public TaskCompletionSource? HoldBuild;
+            /// <summary>A stop does not answer until then, and the computer runs on.</summary>
+            public volatile TaskCompletionSource? HoldStop;
 
             private static HttpResponseMessage Reply(object content, HttpStatusCode code = HttpStatusCode.OK) =>
                 new(code) { Content = new StringContent(content as string ?? JsonSerializer.Serialize(content), Encoding.UTF8, "application/json") };
@@ -602,7 +604,11 @@ namespace Omnipotent.Tests.Demiurge
                     StartedAt = DateTime.UtcNow.ToString("o");
                     if (StartWiresPorts) InspectsWithoutPorts = 0;
                 }
-                if (route.EndsWith("/stop")) States[id] = "exited";
+                if (route.EndsWith("/stop"))
+                {
+                    if (HoldStop != null) await HoldStop.Task.WaitAsync(ct);
+                    States[id] = "exited";
+                }
                 if (!route.EndsWith("/json")) return Reply("{}");
                 state = StateWhenInspected.GetValueOrDefault(id, States[id]);
                 bool running = state == "running";
