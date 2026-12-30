@@ -333,7 +333,8 @@ later one; three Alpha Lab runs were cut by a restart and never answered; a run 
   `model.reasoning`, `model.streaming`, `model.retrying` (`ModelStateClock`); `model.alone`,
   `model.with1other`, `model.with2others` (other KliveAgent calls in flight when the call was sent);
   `model.think.<level>`. `KliveAgent_ThinkingEscalationMode` (`steps` | `errors`) is the switch those
-  last stages are evidence for; the default is unchanged.
+  last stages are evidence for; the default is unchanged. `KliveAgent_ThinkingLevel` replaces the rising
+  level with one fixed level when it is not `Auto`.
 - **The watch** (`KliveAgentStats.Watch.cs`): two rolling checks that message Klives once and then
   wait. Fewer than 60% of the last 50 scripts ran (24 h between messages), or the median wait for the
   provider to start answering was over 30 s across at least 6 streamed calls in 15 minutes (6 h

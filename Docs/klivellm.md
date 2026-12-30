@@ -73,6 +73,22 @@ shorter questions when a whole answer would outlast the cache or half of the fiv
 (`AnswerTokensWithinPrefixLife`); the question that opens a context is a quarter of that, as it also waits for the prefill. Omniscience's background
 lane also waits 30 minutes when a provider that did serve its cache stops doing so (`OmniLlm.ProviderCacheOff`).
 
+**Thinking**: a caller may ask for a level per call, held down to the `ThinkingType` setting. KliveAgent and Demiurge
+have their own dropdowns on the OmniSettings page (`ThinkingChoice`), and a level picked there takes the place of
+`ThinkingType` for their calls. A level set for a lane or service on this page is a limit and still holds either way.
+
+| OmniSetting | Decides | What `Auto` does |
+|---|---|---|
+| `KliveAgent_ThinkingLevel` | Every step of a written run, both engines, from the next run. Spoken runs: `KliveAgent_TalkThinking`. | Rises with steps and errors, as before |
+| `Demiurge_StewardThinkingLevel` | Stewards, from their next wake | No level asked for, as before |
+| `Demiurge_AgentThinkingLevel` | The agents Stewards run, from their next wake | The same |
+
+What a router is sent depends on the model: AIRouter's DeepSeek only takes its two highest levels, OpenAI turns
+reasoning off for any call that offers tools, Anthropic has no "off" (it gets low), and Hugging Face and added
+OpenAI-compatible routers take no level at all. A changed Demiurge level restarts the Steward's cached conversation once. At High, a
+Demiurge turn may write 4,000 tokens more, because thinking counts toward its output limit. Councils, instant replies
+and helper calls are left as they were: their short answers would be used up by it.
+
 **Budgets**: daily and monthly, in USD or tokens, per service or lane (UTC days and months). At 80% the page
 flags it; at 100% the budget's action applies: `warn`, `fallback` (to a free or flat-fee fallback, refused
 if there is none) or `block`.

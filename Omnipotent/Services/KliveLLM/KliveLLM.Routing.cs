@@ -81,6 +81,14 @@ public partial class KliveLLM
         public List<LlmPlannedRoute> Routes { get; } = new();
         public LlmPlannedRoute Primary => Routes[0];
         public bool IsLocal => Routes.Count > 0 && Routes[0].Router.IsLocal;
+
+        /// <summary>Holds this call to the caller's own level in place of ThinkingType, on every router it may try. A
+        /// level set for its lane on the KliveLLM page is there already and stays.</summary>
+        public void UseThinkingCeiling(string level)
+        {
+            foreach (var route in Routes)
+                if (route.Config is { } config && string.IsNullOrWhiteSpace(config.ThinkingCeiling)) config.ThinkingCeiling = level;
+        }
     }
 
     /// <summary>
