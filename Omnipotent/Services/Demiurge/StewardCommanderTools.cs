@@ -271,10 +271,9 @@ namespace Omnipotent.Services.Demiurge
                 var (text, cut) = await ReadBoundedTextAsync(resp.Content, HttpResponseMaxBytes, budget, deadline.Token, ct);
                 string? note = null;
                 if (readAnswer != null) (text, note) = readAnswer((int)resp.StatusCode, resp.Headers, text);
-                FittedOutput? shown = null;
+                FittedOutput shown = new(DemiurgeContextBudget.TruncateToTokens(text, DemiurgeContextBudget.ToolResultBudget), null);
                 try { if (fit != null) shown = await fit(text); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } // it cannot be kept whole, which is no failure of the request
-                shown ??= new FittedOutput(DemiurgeContextBudget.TruncateToTokens(text, DemiurgeContextBudget.ToolResultBudget), null);
+                catch (Exception ex) when (ex is not OperationCanceledException) { } // that it cannot be kept whole is no failure of the request
                 return new CommanderToolResult($"HTTP {(int)resp.StatusCode} {resp.StatusCode}{cut}\n" + (note == null ? "" : note + "\n") +
                     FenceUntrusted("http response", shown.Text) + (shown.Note == null ? "" : "\n" + shown.Note))
                 { Succeeded = resp.IsSuccessStatusCode };
@@ -300,7 +299,7 @@ namespace Omnipotent.Services.Demiurge
                 cut = $" [body cut: it had not ended after {budget.TotalSeconds:0} seconds; {total} bytes were read]";
             }
             // The status has arrived, and with it the outcome: a connection that breaks now does not take that back.
-            catch (Exception ex) when (ex is IOException or HttpRequestException)
+            catch (Exception ex) when (ex is IOException or HttpRequestException or InvalidDataException)
             {
                 cut = $" [body cut: the connection broke after {total} bytes]";
             }
@@ -4024,7 +4023,7 @@ namespace Omnipotent.Services.Demiurge
                 string source = Files.NormalizeStewardPath(steward.StewardID, path);
                 if (destination.Length == 0) destination = Path.ChangeExtension(path, ".pdf");
                 else if (!destination.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)) destination += ".pdf";
-                string? page;
+                string page;
                 using (var stream = Files.OpenRead(steward.StewardID, path))
                 {
                     if (stream.Length > StewardDocumentPrinter.MaxSourceBytes) return FailedResult($"{source} is too large to convert ({StewardToolOutput.Size(stream.Length)}).");
@@ -4032,9 +4031,8 @@ namespace Omnipotent.Services.Demiurge
                 }
                 StewardAgentRuntime.EnsureNoLinks(steward.StewardID, folder);
                 Directory.CreateDirectory(folder);
-                if (page != null) await File.WriteAllTextAsync(Path.Combine(folder, "page.html"), page, ct);
-                var printed = await RunInComputerAsync(StewardDocumentPrinter.PrintCommand(inComputer,
-                    page == null ? StewardDocumentPrinter.UrlOf(source) : $"file://{inComputer}/page.html"), 200, ct);
+                await File.WriteAllTextAsync(Path.Combine(folder, "page.html"), page, ct);
+                var printed = await RunInComputerAsync(StewardDocumentPrinter.PrintCommand(inComputer, $"file://{inComputer}/page.html"), 200, ct);
                 string pdf = Path.Combine(folder, "out.pdf");
                 StewardAgentRuntime.EnsureNoLinks(steward.StewardID, pdf);
                 if (!printed.Succeeded || !File.Exists(pdf)) return FailedResult($"{source} was not converted: {printed.ResultText}");
@@ -4043,8 +4041,7 @@ namespace Omnipotent.Services.Demiurge
                 var actor = FileActor();
                 var entry = await Files.WriteBytesAsync(steward.StewardID, destination, bytes, "application/pdf", actor, ct);
                 StewardFileTimeline.Append(eventLog, steward.StewardID, actor, StewardFileOperation.Write, [entry.Path], entry.Size, wakeID: wakeID);
-                return new CommanderToolResult($"Converted {source} to {entry.Path} ({StewardToolOutput.Size(entry.Size)})."
-                    + (page == null && landscape ? " landscape has no effect on an HTML file: set it there with CSS, @page { size: A4 landscape }." : ""));
+                return new CommanderToolResult($"Converted {source} to {entry.Path} ({StewardToolOutput.Size(entry.Size)}).");
             }
             catch (NotSupportedException ex) { return FailedResult(ex.Message); }
             catch (Exception ex) { return FileToolError(ex); }

@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using System.Net;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
 using Markdig;
@@ -16,7 +17,9 @@ internal static class StewardDocumentPrinter
     internal const string FolderName = "print";
     internal const string ReadyMarker = "PDF_READY";
     internal const int MaxSourceBytes = 50 * 1024 * 1024;
-    private static readonly MarkdownPipeline Pipeline = new MarkdownPipelineBuilder().UseAdvancedExtensions().Build();
+    private static readonly MarkdownPipeline Pipeline = new MarkdownPipelineBuilder().UseAdvancedExtensions().DisableHtml().Build();
+    /// <summary>The one tag Markdown cannot say otherwise inside a table. In code it stays what it is.</summary>
+    private static readonly Regex LineBreaks = new(@"<(pre|code)\b.*?</\1>|&lt;br\s*/?&gt;", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
     private static readonly HashSet<string> Images = new(StringComparer.OrdinalIgnoreCase)
         { ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp" };
 
@@ -25,13 +28,21 @@ internal static class StewardDocumentPrinter
         "file:///project/" + string.Join('/', volumePath.Split('/', StringSplitOptions.RemoveEmptyEntries).Select(Uri.EscapeDataString));
 
     /// <summary>
-    /// The page to print for a file, or null for HTML, which is printed as it is. Throws <see cref="NotSupportedException"/>
-    /// with a message for the agent when the file is of a kind this cannot show.
+    /// What a page may do while it is printed. The file may come from anywhere, and the browser that prints it reads every
+    /// file of the Steward, sign-ins included: so no script runs, nothing is framed or fetched, and only pictures, styles and
+    /// fonts are loaded, from the Steward's files or over https.
     /// </summary>
-    internal static string? PageFor(string volumePath, Stream source, bool landscape)
+    internal const string Rules = "<meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'none'; "
+        + "img-src file: data: https:; style-src 'unsafe-inline' file: data: https:; font-src file: data: https:; form-action 'none'\">";
+
+    /// <summary>
+    /// The page to print for a file. Throws <see cref="NotSupportedException"/> with a message for the agent when the file is
+    /// of a kind this cannot show.
+    /// </summary>
+    internal static string PageFor(string volumePath, Stream source, bool landscape)
     {
         string name = Path.GetFileName(volumePath), extension = Path.GetExtension(name).ToLowerInvariant();
-        if (extension is ".html" or ".htm") return null;
+        if (extension is ".html" or ".htm") return Guarded(volumePath, TextOfHtml(source), landscape);
         if (Images.Contains(extension))
             return Page(volumePath, name, landscape, $"<img class=\"whole\" src=\"{WebUtility.HtmlEncode(UrlOf(volumePath))}\">");
         if (extension == ".docx") return Page(volumePath, name, landscape, new WordDocument(source).ToHtml());
@@ -47,17 +58,59 @@ internal static class StewardDocumentPrinter
         if (text.Contains('\0'))
             throw new NotSupportedException($"{name} is not text. Supported: md, html, txt and other plain text, docx, and images.");
         return Page(volumePath, name, landscape, extension is ".md" or ".markdown"
-            ? Markdown.ToHtml(text, Pipeline)
+            ? LineBreaks.Replace(Markdown.ToHtml(text, Pipeline), found => found.Value[0] == '<' ? found.Value : "<br>")
             : $"<pre class=\"plain\">{WebUtility.HtmlEncode(text)}</pre>");
+    }
+
+    /// <summary>Relative pictures and links are meant from the file's own folder, not from where the printed page lies.</summary>
+    private static string Base(string volumePath)
+    {
+        int slash = volumePath.LastIndexOf('/');
+        return $"<base href=\"{(slash < 0 ? "file:///project/" : UrlOf(volumePath[..slash]) + "/")}\">";
+    }
+
+    private static readonly Regex Doctype = new(@"^\s*(?:(?:<!--.*?-->|<\?[^>]*>)\s*)*<!doctype[^>]*>", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+
+    /// <summary>An HTML file under the <see cref="Rules"/>, which have to stand before anything of its own; only its doctype
+    /// stays first, for without it in front the browser lays the page out as in the nineties.</summary>
+    private static string Guarded(string volumePath, string html, bool landscape)
+    {
+        // The rules do not stop a page from sending the browser on to another one, which would have none. That takes an attribute
+        // of this name; written like this it is none, and reads the same wherever it is part of the text.
+        html = Regex.Replace(html, "http-equiv", found => found.Value.Replace("-", "&#45;"), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        string first = Doctype.Match(html).Value;
+        return first + Rules + (Regex.IsMatch(html, @"<base\b", RegexOptions.IgnoreCase) ? "" : Base(volumePath))
+            + (landscape ? "<style>@page { size: A4 landscape; }</style>" : "") + html[first.Length..];
+    }
+
+    /// <summary>The text of an HTML file, whatever encoding it says it is in.</summary>
+    private static string TextOfHtml(Stream source)
+    {
+        using var copy = new MemoryStream();
+        source.CopyTo(copy);
+        byte[] bytes = copy.ToArray();
+        string stated = Regex.Match(Encoding.Latin1.GetString(bytes, 0, Math.Min(bytes.Length, 2048)), @"charset\s*=\s*[""']?\s*([\w-]+)", RegexOptions.IgnoreCase).Groups[1].Value;
+        Encoding? encoding = null;
+        try { if (stated.Length > 0) encoding = CodePagesEncodingProvider.Instance.GetEncoding(stated) ?? Encoding.GetEncoding(stated); }
+        catch (ArgumentException) { }
+        if (encoding is null or UTF8Encoding)
+        {
+            try { return ReadAs(new UTF8Encoding(false, throwOnInvalidBytes: true)); }
+            catch (DecoderFallbackException) { encoding = CodePagesEncodingProvider.Instance.GetEncoding(1252) ?? Encoding.Latin1; }
+        }
+        return ReadAs(encoding);
+
+        string ReadAs(Encoding with)
+        {
+            using var reader = new StreamReader(new MemoryStream(bytes), with, detectEncodingFromByteOrderMarks: true);
+            return reader.ReadToEnd();
+        }
     }
 
     private static string Page(string volumePath, string title, bool landscape, string body)
     {
-        // Relative pictures and links are meant from the file's own folder, not from where this page lies.
-        int slash = volumePath.LastIndexOf('/');
-        string folder = slash < 0 ? "file:///project/" : UrlOf(volumePath[..slash]) + "/";
         return $$"""
-            <!doctype html><html><head><meta charset="utf-8"><base href="{{folder}}"><title>{{WebUtility.HtmlEncode(title)}}</title><style>
+            <!doctype html><html><head>{{Rules}}{{Base(volumePath)}}<title>{{WebUtility.HtmlEncode(title)}}</title><style>
             @page { size: A4{{(landscape ? " landscape" : "")}}; margin: 18mm 16mm; }
             * { box-sizing: border-box; }
             body { margin: 0; font: 11pt/1.5 "Liberation Sans", Arial, "Noto Sans", "Noto Color Emoji", sans-serif; color: #111; overflow-wrap: break-word; }
@@ -77,6 +130,9 @@ internal static class StewardDocumentPrinter
             """;
     }
 
+    /// <summary>How the printing browser is started, but for its profile, the target and what a container needs.</summary>
+    internal const string BrowserFlags = "--headless=new --disable-gpu --disable-extensions --no-first-run --no-default-browser-check --virtual-time-budget=10000 --no-pdf-header-footer";
+
     /// <summary>The command that prints <paramref name="url"/> to out.pdf in <paramref name="folder"/>, both as the computer sees them.</summary>
     internal static string PrintCommand(string folder, string url) => $$"""
         t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
@@ -84,9 +140,8 @@ internal static class StewardDocumentPrinter
         # and would take this one for it, or end it with it.
         ln -s /usr/lib/chromium/chromium "$t/pdf-printer"
         for browser in "$t/pdf-printer" chromium; do
-          timeout --kill-after=5 90 "$browser" --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --disable-extensions \
-            --no-first-run --no-default-browser-check --user-data-dir="$t/profile" --allow-file-access-from-files --virtual-time-budget=10000 \
-            --no-pdf-header-footer --print-to-pdf='{{folder}}/out.pdf' '{{url.Replace("'", "%27")}}' > "$t/log" 2>&1 </dev/null
+          timeout --kill-after=5 90 "$browser" {{BrowserFlags}} --no-sandbox --disable-dev-shm-usage --user-data-dir="$t/profile" \
+            --print-to-pdf='{{folder}}/out.pdf' '{{url.Replace("'", "%27")}}' > "$t/log" 2>&1 </dev/null
           [ -s '{{folder}}/out.pdf' ] && { echo {{ReadyMarker}}; exit 0; }
         done
         echo 'The browser printed nothing:' >&2; tail -n 5 "$t/log" >&2; exit 1

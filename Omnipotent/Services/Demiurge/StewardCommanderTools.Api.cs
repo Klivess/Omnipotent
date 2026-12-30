@@ -94,16 +94,22 @@ namespace Omnipotent.Services.Demiurge
 
             try
             {
+                // Before anything leaves: which site the key belongs to from now on, and the log's line about where it goes.
                 foreach (var (use, _) in request.KeysSent)
                 {
-                    if (use.ServiceKey == null && use.Token.Trim('{', '}') is var name && StewardApiRequest.SiteFor(uri.Host) is var site
-                        && vault.Bind(steward.StewardID, name, site) is { } home && !StewardApiRequest.SameService(home, uri.Host))
-                    {
-                        Finish(false, "");
-                        return FailedResult(StewardApiRequest.OtherSite(use.Token, home, uri.Host));
-                    }
+                    if (use.ServiceKey == null && vault.Bind(steward.StewardID, use.Token.Trim('{', '}'), StewardApiRequest.SiteFor(uri.Host)) is { } home
+                        && !StewardApiRequest.SameService(home, uri.Host)) throw new ArgumentException(StewardApiRequest.OtherSite(use.Token, home, uri.Host));
                     KeySent?.Invoke(use, uri.Host);
                 }
+            }
+            catch (Exception ex)
+            {
+                Finish(false, "");
+                return FailedResult(ex is ArgumentException ? ex.Message : $"Nothing was sent: {ex.Message}");
+            }
+
+            try
+            {
                 return await SendBoundedAsync(request.CarriesKey ? keyedHttp : publicHttp, request.Message,
                     request.HasFiles ? HttpUploadBudget : request.Writes || request.CostUsd > 0 ? HttpWriteBudget : HttpRequestBudget, ct,
                     text => FitAsync("http_request", text, ct), Read);

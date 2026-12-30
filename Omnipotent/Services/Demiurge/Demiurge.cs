@@ -810,15 +810,20 @@ namespace Omnipotent.Services.Demiurge
                 Payload = job.Report ?? "",
             };
             await StimulusQueue.EnqueueAsync(envelope, job.AgentID);
-            EventLog.Append(new StewardEvent
+            // The agent has it. A line missing from the log must not send it again, every two seconds.
+            try
             {
-                StewardID = job.StewardID,
-                AgentID = job.AgentID,
-                Type = StewardEventTypes.Stimulus,
-                Author = "stimulus",
-                Text = $"[{BackgroundJobSource}] {verdict}\n{job.Command}",
-                StimulusID = envelope.EnvelopeID,
-            });
+                EventLog.Append(new StewardEvent
+                {
+                    StewardID = job.StewardID,
+                    AgentID = job.AgentID,
+                    Type = StewardEventTypes.Stimulus,
+                    Author = "stimulus",
+                    Text = $"[{BackgroundJobSource}] {verdict}\n{job.Command}",
+                    StimulusID = envelope.EnvelopeID,
+                });
+            }
+            catch (Exception ex) { _ = ServiceLogError(ex, $"Demiurge: the end of background command {job.JobID} is missing from the log of {job.StewardID}"); }
         }
 
         /// <summary>
@@ -3333,10 +3338,11 @@ namespace Omnipotent.Services.Demiurge
                 }
                 catch (Exception ex) { failure = ex.Message; }
             }
+            if (!HasBrowser(steward)) return $"Web search failed: {failure} There is no computer whose browser could search instead.";
             foreach (var (engine, url) in StewardWebResearch.BrowserSearches(query, timeRange))
             {
                 string? page = await ReadInNewTabAsync(steward, actingAgentID, url, ct);
-                if (page == null) break; // no computer to search with
+                if (page == null) break; // the browser does not answer
                 if (StewardWebResearch.LooksLikeSearchWall(page)) continue;
                 return $"The search service did not work ({failure}), so your desktop browser asked {engine}. "
                     + $"Open a result with web_fetch or in the browser.\n\n{page}";
@@ -3344,30 +3350,59 @@ namespace Omnipotent.Services.Demiurge
             return $"Web search failed: {failure} A search in your desktop browser did not work either.";
         }
 
-        /// <summary>Reads a page in a tab of its own and closes the tab, so the page the agent has open stays as it is.</summary>
+        private bool HasBrowser(Steward steward) => Settings.Get(steward.StewardID).ContainersEnabled && Desktops != null && OperatingSystem.IsWindows();
+
+        /// <summary>Reads a page in a tab of its own and closes that tab, so the page the agent has open stays as it is. Agents
+        /// can share a computer, so which tab is in front by then says nothing: it is known by its ID.</summary>
         private async Task<string?> ReadInNewTabAsync(Steward steward, string actingAgentID, string url, CancellationToken ct)
         {
-            if (!Settings.Get(steward.StewardID).ContainersEnabled || Desktops == null || !OperatingSystem.IsWindows()) return null;
+            if (!HasBrowser(steward)) return null;
+            async Task<List<StewardSensitiveInputPolicy.BrowserTab>?> Tabs()
+            {
+                try { return await ReadBrowserTabsAsync(steward, actingAgentID, ct); }
+                catch (Exception ex) when (ex is not OperationCanceledException) { return null; }
+            }
+            string? mine = null;
+            async Task<int> Mine() => mine == null ? -1 : (await Tabs())?.FindIndex(t => t.ID == mine) ?? -1;
             Task<CommanderToolResult> Browser(string tool, object args) =>
                 DispatchComputerToolAsync(steward, actingAgentID, tool, JsonConvert.SerializeObject(args), ct);
             try
             {
+                var before = await Tabs();
                 if (!(await Browser("computer_navigate", new { url, newTab = true })).Succeeded) return null;
+                mine = OpenedSince(before, await Tabs(), url);
                 try
                 {
-                    CommanderToolResult dom = await Browser("computer_browser_inspect", new { mode = "dom", maxItems = 60 });
+                    async Task<CommanderToolResult> Dom() =>
+                        await Browser("computer_browser_inspect", new { mode = "dom", maxItems = 60, tabIndex = await Mine() });
+                    CommanderToolResult dom = await Dom();
                     // A new tab is handed over before its page is there.
                     for (int i = 0; i < 2 && (!dom.Succeeded || dom.ResultText.Length < 1500); i++)
                     {
                         await Task.Delay(1500, ct);
-                        dom = await Browser("computer_browser_inspect", new { mode = "dom", maxItems = 60 });
+                        dom = await Dom();
                     }
                     return dom.Succeeded ? dom.ResultText : null;
                 }
-                finally { await Browser("computer_browser_action", new { op = "close_tab" }); }
+                finally
+                {
+                    // One tab too many is better than somebody else's page gone.
+                    if (await Mine() is var index and >= 0)
+                        await Browser("computer_browser_action", new { op = "close_tab", tabIndex = index });
+                }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { return null; }
+        }
+
+        /// <summary>The tab that was opened for this address between two looks: the only new one, or the only one there on its
+        /// site when others are new too or the first look failed, as on a computer that was still asleep. Null when that is
+        /// not clear.</summary>
+        internal static string? OpenedSince(IReadOnlyList<StewardSensitiveInputPolicy.BrowserTab>? before, IReadOnlyList<StewardSensitiveInputPolicy.BrowserTab>? after, string url)
+        {
+            var fresh = after?.Where(t => t.ID.Length > 0 && before?.Any(b => b.ID == t.ID) != true).ToList();
+            if (before != null && fresh is [var only]) return only.ID;
+            return fresh?.Where(t => StewardSensitiveInputPolicy.HostOf(t.Url) == StewardSensitiveInputPolicy.HostOf(url)).ToList() is [var one] ? one.ID : null;
         }
 
         /// <summary>
@@ -3821,19 +3856,26 @@ namespace Omnipotent.Services.Demiurge
                     }
                 }
                 ContainerToolAdapter.ContainerToolResult result;
+                if (background is { } launching) BackgroundJobs!.Launching(launching.Job);
                 try { result = await adapter.ExecuteAsync(toolName, background?.ArgsJson ?? argsJson, ct); }
                 catch
                 {
+                    if (background is { } cut) _ = BackgroundJobs!.ConfirmStartAsync(cut.Job, false);
                     await SettleAsync(false, ContainerToolAdapter.ContainerToolFailureKind.Cancelled, null);
                     throw;
                 }
-                if (background is { } started && result.Success && result.Text.Contains(StewardBackgroundJobs.StartedMarker, StringComparison.Ordinal))
+                if (background is { } started)
                 {
-                    BackgroundJobs!.StartedInComputer(started.Job);
-                    result = result with
+                    var became = await BackgroundJobs!.ConfirmStartAsync(started.Job, result.Success && result.Text.Contains(StewardBackgroundJobs.StartedMarker, StringComparison.Ordinal));
+                    result = became switch
                     {
-                        Text = $"Background command {started.Job.JobID} is running in your computer, for at most "
-                            + $"{StewardBackgroundJobs.Spell(started.Job.EndsByUtc!.Value - started.Job.StartedUtc)}. {StewardCommanderTools.BackgroundStartedAdvice}",
+                        StewardBackgroundJobs.Start.Running => new(true, $"Background command {started.Job.JobID} is running in your computer, for at most "
+                            + $"{StewardBackgroundJobs.Spell(started.Job.EndsByUtc!.Value - started.Job.StartedUtc)}. {StewardCommanderTools.BackgroundStartedAdvice}"),
+                        StewardBackgroundJobs.Start.Stopping => new(false, $"Background command {started.Job.JobID} started too late and is being stopped again. "
+                            + "You are told when it has ended; start it again after that."),
+                        StewardBackgroundJobs.Start.Unknown => new(false, $"{result.Text}\nWhether the background command {started.Job.JobID} started is not known. "
+                            + "Look for it with background_jobs or ps before you start it again."),
+                        _ => new(false, $"{result.Text}\nThe background command is not running and will not start later. Nothing of it was carried out, so it can be started again."),
                     };
                 }
                 if (result.WholeText != null)
