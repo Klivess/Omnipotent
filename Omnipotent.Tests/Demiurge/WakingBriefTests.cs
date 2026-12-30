@@ -233,6 +233,17 @@ namespace Omnipotent.Tests.Demiurge
         [InlineData("Open https://example.com/confirm?t=9fK2mPq7Xz4LbT8wRc3Vn6 to go on", "9fK2mPq7Xz4LbT8wRc3Vn6")]
         [InlineData("saved: p\\\"ss w\u00f6rd1 in the file", "ss w\u00f6rd1")]                                       // as JSON writes the vault's own
         [InlineData("https://example.com/?x=p%22ss%20w%C3%B6rd1", "p%22ss")]
+        [InlineData("Your password is: hunter22", "hunter22")]
+        [InlineData("Password (8+ characters): hunter22!", "hunter22")]
+        [InlineData("Password: abc12", "abc12")]
+        [InlineData("Your app password\nabcd efgh ijkl mnop", "efgh")]
+        [InlineData("Secret key\nJBSW Y3DP EHPK 3PXP", "Y3DP")]
+        [InlineData("Recovery phrase: witch collapse practice feed shame open despair creek road again ice least", "despair")]
+        [InlineData("Recovery phrase\n1. witch\n2. collapse\n3. practice\n4. feed\n5. shame\n6. open\n7. despair\n8. creek\n9. road\n10. again\n11. ice\n12. least", "despair")]
+        [InlineData("Open https://example.com/reset/9fK2mPq7Xz4LbT8wRc3Vn6 to go on", "9fK2mPq7Xz4LbT8wRc3Vn6")]
+        [InlineData("{\"label\":\"Client secret\",\"value\":\"plainwordsecret\",\"box\":{\"x\":1}}", "plainwordsecret")]
+        [InlineData("Recovery codes\n8f3k2-2mdqp\nq91xa-77fpl\nz2m4c-0kd8e\nh5t6y-9nbv2\nw3e4r-5tyu6\na1s2d-3fgh4\nk7j8h-6gfd5\nm9n8b-7vcx6", "m9n8b-7vcx6")]
+        [InlineData("Backup codes\n1234 5678\n2345 6789\n3456 7890\n4567 8901\n5678 9012\n6789 0123\n7890 1234\n8901 2345\n9012 3456\n9123 4567", "9123")]
         public void SecretsInOtherShapesAreMaskedToo(string page, string secret)
         {
             string kept = StewardReadHistory.For("computer_browser_inspect", page, KliveAgentSecretGuard.WithKnown(), () => new[] { "p\"ss w\u00f6rd1" })!;
@@ -247,12 +258,31 @@ namespace Omnipotent.Tests.Demiurge
         [InlineData("[{\"tag\":\"input\",\"label\":\"Shop name\",\"value\":\"Paper Garden\"}]")]
         [InlineData("The Galaxy S24 costs 799 EUR, the iPhone15 899 EUR")]
         [InlineData("Upload failed for /workspace/downloads/report-2026-q4-final-version.pdf")]
+        [InlineData("Then this page will open with your team here. The secret is out: we moved.")]
+        [InlineData("https://example.com/watch/9fK2mPq7Xz4LbT8wRc3Vn6")]
         public void WhatOpensNoDoorIsKeptAsItWas(string page) =>
             Assert.Equal(page, StewardReadHistory.For("computer_browser_inspect", page, KliveAgentSecretGuard.WithKnown(), () => Array.Empty<string>()));
 
         [Fact]
-        public void WhatTheDevtoolsAnsweredIsNotKept() => // cookies and storage come out of there
-            Assert.Null(StewardReadHistory.For("computer_cdp", "{\"name\":\"session\"}", KliveAgentSecretGuard.WithKnown(), () => Array.Empty<string>()));
+        public void WhatTheDevtoolsAnsweredIsNotKept() // cookies and storage come out of there; null would keep it as it is
+        {
+            string kept = StewardReadHistory.For("computer_cdp", "sid=opensesame", KliveAgentSecretGuard.WithKnown(), () => Array.Empty<string>())!;
+            Assert.Contains("not kept", kept);
+            Assert.DoesNotContain("opensesame", kept);
+        }
+
+        [Theory] // read_screen puts a hundred characters about its place after each line
+        [InlineData("Your verification code", "482133")]
+        [InlineData("Password", "Hunter22x")]
+        public void ALabelAndWhatStandsBelowItBelongTogetherOnTheScreen(string label, string secret)
+        {
+            string place(int y) => $" bounds={{x:100,y:{y},width:220,height:18}} centre={{x:210,y:{y + 9}}} confidence:90.1\r\n";
+            string kept = StewardReadHistory.For("computer_read_screen", "OCR screen text.\r\n[0] text=\"Welcome back\"" + place(10) + "[1] text=\"" + label + "\"" + place(40)
+                + "[2] text=\"" + secret + "\"" + place(70), KliveAgentSecretGuard.WithKnown(), () => Array.Empty<string>())!;
+            Assert.DoesNotContain(secret, kept);
+            Assert.Contains("Welcome back", kept);
+            Assert.DoesNotContain("confidence", kept);
+        }
 
         [Fact]
         public void LongPagesAreCut_ClipboardsAreNotKept_AndOtherToolsAreLeftAlone()

@@ -193,6 +193,20 @@ public class ToolCallArgumentsTests
         Assert.False(string.IsNullOrWhiteSpace(cut.Problem));
     }
 
+    [Fact] // the output limit cuts off what was written last
+    public void ACompleteCallWithoutArguments_RunsThoughTheOneAfterItWasCutOff()
+    {
+        var (_, caller, _) = ToolCallArguments.Settle(new() { Call("a", ""), Call("b", "{\"path\":\"a.t") }, "length");
+        Assert.Null(caller![0].ArgumentsProblem);
+        Assert.NotNull(caller[1].ArgumentsProblem);
+        (_, caller, _) = ToolCallArguments.Settle(new() { Call("a", "{}"), Call("b", "") }, "length");
+        Assert.NotNull(caller![1].ArgumentsProblem);
+    }
+
+    [Fact]
+    public void WordsBeforeTheObject_AreNoArgument() =>
+        Assert.True(ToolCallArguments.Read("Note: I will write the file. {\"path\":\"a.txt\"}").CanRun);
+
     [Theory] // an argument that stands outside the object is not thrown away
     [InlineData("timeout=5 {\"path\":\"a.txt\"}")]
     [InlineData("path: /tmp/x {\"content\":\"y\"}")]
@@ -219,6 +233,20 @@ public class ToolCallArgumentsTests
         Assert.False((await service.QueryToolSessionAsync("measured", Tools(), maxTokensOverride: 50, compactAboveTokensOverride: 50_000, contextWindowTokensOverride: 62_000)).ContextWasCompacted);
         Say(8); // some 72,000 and 54,000: now it is too long
         Assert.True((await service.QueryToolSessionAsync("measured", Tools(), maxTokensOverride: 50, compactAboveTokensOverride: 50_000, contextWindowTokensOverride: 62_000)).ContextWasCompacted);
+    }
+
+    [Fact] // a window of 128,000 with many tools: cut down at 99,000 before, and renewed only at 102,400
+    public void AConversationIsRenewedBeforeItIsCutDown_ThoughTheToolsAreLarge()
+    {
+        const int window = 128_000, output = 8_192, renewedAt = 102_400;
+        const double measured = 0.75;
+        var tools = Tools();
+        tools[0].function.description = new string('t', 90_000);
+        int toolTokens = Llm.EstimateToolDefinitionTokens(tools);
+        Assert.InRange(toolTokens, 29_000, 31_000);
+        double cutDownAt = (Llm.MessageBudgetInEstimatedTokens(window, output, tools, measured) + toolTokens) * measured;
+        Assert.InRange(cutDownAt, renewedAt + 1, window * 0.9 - output);
+        Assert.Equal(Llm.CalculateToolSessionMessageBudget(window, output, tools), Llm.MessageBudgetInEstimatedTokens(window, output, tools, 0));
     }
 
     [Fact]

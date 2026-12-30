@@ -159,10 +159,20 @@ public class StewardWakeStatusTests
     {
         var resume = new StewardResumeAction { Kind = "work-slice", Summary = "continue" };
 
-        Assert.True(StewardWorkSliceBoundary.ShouldClearConsumedResume(false, resume));
-        Assert.False(StewardWorkSliceBoundary.ShouldClearConsumedResume(true, resume));
-        Assert.False(StewardWorkSliceBoundary.ShouldClearConsumedResume(false,
-            new StewardResumeAction { Kind = "loop-recovery", Summary = "change strategy" }));
+        Assert.True(StewardWorkSliceBoundary.ShouldClearConsumedResume(false, resume, resume));
+        Assert.False(StewardWorkSliceBoundary.ShouldClearConsumedResume(true, resume, resume));
+        var recovery = new StewardResumeAction { Kind = "loop-recovery", Summary = "change strategy" };
+        Assert.False(StewardWorkSliceBoundary.ShouldClearConsumedResume(false, recovery, recovery));
+    }
+
+    [Fact]
+    public void WhatAWakeWritesDownForTheNextOne_IsNotClearedByThatSameWake()
+    {
+        var written = new StewardResumeAction { Kind = "work-slice", Summary = "the provider refused the conversation" };
+
+        Assert.False(StewardWorkSliceBoundary.ShouldClearConsumedResume(false, written, null));
+        Assert.False(StewardWorkSliceBoundary.ShouldClearConsumedResume(false, written,
+            new StewardResumeAction { Kind = "work-slice", Summary = "an older one" }));
     }
 
     [Theory]

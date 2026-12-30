@@ -10,9 +10,14 @@ public static class StewardWorkSliceBoundary
 {
     /// <summary>A work-slice resume is consumed by any wake that gets past the boundary. Its
     /// outcome does not matter: retaining it after a deferred/failed/cancelled wake injects stale
-    /// rollover instructions into the next seed.</summary>
-    public static bool ShouldClearConsumedResume(bool endedAtWorkSlice, StewardResumeAction? resume) =>
-        !endedAtWorkSlice && resume?.Kind == "work-slice";
+    /// rollover instructions into the next seed. One written during this wake is for the next one.</summary>
+    public static bool ShouldClearConsumedResume(bool endedAtWorkSlice, StewardResumeAction? resume, StewardResumeAction? atStart) =>
+        !endedAtWorkSlice && resume?.Kind == "work-slice" && resume.ActionID == atStart?.ActionID;
+
+    /// <summary>For messages that were in a conversation which ended before the model answered them.</summary>
+    internal static string NotReadYet(IEnumerable<string> messages) =>
+        "These arrived just before your last conversation ended, and you have not read or answered them yet:\n"
+        + string.Join("\n", messages.Select(message => "- " + Clip(message, 4000)));
 
     /// <summary>A context boundary is never a completion condition. Once its wake was committed
     /// successfully, the active assignment continues even when no action in that particular slice
@@ -84,8 +89,7 @@ public static class StewardWorkSliceBoundary
             && !StewardPromptHygiene.ContainsContextBookkeeping(modelStatus))
             parts.Add("Agent's last stated status/plan: " + Clip(modelStatus, 1200));
         if (unread is { Count: > 0 })
-            parts.Add("These arrived just before that conversation ended, and you have not read or answered them yet:\n"
-                + string.Join("\n", unread.Select(message => "- " + Clip(message, 4000))) + "\n");
+            parts.Add(NotReadYet(unread) + "\n");
         if (!string.IsNullOrWhiteSpace(lastResult))
             parts.Add($"Latest committed result{(string.IsNullOrWhiteSpace(lastToolName) ? "" : " from " + lastToolName)}: " +
                 Clip(lastResult, 1600));

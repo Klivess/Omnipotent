@@ -21,8 +21,9 @@ namespace Omnipotent.Services.Demiurge
         public static string? For(string toolName, string? text, KliveAgentSecretGuard guard, Func<IEnumerable<string>> vault)
         {
             if (toolName == "computer_clipboard_get") return "computer_clipboard_get succeeded; what the clipboard held is not kept, since it is often a password.";
+            if (toolName == "computer_cdp") return "computer_cdp succeeded; what it answered is not kept, since cookies and keys come out of there.";
             if (!ReadsScreen(toolName) || string.IsNullOrEmpty(text)) return null;
-            try { return Clean(text, guard, vault()); }
+            try { return Clean(toolName == "computer_read_screen" ? OcrPlace.Replace(text, "$1") : text, guard, vault()); }
             // Not knowing what is secret is a reason to keep nothing.
             catch (Exception) { return $"{toolName} succeeded; its content is not kept, because it could not be checked for passwords and codes."; }
         }
@@ -36,14 +37,18 @@ namespace Omnipotent.Services.Demiurge
                 seen = seen.Replace(secret, "[masked:secret]", StringComparison.Ordinal);
             seen = guard.MaskText(seen) ?? "";
             seen = Field.Replace(seen, field => SecretWord.IsMatch(FieldValue.Replace(field.Value, "")) ? FieldValue.Replace(field.Value, "$1[masked:secret]$2") : field.Value);
-            seen = AfterSecretWord.Replace(seen, m => m.Groups["said"].Value.AsSpan().IndexOfAny(':', '=') >= 0 || m.Groups["value"].Value.TrimEnd('.', ':', '?', '!', ')', '\u2026').Any(c => !char.IsLetter(c) && c is not ('-' or '\'' or '\u2019' or '/'))
+            seen = NestedField.Replace(seen, field => SecretWord.IsMatch(FieldValue.Replace(InnerObject.Replace(field.Value[1..^1], ""), "")) ? FieldValue.Replace(field.Value, "$1[masked:secret]$2") : field.Value);
+            seen = WordList.Replace(seen, "$1[masked:phrase]");
+            seen = LettersInFours.Replace(seen, m => NearKeyWord.IsMatch(seen[Math.Max(0, m.Index - 200)..m.Index]) ? "[masked:secret]" : m.Value);
+            seen = AfterSecretWord.Replace(seen, m => m.Groups["said"].Value.AsSpan().IndexOfAny(':', '=') >= 0
+                || m.Groups["value"].Length >= 5 && m.Groups["value"].Value.TrimEnd('.', ':', '?', '!', ')', '\u2026').Any(c => !char.IsLetter(c) && c is not ('-' or '\'' or '\u2019' or '/'))
                 ? m.Groups["said"].Value + "[masked:secret]" : m.Value);
             seen = LongToken.Replace(seen, m => LooksRandom(m.Value) && !InAddressPath(seen, m.Index) ? "[masked:token]" : m.Value);
             seen = CardNumber.Replace(seen, m => PassesCardCheck(m.Value) ? "[masked:card]" : m.Value);
             seen = CardCode.Replace(seen, "$1[masked:code]");
             seen = CodeAfterWord.Replace(seen, "$1[masked:code]");
-            seen = LetterCode.Replace(seen, m => SaysCode.IsMatch(Around(seen, m)) ? "[masked:code]" : m.Value);
-            seen = OneTimeCode.Replace(seen, m => SaysCode.IsMatch(Around(seen, m)) ? "[masked:code]" : m.Value);
+            seen = LetterCode.Replace(seen, m => IsCode(seen, m) ? "[masked:code]" : m.Value);
+            seen = OneTimeCode.Replace(seen, m => IsCode(seen, m) ? "[masked:code]" : m.Value);
             return cut || seen.Length > Kept ? Data_Handling.UnicodeText.Prefix(seen, Kept) + $"… (the beginning of {text.Length:N0} characters)" : seen;
         }
 
@@ -75,8 +80,12 @@ namespace Omnipotent.Services.Demiurge
             int start = index;
             while (start > 0 && !char.IsWhiteSpace(text[start - 1]) && text[start - 1] is not ('"' or '\'' or '<' or '>' or '(')) start--;
             var address = text.AsSpan(start, index - start);
-            return address.Contains("://", StringComparison.Ordinal) && address.IndexOfAny('?', '#', '@') < 0;
+            return address.Contains("://", StringComparison.Ordinal) && address.IndexOfAny('?', '#', '@') < 0 && !SignsIn.IsMatch(address);
         }
+
+        /// <summary>A number or a mix beside a word for a code, or further down a list of recovery codes.</summary>
+        private static bool IsCode(string text, Match m) =>
+            SaysCode.IsMatch(Around(text, m)) || CodeList.IsMatch(text[Math.Max(0, m.Index - 500)..m.Index]);
 
         private static string Around(string text, Match m)
         {
@@ -103,11 +112,24 @@ namespace Omnipotent.Services.Demiurge
         private const string SecretWords = @"pass(?:word|wort|code|phrase)|passwd|pwd|secret|token|(?:api|access|private|secret|license|encryption|security)[ _-]?key|(?:recovery|backup|reset)[ _-]?(?:code|key|phrase)s?|contrase[nñ]a|mot de passe";
         private static readonly Regex SecretWord = new(@"(?<!\p{L})(?:" + SecretWords + @")", RegexOptions.Compiled | RegexOptions.IgnoreCase, Limit);
         /// <summary>"Password: x", "client_secret=x", or the word on one line and x on the next.</summary>
-        private static readonly Regex AfterSecretWord = new(@"(?<said>(?<!\p{L})(?:" + SecretWords + @")[""']?(?:[ \t]*(?:is\b|[:=])[\s""']*|\s*[\r\n]\s*|[ \t]+))(?<value>(?!\[masked)[^\s""'<>,;]{6,})",
+        private static readonly Regex AfterSecretWord = new(@"(?<said>(?<!\p{L})(?:" + SecretWords + @")[""']?(?:[ \t]*\([^()\r\n]{0,60}\))?(?:[ \t]*(?:is\b[ \t]*)?[:=][\s""']*|[ \t]+is\b[\s""']*|[""']?\s*[\r\n][\s""']*|[ \t]+))(?<value>(?!\[masked|is\b)[^\s""'<>,;]{3,})",
             RegexOptions.Compiled | RegexOptions.IgnoreCase, Limit);
         /// <summary>One field as the page helper describes it: its label may stand before or after what is in it.</summary>
         private static readonly Regex Field = new(@"\{[^{}]{1,2000}\}", RegexOptions.Compiled, Limit);
         private static readonly Regex FieldValue = new(@"(""(?:value|text)""\s*:\s*"")(?!\[masked)(?:[^""\\]|\\.)+("")", RegexOptions.Compiled, Limit);
+        /// <summary>The same with an object inside it, such as where it stands. The words of inner objects are not its label.</summary>
+        private static readonly Regex NestedField = new(@"\{[^{}]{0,2000}(?:\{[^{}]{0,300}\}[^{}]{0,2000}){1,6}\}", RegexOptions.Compiled, Limit);
+        private static readonly Regex InnerObject = new(@"\{[^{}]*\}", RegexOptions.Compiled, Limit);
+        /// <summary>What read_screen writes after each line: where it stands. It keeps a label apart from what is below it.</summary>
+        private static readonly Regex OcrPlace = new(@"^\[\d+\] text=(""(?:[^""\\]|\\.)*"") bounds=[^\r\n]*", RegexOptions.Compiled | RegexOptions.Multiline, Limit);
+        /// <summary>"Recovery phrase:" and a dozen or more words, numbered or not.</summary>
+        private static readonly Regex WordList = new(@"((?i:(?:recovery|seed|secret|backup)[ -]?phrase|mnemonic)[^\p{L}]{1,12})(?:[a-z]{3,8}[\s,""]+(?:\d{1,2}[.):]?[\s""]*)?){11,23}[a-z]{3,8}", RegexOptions.Compiled, Limit);
+        /// <summary>"abcd efgh ijkl mnop", as an app password or an authenticator key is shown; ordinary words can look like it.</summary>
+        private static readonly Regex LettersInFours = new(@"(?<![\p{L}\d])(?:[A-Za-z2-7]{4}[ -]){3,}[A-Za-z2-7]{4}(?![\p{L}\d])", RegexOptions.Compiled, Limit);
+        private static readonly Regex NearKeyWord = new(@"password|passcode|secret|(?:setup|security|private|recovery|manual)[ -]?key|authenticator|\bkey\b", RegexOptions.Compiled | RegexOptions.IgnoreCase, Limit);
+        private static readonly Regex CodeList = new(@"\b(?:recovery|backup|one[- ]time|emergency|scratch|reset)[ -]?(?:codes|keys)\b", RegexOptions.Compiled | RegexOptions.IgnoreCase, Limit);
+        /// <summary>The part of an address that says it lets somebody in, so what follows is a key.</summary>
+        private static readonly Regex SignsIn = new(@"/(?:reset|verif|confirm|activat|magic|log-?in|sign-?in|sso|auth|oauth|invit|token|recover|password|set-?password)[\w-]*/", RegexOptions.Compiled | RegexOptions.IgnoreCase, Limit);
         private static readonly Regex LongToken = new(@"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{20,}(?![A-Za-z0-9_-])", RegexOptions.Compiled, Limit);
         private static readonly Regex CodeAfterWord = new(@"((?i:(?<!\p{L})(?:code|passcode|otp|pin)\b(?:[ \t]+is\b)?[\s:=""'\u2013-]{1,6}))(?=[A-Z0-9-]*[A-Z])[A-Z0-9]{4,10}(?:-[A-Z0-9]{3,10}){0,4}(?![\p{L}\d])", RegexOptions.Compiled, Limit);
         /// <summary>A code of letters and digits, so with at least one of each.</summary>

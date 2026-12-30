@@ -1626,6 +1626,14 @@ namespace Omnipotent.Services.KliveLLM
         internal static int InEstimatedTokens(int realTokens, double measuredPerEstimated) =>
             measuredPerEstimated <= 0 ? realTokens : (int)Math.Min(int.MaxValue, realTokens / Math.Clamp(measuredPerEstimated, 0.6, 1.3));
 
+        /// <summary>What <see cref="CalculateToolSessionMessageBudget"/> leaves for messages, with the tools in the same measure as the window.</summary>
+        internal static int MessageBudgetInEstimatedTokens(int contextWindowTokens, int maxOutputTokens, IReadOnlyList<HFWrapper.HFTool>? tools, double measuredPerEstimated)
+        {
+            if (measuredPerEstimated <= 0) return CalculateToolSessionMessageBudget(contextWindowTokens, maxOutputTokens, tools);
+            int prompt = CalculateToolSessionMessageBudget(contextWindowTokens, maxOutputTokens, null);
+            return Math.Max(1, InEstimatedTokens(prompt, measuredPerEstimated) - EstimateToolDefinitionTokens(tools));
+        }
+
         internal static double MeasuredPerEstimated(int promptTokens, IEnumerable<HFWrapper.HFMessage> sent, IReadOnlyList<HFWrapper.HFTool>? tools, double before)
         {
             if (promptTokens < 20_000) return before; // too small to say much
@@ -1895,10 +1903,10 @@ namespace Omnipotent.Services.KliveLLM
                         + EstimateToolDefinitionTokens(tools)
                         + 256;
                     fixedRequestExceedsWindow = fixedRequestTokens >= safeTotal;
-                    preflightMessageBudget = InEstimatedTokens(CalculateToolSessionMessageBudget(
+                    preflightMessageBudget = MessageBudgetInEstimatedTokens(
                         contextWindowTokensOverride.Value,
                         Math.Max(0, maxTokensOverride ?? 0),
-                        tools), session.measuredPerEstimated);
+                        tools, session.measuredPerEstimated);
                     // A real provider window is a hard policy and therefore overrides an old
                     // compactAbove=0 "disable generic compaction" choice made by Demiurge.
                     compactAbove = compactAbove > 0

@@ -195,14 +195,21 @@ namespace Omnipotent.Services.Demiurge
 
         /// <summary>Call under the wake gate when a wake ends. If it did not complete, the stimulus queue is about
         /// to offer its messages again, and a copy left unread here would be a second delivery.</summary>
-        private void ForgetQueueSteers(string stewardID, string wakeID, bool completed)
+        private void ForgetQueueSteers(string stewardID, string wakeID, bool completed, List<string> unanswered)
         {
             if (!steeredByQueue.TryGetValue(stewardID, out var steered) || steered.WakeID != wakeID) return;
             steeredByQueue.TryRemove(stewardID, out _);
-            if (completed || !agentSteerQueue.TryGetValue(stewardID, out var unread)) return;
-            agentSteerQueue.TryUpdate(stewardID, new ConcurrentQueue<string>(unread.Where(text =>
-                !steered.Messages.Any(offered => SameStimulus(text, offered)))), unread);
+            if (completed) return;
+            bool OfferedAgain(string text) => steered.Messages.Any(offered => SameStimulus(text, offered));
+            unanswered.RemoveAll(OfferedAgain);
+            if (!agentSteerQueue.TryGetValue(stewardID, out var unread)) return;
+            agentSteerQueue.TryUpdate(stewardID, new ConcurrentQueue<string>(unread.Where(text => !OfferedAgain(text))), unread);
         }
+
+        /// <summary>What was in a conversation when its wake ended without an answer to it. The next wake goes on in the same
+        /// conversation, where it still stands, or is told it once more in a new one.</summary>
+        private readonly ConcurrentDictionary<string, List<string>> unansweredMessages = new(StringComparer.Ordinal);
+        internal const int UnansweredKept = 20;
 
         /// <summary>
         /// True while THIS process is running a Commander wake for the Steward. Deliberately reads
@@ -655,8 +662,7 @@ namespace Omnipotent.Services.Demiurge
             var handover = new StewardHandoverNote();
             // What was put into the conversation since the model last answered. If it refuses the request that carries them,
             // nobody has read them, and the conversation they are in goes.
-            var unreadFromKlives = new List<string>();
-            var unreadReports = new List<string>();
+            var unread = new List<string>();
             int productiveActions = 0;
             int dispatchedToolCalls = 0;
             int toolCalls = 0, modelTurns = 0;
@@ -794,6 +800,16 @@ namespace Omnipotent.Services.Demiurge
                     if (!promptStart.Continued) protectedBriefMessages++;
                 }
 
+                if (unansweredMessages.TryRemove(stewardID, out var earlier))
+                {
+                    unread.AddRange(earlier);
+                    if (!promptStart.Continued)
+                    {
+                        llm.AppendUserMessageToToolSession(sessionId, StewardWorkSliceBoundary.NotReadYet(earlier));
+                        protectedBriefMessages++;
+                    }
+                }
+
                 if (klivesInvolved)
                 {
                     llm.AppendUserMessageToToolSession(sessionId, instantRepliesOn
@@ -888,7 +904,7 @@ namespace Omnipotent.Services.Demiurge
                                 (instantRepliesOn
                                     ? "He has been sent an instant acknowledgement in your voice. Act on this now; call reply_to_klives with the substance — the answer, the result, or a question — as soon as you have it, this turn if you already can."
                                     : "He is waiting on an answer: call reply_to_klives THIS turn, then carry on working. Do not save your response for the end of the wake."));
-                            unreadFromKlives.Add("Klives, who waits for your answer (reply_to_klives): " + steer.Text);
+                            unread.Add("Klives, who waits for your answer (reply_to_klives): " + steer.Text);
                             klivesInvolved = true;
                             repliedToKlives = false; // a new message earns its own answer
                             interactiveTurns = KlivesInteractiveTurns;
@@ -907,7 +923,7 @@ namespace Omnipotent.Services.Demiurge
                     if (agentSteerQueue.TryGetValue(stewardID, out var aq))
                         while (aq.TryDequeue(out var report))
                         {
-                            unreadReports.Add(report);
+                            unread.Add(report);
                             llm.AppendUserMessageToToolSession(sessionId,
                                 (report.StartsWith("[approval]", StringComparison.Ordinal) || report.StartsWith("[watchdog]", StringComparison.Ordinal)
                                     || report.StartsWith("[computer", StringComparison.Ordinal)
@@ -989,8 +1005,7 @@ namespace Omnipotent.Services.Demiurge
                         }
                         finalModel = model = resp.Model ?? model;
                         Demiurge.KeepRequestsSendable(llm, sessionId, resp.RequestBytes);
-                        unreadFromKlives.Clear();
-                        unreadReports.Clear();
+                        unread.Clear();
                         if (resp.ContextWasCompacted) handover.ConversationWasShortened();
                         handover.Hear(resp.Response);
 
@@ -1426,20 +1441,25 @@ namespace Omnipotent.Services.Demiurge
                 // The model holds less than it was thought to. Ended like any full conversation: the work goes straight on.
                 endedAtWorkSlice = true;
                 await parent.DropConversationAsync(SessionOf(stewardID));
-                parent.RuntimeState.SetResumeAction(stewardID, new StewardResumeAction
+                try
                 {
-                    Kind = "work-slice",
-                    Summary = StewardWorkSliceBoundary.ResumeSummary("the model refused the conversation as too long",
-                        Array.Empty<string?>(), lastCommittedTool, lastCommittedResult, null, handover,
-                        unreadFromKlives.Concat(unreadReports).ToList()),
-                    RecordedBy = "commander",
-                    ToolName = "resume",
-                });
+                    parent.RuntimeState.SetResumeAction(stewardID, new StewardResumeAction
+                    {
+                        Kind = "work-slice",
+                        Summary = StewardWorkSliceBoundary.ResumeSummary("the model refused the conversation as too long",
+                            Array.Empty<string?>(), lastCommittedTool, lastCommittedResult, null, handover, unread),
+                        RecordedBy = "commander",
+                        ToolName = "resume",
+                    });
+                    unread.Clear(); // else told twice
+                }
+                catch (Exception failed) { LogCleanupFailure(stewardID, wakeID, "write down where to go on", failed); }
                 outcomeText = "WORK_SLICE_ROLLOVER: the model refused the conversation as too long. Every result so far was committed.";
                 parent.EventLog.Append(WakeEvt(stewardID, wakeID, StewardEventTypes.Status, "system", outcomeText));
             }
             catch (RemoteLLMException ex)
             {
+                outcome = StewardEventTypes.WakeDeferred; // first: whatever fails below, this wake has completed nothing
                 var failure = StewardProviderFailure.ToExecutionFailure(ex, wakeID);
                 string providerDetail = StewardProviderFailure.Describe(ex);
                 outcomePayloadJson = StewardProviderFailure.ToPayloadJson(ex);
@@ -1451,13 +1471,12 @@ namespace Omnipotent.Services.Demiurge
                 {
                     retryAt = DateTime.UtcNow.AddSeconds(30);
                     await parent.DropConversationAsync(SessionOf(stewardID));
-                    // The queue offers its own messages again. What he wrote and what the agent noted is only in there.
-                    if (handover.Text != null || unreadFromKlives.Count > 0)
+                    if (handover.Text != null)
                         parent.RuntimeState.SetResumeAction(stewardID, new StewardResumeAction
                         {
                             Kind = "work-slice",
                             Summary = StewardWorkSliceBoundary.ResumeSummary("the provider refused the conversation",
-                                Array.Empty<string?>(), lastCommittedTool, lastCommittedResult, null, handover, unreadFromKlives),
+                                Array.Empty<string?>(), lastCommittedTool, lastCommittedResult, null, handover),
                             RecordedBy = "commander",
                             ToolName = "resume",
                         });
@@ -1589,7 +1608,9 @@ namespace Omnipotent.Services.Demiurge
                     lock (WakeGate(stewardID))
                     {
                         stimulusReceipts.Ended(wakeID, outcome == StewardEventTypes.WakeCompleted);
-                        ForgetQueueSteers(stewardID, wakeID, outcome == StewardEventTypes.WakeCompleted);
+                        ForgetQueueSteers(stewardID, wakeID, outcome == StewardEventTypes.WakeCompleted, unread);
+                        unread.RemoveAll(text => text.StartsWith(ComputerNotePrefix, StringComparison.Ordinal)); // about this wake only
+                        if (unread.Count > 0) unansweredMessages[stewardID] = unread.TakeLast(UnansweredKept).ToList();
                         parent.Digests.Update(stewardID, digest =>
                         {
                             if (digest.ActiveWakeID != wakeID) return; // another wake's marker by now
@@ -1682,7 +1703,7 @@ namespace Omnipotent.Services.Demiurge
                                 outcome == StewardEventTypes.WakeCompleted, productiveActions, stuckTrips))
                             parent.RuntimeState.ClearResumeAction(stewardID, startingResumeAction!.ActionID);
                         var consumedResume = parent.RuntimeState.Get(stewardID).Checkpoint.ResumeAction;
-                        if (modelResponses > 0 && StewardWorkSliceBoundary.ShouldClearConsumedResume(endedAtWorkSlice, consumedResume))
+                        if (modelResponses > 0 && StewardWorkSliceBoundary.ShouldClearConsumedResume(endedAtWorkSlice, consumedResume, startingResumeAction))
                             parent.RuntimeState.ClearResumeAction(stewardID, consumedResume!.ActionID);
                     }
                 }

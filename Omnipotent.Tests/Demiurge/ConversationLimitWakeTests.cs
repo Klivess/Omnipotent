@@ -148,6 +148,65 @@ namespace Omnipotent.Tests.Demiurge
             Assert.True(until == null || until < DateTime.UtcNow.AddMinutes(2), $"It rests until {until:O}."); // not the quarter of an hour
         }
 
+        private const string Unusable = "{\"error\":{\"message\":\"messages.3.content: this field is required\",\"code\":400}}";
+        private static List<string> WithTools(FakeProvider provider) => provider.Bodies.Where(b => JObject.Parse(b)["tools"] is JArray { Count: > 0 }).ToList();
+
+        [Fact] // an answer to an approval comes once: no queue offers it again
+        public void ANoticeThatOnlyTheRefusedConversationHeld_IsToldInTheNewOne()
+        {
+            int asked = 0;
+            var provider = Model((body, _) =>
+            {
+                if (JObject.Parse(body)["tools"] is not JArray { Count: > 0 }) return Answer(500, "A digest.", callsATool: false);
+                int n = Interlocked.Increment(ref asked);
+                if (n == 1)
+                {
+                    svc.CommanderRunner.DeliverNotice(steward, "[approval] Klives answered: BLUE-HERON is approved.");
+                    svc.CommanderRunner.TellRunningWake(steward.StewardID, "YOUR-TURN-ENDS-SOON");
+                    return Answer(30_000, "Looking around.", callsATool: true);
+                }
+                return n == 2 ? LlmSendingKit.Json(Unusable, HttpStatusCode.BadRequest) : Answer(20_000, "Done.", callsATool: false);
+            });
+            Assert.NotNull(svc.CommanderRunner.Wake(steward, "Go on."));
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref asked) == 2 && svc.RuntimeState.Get(steward.StewardID).ActiveWakeLease == null, TimeSpan.FromSeconds(60)), Log());
+
+            svc.RuntimeState.RecordDependencyHealth(steward.StewardID, StewardWakeRecovery.DependencyKey("commander"), true, "ok", "the half minute is over");
+            Assert.True(SpinWait.SpinUntil(() => { svc.CommanderRunner.Wake(steward, "Once more."); return Volatile.Read(ref asked) > 2; }, TimeSpan.FromSeconds(60)), Log());
+            Assert.Contains("BLUE-HERON", WithTools(provider)[1]);
+            string fresh = WithTools(provider)[2];
+            Assert.Contains("BLUE-HERON", fresh);
+            Assert.Contains("have not read or answered them yet", fresh);
+            Assert.False(SaidBefore(fresh, "Looking around."));
+            Assert.DoesNotContain("YOUR-TURN-ENDS-SOON", fresh); // that was about the turn of the wake that ended
+        }
+
+        [Fact]
+        public void AWorkerIsToldAgainToo()
+        {
+            var worker = svc.SubAgents.Spawn(steward.StewardID, "commander", StewardAgentTier.Text, "researcher", "Find ten shops.");
+            int asked = 0;
+            var provider = Model((body, _) =>
+            {
+                if (JObject.Parse(body)["tools"] is not JArray { Count: > 0 }) return Answer(500, "A digest.", callsATool: false);
+                int n = Interlocked.Increment(ref asked);
+                if (n == 1)
+                {
+                    svc.SubAgentRunner.Wake(steward, worker, "Leave out BLUE-HERON shops.");
+                    return Answer(30_000, "Looking around.", callsATool: true);
+                }
+                return n == 2 ? LlmSendingKit.Json(Unusable, HttpStatusCode.BadRequest) : Answer(20_000, "Done.", callsATool: false);
+            });
+            Assert.NotNull(svc.SubAgentRunner.Wake(steward, worker, "Begin."));
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref asked) == 2 && svc.RuntimeState.Get(steward.StewardID).ActiveAgentWakeLeases.GetValueOrDefault(worker.AgentID) == null, TimeSpan.FromSeconds(60)), Log());
+
+            svc.RuntimeState.RecordDependencyHealth(steward.StewardID, StewardWakeRecovery.DependencyKey(worker.AgentID), true, "ok", "the half minute is over");
+            Assert.True(SpinWait.SpinUntil(() => { svc.SubAgentRunner.Wake(steward, worker, "Once more."); return Volatile.Read(ref asked) > 2; }, TimeSpan.FromSeconds(60)), Log());
+            string fresh = WithTools(provider)[2];
+            Assert.Contains("BLUE-HERON", fresh);
+            Assert.Contains("have not read or answered them yet", fresh);
+            Assert.False(SaidBefore(fresh, "Looking around."));
+        }
+
         [Fact]
         public void ARateLimitIsNotALongConversation()
         {

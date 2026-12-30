@@ -36,7 +36,7 @@ internal static class ToolCallArguments
     private const int PlaceholderChars = 240;
 
     /// <summary>"timeout=5" or "path: /tmp/x" ahead of the object: an argument that stands outside it.</summary>
-    private static readonly System.Text.RegularExpressions.Regex NamedValue = new(@"[\w-]+\s*(?:=|:(?!//))\s*[^\s`{]");
+    private static readonly System.Text.RegularExpressions.Regex NamedValue = new(@"[\w-]+\s*=\s*[^\s`{]|^\s*[\w-]+\s*:(?!//)\s*[^\s`{]+\s*$");
 
     /// <param name="finishReason">Why the reply ended; "length" means the output limit cut it off.</param>
     internal static Reading Read(string? raw, string? finishReason = null)
@@ -92,7 +92,8 @@ internal static class ToolCallArguments
         {
             if (call == null) continue;
             string id = string.IsNullOrWhiteSpace(call.id) ? NewId() : call.id;
-            var reading = Read(call.function?.arguments, finishReason);
+            // The output limit cuts off what was written last. An empty call before that is one without arguments.
+            var reading = Read(call.function?.arguments, ReferenceEquals(call, calls[^1]) ? finishReason : null);
             if (reading.State == ToolArgumentState.Valid && ReferenceEquals(id, call.id) && IsSendableName(call.function?.name)
                 && ReferenceEquals(reading.Json, call.function!.arguments))
             {
