@@ -73,8 +73,8 @@ namespace Omnipotent.Services.Demiurge.Containers
         }
 
         /// <summary>
-        /// Expands aliases in a tool call's arguments: the top-level <c>ref</c> and a nested
-        /// <c>trigger.ref</c>. Returns the rewritten JSON, or the original when nothing changed;
+        /// Expands aliases in a tool call's arguments: the top-level <c>ref</c>, a nested
+        /// <c>trigger.ref</c> and the <c>ref</c> of each form field. Returns the rewritten JSON, or the original when nothing changed;
         /// <paramref name="unknown"/> names an alias that this desktop never issued.
         /// </summary>
         public static string ExpandArguments(string desktop, string? argsJson, out string? unknown)
@@ -99,6 +99,8 @@ namespace Omnipotent.Services.Demiurge.Containers
             }
             Expand(obj);
             if (obj["trigger"] is JsonObject trigger) Expand(trigger);
+            if (obj["fields"] is JsonArray fields)
+                foreach (var field in fields.OfType<JsonObject>()) Expand(field);
             unknown = missing;
             return changed ? obj.ToJsonString() : argsJson;
         }
@@ -174,7 +176,7 @@ namespace Omnipotent.Services.Demiurge.Containers
             if (total > shown + hidden) sb.Append($" of {total} on the page (inventory capped — scroll or narrow with name/role/css)");
             if (hidden > 0) sb.Append($"; {hidden} hidden omitted");
             if (offscreen > 0) sb.Append($"; {offscreen} off-screen (scroll_into_view or op=click reaches them)");
-            sb.AppendLine(". Act with ref:\"eN\" in browser op=click/fill/type/select/check/hover/focus/press or op=physical_click.");
+            sb.AppendLine(". Act with ref:\"eN\" in browser op=click/fill/fill_form/type/select/check/hover/focus/press or op=physical_click.");
             sb.Append(body);
 
             if (root.TryGetProperty("warnings", out var warnings) && warnings.ValueKind == JsonValueKind.Array && warnings.GetArrayLength() > 0)

@@ -32,7 +32,7 @@ namespace Omnipotent.Services.Demiurge
         {
             "computer_type" => true,
             "computer_cdp" => Lower(args["action"]) == "type",
-            "computer_browser_action" => Lower(args["op"]) is "fill" or "type" or "select",
+            "computer_browser_action" => Lower(args["op"]) is "fill" or "type" or "select" or "fill_form",
             _ => false,
         };
 
@@ -149,6 +149,14 @@ namespace Omnipotent.Services.Demiurge
                 {
                     string target = ((string?)args["target"] ?? "").Trim();
                     if (target is not ("" or "page")) return tabs.FirstOrDefault(t => t.ID == target);
+                }
+                else if (toolName == "computer_browser_action" && Lower(args["op"]) == "fill_form")
+                {
+                    // The refs are in the fields, and one that names no tab, or two that disagree, tell nothing.
+                    var ids = (args["fields"] as JArray ?? new JArray()).OfType<JObject>()
+                        .Select(field => field["ref"]?.Type == JTokenType.String ? (string?)field["ref"] : null)
+                        .Where(fieldRef => !string.IsNullOrEmpty(fieldRef)).Select(fieldRef => TabOfRef(fieldRef!)).Distinct().ToList();
+                    if (ids.Count > 0) return ids.Count > 1 || ids[0] == null ? null : tabs.FirstOrDefault(t => t.ID == ids[0]);
                 }
                 else if (toolName != "computer_navigate" && (string?)args["ref"] is { Length: > 0 } reference)
                 {
@@ -325,7 +333,7 @@ namespace Omnipotent.Services.Demiurge
         /// <summary>The words a click names its control by, or null when it names none.</summary>
         internal static string? NamedTarget(string toolName, JObject args) =>
             toolName is "computer_click_text" or "computer_click_browser_control"
-                || toolName == "computer_browser_action" && Lower(args["op"]) == "click"
+                || toolName == "computer_browser_action" && (Lower(args["op"]) == "click" || PressesToDownload(args))
                 || toolName == "computer_cdp" && Lower(args["action"]) == "click"
                 ? TargetLabels(args).Take(3).FirstOrDefault(label => !string.IsNullOrWhiteSpace(label)) : null;
 
@@ -333,12 +341,19 @@ namespace Omnipotent.Services.Demiurge
         /// can also say what that control is called before it is pressed.</summary>
         internal static bool TargetsPageControl(string toolName, JObject args) =>
             (toolName == "computer_click_browser_control"
-                || toolName == "computer_browser_action" && Lower(args["op"]) is "click" or "press"
+                || toolName == "computer_browser_action" && (Lower(args["op"]) is "click" or "press" || PressesToDownload(args))
                 // Given a point as well, the helper clicks the point and ignores the locator.
                 || toolName == "computer_cdp" && Lower(args["action"]) == "click"
                     && (args["x"] == null || args["y"] == null) && (args["viewportX"] == null || args["viewportY"] == null))
-            && new[] { "ref", "name", "text", "role", "tag", "css", "selector", "label", "placeholder", "testId" }
+            && NamesControl(args);
+
+        private static bool NamesControl(JObject args) =>
+            new[] { "ref", "name", "text", "role", "tag", "css", "selector", "label", "placeholder", "testId" }
                 .Any(field => !string.IsNullOrWhiteSpace((string?)args[field]));
+
+        /// <summary>op=download clicks the control it is given, so it is a click. With an address it presses nothing.</summary>
+        private static bool PressesToDownload(JObject args) =>
+            Lower(args["op"]) == "download" && string.IsNullOrWhiteSpace((string?)args["url"]) && NamesControl(args);
 
         private const string Quote = @"\\?['""`]";
 
@@ -452,6 +467,7 @@ namespace Omnipotent.Services.Demiurge
                     return Lower(args["op"]) switch
                     {
                         "click" => true,
+                        "download" => PressesToDownload(args),
                         "press" => IsCommitKey((string?)args["key"]),
                         "script" => ScriptedCommit.IsMatch(ScriptOf(toolName, args)),
                         _ => false,

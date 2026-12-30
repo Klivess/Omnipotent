@@ -247,6 +247,7 @@ public static class StewardToolContract
             warnings.Add("No 'tier' was given; spawned at TextImageVideo so the worker can use browser and desktop tools. Pass 'tier' explicitly to choose.");
         }
 
+        if (toolName == "computer_browser_action") NormalizeBrowserEntry(arguments, warnings);
         NormalizeWaitCondition(toolName, arguments, schema, warnings);
 
         if (toolName != "update_plan" || arguments["nextSteps"] is not { } supplied) return;
@@ -310,14 +311,18 @@ public static class StewardToolContract
 
         if (!string.IsNullOrEmpty(condition))
         {
-            string? mapped = condition.ToLowerInvariant() switch
+            string lower = condition.ToLowerInvariant();
+            string? mapped = lower switch
             {
-                "loaded" or "load" or "complete" or "domcontentloaded" or "networkidle" or "idle" => "ready",
-                "visible" or "present" or "exists" or "element" => string.IsNullOrEmpty(waitFor) ? null : "selector",
+                "loaded" or "load" or "complete" or "domcontentloaded" => "ready",
+                // "Loaded" is not "idle": the page may still fetch and draw what it shows.
+                "networkidle" or "network_idle" or "network-idle" or "networkidle0" or "networkidle2" or "idle" or "quiet" or "stable" => "settled",
+                "visible" or "present" or "exists" or "element" => !string.IsNullOrEmpty(waitFor) ? "selector"
+                    : BrowserLocators.Any(name => arguments[name] is JValue target && !string.IsNullOrWhiteSpace(ScalarText(target))) ? "ready" : null,
                 "absent" or "hidden" or "removed" or "disappeared" => "gone",
                 "contains" or "hastext" => "text",
                 "navigation" or "urlchange" => "url",
-                _ => null,
+                _ => Allowed(lower) ? lower : null,
             };
             if (mapped != null && !Allowed(condition) && Allowed(mapped))
             {
@@ -342,6 +347,89 @@ public static class StewardToolContract
         if (!Allowed(inferred)) return;
         arguments["condition"] = inferred;
         warnings.Add($"No wait condition was given; inferred condition='{inferred}' from the value supplied.");
+    }
+
+    private static readonly string[] BrowserLocators = { "ref", "name", "text", "role", "tag", "css", "label", "placeholder", "testId" };
+
+    private static string? ScalarText(JToken? token) => token is JValue { Type: not (JTokenType.Null or JTokenType.Undefined) } value
+        ? value.Type == JTokenType.Boolean ? ((bool)value ? "true" : "false") : Convert.ToString(value.Value, CultureInfo.InvariantCulture) : null;
+
+    /// <summary>
+    /// What goes into a page is text to the browser, but models write a quantity as a number and a tick box
+    /// as value:true. A form's fields also come as one object of names and values, or as a JSON string. All of
+    /// them say what was meant, so none of them costs a turn.
+    /// </summary>
+    private static void NormalizeBrowserEntry(JObject arguments, List<string> warnings)
+    {
+        if (arguments["fields"] is JValue { Type: JTokenType.String } written && !string.IsNullOrWhiteSpace((string?)written))
+        {
+            try { arguments["fields"] = ParseJson((string)written!); }
+            catch (JsonException) { return; } // the validator says what a list looks like
+        }
+        if (arguments["fields"] is JObject map)
+        {
+            // Either one field on its own, or {"Email":"a@b.c","I accept the terms":true}.
+            arguments["fields"] = map.Properties().Any(p => p.Name is "value" or "values" or "checked" || BrowserLocators.Contains(p.Name) && p.Name is not ("name" or "text" or "role"))
+                ? new JArray(map.DeepClone())
+                : new JArray(map.Properties().Select(p => p.Value is JObject described && described.DeepClone() is JObject field
+                    ? NamedField(field, p.Name)
+                    : new JObject { ["label"] = p.Name, [p.Value is JArray ? "values" : "value"] = p.Value.DeepClone() }));
+            warnings.Add("Read 'fields' as a list of {label, value}; pass it that way.");
+        }
+
+        bool Names(JToken? holder) => BrowserLocators.Any(name => !string.IsNullOrWhiteSpace(ScalarText(holder?[name])));
+        // Providers that fill in every argument send fields of nothing but blanks.
+        foreach (var blank in (arguments["fields"] as JArray ?? new JArray()).OfType<JObject>().Where(f => !Names(f)
+                     && f.Properties().All(p => p.Value is JArray { Count: 0 } || string.IsNullOrWhiteSpace(ScalarText(p.Value)) || p.Value.Type is JTokenType.Boolean or JTokenType.Integer)).ToList())
+            blank.Remove();
+        string op = (ScalarText(arguments["op"]) ?? "").Trim();
+        if (arguments["fields"] is JArray { Count: > 0 } && op is "" or "fill" or "type" && !Names(arguments))
+        {
+            arguments["op"] = "fill_form";
+            warnings.Add("Used op 'fill_form' because 'fields' was given.");
+        }
+
+        TextValue(arguments);
+        foreach (var field in (arguments["fields"] as JArray ?? new JArray()).OfType<JObject>())
+        {
+            foreach (var (other, name) in new[] { ("selector", "css"), ("title", "label"), ("field", "label") })
+                if (field.Property(other, StringComparison.Ordinal) is { } spelled)
+                {
+                    if (field.Property(name, StringComparison.Ordinal) == null) field[name] = spelled.Value.DeepClone();
+                    spelled.Remove();
+                }
+            // An id is no locator here, but a selector says the same.
+            if (!Names(field) && ScalarText(field["id"]) is { Length: > 0 } id) field["css"] = $"[id=\"{id.Replace("\\", "\\\\").Replace("\"", "\\\"")}\"]";
+            if (field["value"] is JValue { Type: JTokenType.Boolean } tick && field.Property("checked", StringComparison.Ordinal) == null)
+            {
+                field["checked"] = (bool)tick;
+                field.Remove("value");
+            }
+            else if (field["value"] is JArray several && field.Property("values", StringComparison.Ordinal) == null)
+            {
+                field["values"] = several.DeepClone();
+                field.Remove("value");
+            }
+            TextValue(field);
+            if (field["checked"] is JValue { Value: false } && !string.IsNullOrWhiteSpace(ScalarText(field["value"]))) field.Remove("checked");
+            // An empty placeholder says nothing about the field, unlike an empty value, which clears it.
+            foreach (var property in field.Properties().Where(p => p.Value.Type is JTokenType.Null or JTokenType.Undefined).ToList()) property.Remove();
+        }
+
+        static JObject NamedField(JObject field, string label)
+        {
+            if (!BrowserLocators.Any(name => field.Property(name, StringComparison.Ordinal) != null)) field["label"] = label;
+            return field;
+        }
+
+        static void TextValue(JObject holder)
+        {
+            foreach (string name in new[] { "value", "text" })
+                if (holder[name] is JValue { Type: JTokenType.Integer or JTokenType.Float or JTokenType.Boolean } value) holder[name] = ScalarText(value);
+            if (holder["values"] is JArray list)
+                for (int i = 0; i < list.Count; i++)
+                    if (list[i] is JValue { Type: JTokenType.Integer or JTokenType.Float or JTokenType.Boolean } value) list[i] = ScalarText(value);
+        }
     }
 
     private static JToken NormalizePlanStep(JObject item)

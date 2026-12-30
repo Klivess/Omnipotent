@@ -3600,11 +3600,11 @@ namespace Omnipotent.Services.Demiurge
                 return new CommanderToolResult(result.Text)
                 {
                     Succeeded = result.Success,
-                    AuditText = result.Success && toolName is
+                    AuditText = result.AuditText ?? (result.Success && toolName is
                         "computer_browser_inspect" or "computer_browser_action" or "computer_cdp" or
                         "computer_clipboard_get" or "computer_read_screen" or "computer_window_state"
                         ? $"{toolName} succeeded; live contents were omitted from durable history because they may contain form values, verification codes, or credentials."
-                        : null,
+                        : null),
                     Jpeg = result.Jpeg,
                     Frames = result.Frames,
                     FrameWidth = result.Width,
