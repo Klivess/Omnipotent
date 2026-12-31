@@ -620,7 +620,11 @@ public sealed class StewardFileStore
                         && Directory.Exists(Path.Combine(root, path)))
                     && File.Exists(Path.Combine(root, ".klive", "manifest.json")))
                 {
-                    if (!currentManifests.ContainsKey(stewardID)) ManifestChanged(stewardID); // the last changes before a restart
+                    if (!currentManifests.ContainsKey(stewardID)) // the last changes before a restart, and what was being deleted then
+                    {
+                        ManifestChanged(stewardID);
+                        if (Directory.Exists(Path.Combine(root, ".klive", "trash"))) EmptyTrashInBackground(stewardID);
+                    }
                     return;
                 }
             foreach (string path in ScaffoldDirectories)
@@ -1009,9 +1013,12 @@ public sealed class StewardFileStore
             ManifestChanged(stewardID);
         }
         finally { gate.Release(); }
-        if (!isFile) _ = Task.Factory.StartNew(() => EmptyTrash(stewardID), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        if (!isFile) EmptyTrashInBackground(stewardID);
         return true;
     }
+
+    private void EmptyTrashInBackground(string stewardID) =>
+        _ = Task.Factory.StartNew(() => EmptyTrash(stewardID), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
     /// <summary>Where a deleted folder goes until all of it is gone. No look and no listing goes there, so nobody waits for
     /// that: with the thousands of files of a package tree it takes minutes on the server's disk.</summary>
@@ -1029,8 +1036,14 @@ public sealed class StewardFileStore
         gate.Wait();
         try
         {
-            // Everything in it, so that what could not be deleted the last time goes now.
-            foreach (string folder in Directory.GetDirectories(Trash(stewardID))) TryDeleteDirectory(folder);
+            // Everything in it, so that what could not be deleted the last time goes now. Listed under the Steward's gate: a
+            // deletion that is under way holds it, and may still put its folder back.
+            string[] folders;
+            var working = Gate("steward:" + stewardID);
+            working.Wait();
+            try { folders = Directory.GetDirectories(Trash(stewardID)); }
+            finally { working.Release(); }
+            foreach (string folder in folders) TryDeleteDirectory(folder);
         }
         catch (Exception ex) { log($"Deleted folders of {stewardID} are still on the disk: {ex.Message}"); }
         finally { gate.Release(); }
@@ -1522,14 +1535,16 @@ public sealed class StewardFileStore
         // Read after the disk: what was recorded meanwhile and is missing above is asked itself before it counts as gone.
         // One file has two records when it was once written under a name that differs in the case of a letter SQLite does not fold.
         var records = new Dictionary<string, StewardFileEntry>(StringComparer.OrdinalIgnoreCase);
-        var twice = new List<StewardFileEntry>();
+        var twice = new List<(StewardFileEntry Kept, StewardFileEntry Second)>();
         var names = new Lazy<HashSet<string>>(() => onDisk.Select(e => e.Path).ToHashSet(StringComparer.Ordinal));
         foreach (var record in LoadEntriesIn(stewardID, folder, recursive))
         {
             if (records.TryAdd(record.Path, record)) continue;
+            // The one of who made it stays, under the name on the disk: the other came from a look that did not find it.
             bool better = names.Value.Contains(record.Path);
-            twice.Add(better ? records[record.Path] : record);
-            if (better) records[record.Path] = record;
+            var (kept, second) = better ? (record, records[record.Path]) : (records[record.Path], record);
+            twice.Add((kept, second));
+            records[record.Path] = kept;
         }
         var differences = new List<Difference>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1571,8 +1586,32 @@ public sealed class StewardFileStore
 
         var gate = Gate("steward:" + stewardID);
         gate.Wait();
-        try { return Apply(stewardID, [.. twice.Select(second => new Difference(second.Path, null, second)), .. StillTrue(stewardID, root, differences, audited)]); }
+        try
+        {
+            if (twice.Count > 0) MergeLocked(stewardID, twice);
+            return Apply(stewardID, StillTrue(stewardID, root, differences, audited));
+        }
         finally { gate.Release(); }
+    }
+
+    /// <summary>Makes one record of two of the same file. Who made it, and what was noted of it, comes from the one that says so.</summary>
+    private void MergeLocked(string stewardID, List<(StewardFileEntry Kept, StewardFileEntry Second)> twice)
+    {
+        using var connection = OpenConnection();
+        using var transaction = connection.BeginTransaction();
+        foreach (var (kept, second) in twice)
+        {
+            if (LoadEntry(connection, stewardID, kept.Path, transaction) is not { } one || one.FileID != kept.FileID
+                || LoadEntry(connection, stewardID, second.Path, transaction) is not { } other || other.FileID != second.FileID) continue;
+            DeleteEntry(connection, transaction, stewardID, other.Path);
+            bool known = one.CreatedBy.Type != StewardFileActorType.Unknown || other.CreatedBy.Type == StewardFileActorType.Unknown;
+            UpsertEntry(connection, transaction, CloneEntry(one, createdBy: known ? null : other.CreatedBy, createdUtc: known ? null : other.CreatedUtc,
+                modifiedBy: one.ModifiedBy.Type == StewardFileActorType.Unknown ? other.ModifiedBy : null, origin: known ? null : other.Origin,
+                description: string.IsNullOrWhiteSpace(one.Description) ? other.Description : null, important: one.Important || other.Important));
+            InsertAudit(connection, transaction, stewardID, StewardFileOperation.Metadata, one.Path, StewardFileActor.System, null, one.Size, "two records of one file became one");
+        }
+        transaction.Commit();
+        ManifestChanged(stewardID);
     }
 
     // The names a managed operation gives a file for as long as it holds the gate.
@@ -1583,18 +1622,24 @@ public sealed class StewardFileStore
     /// source, so a file that replaced another may look older than what was seen before.</summary>
     private List<Difference> StillTrue(string stewardID, string root, List<Difference> differences, long audited)
     {
+        // An event of a folder says something of what is in it only when all of it came or went at once. Asked about each file
+        // in a folder that was merely made or noticed meanwhile, a slow disk holds up every other operation for hours.
         var touched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var cameOrWent = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         using (var connection = OpenConnection())
         using (var command = connection.CreateCommand())
         {
-            command.CommandText = "SELECT path,previous_path FROM file_events WHERE steward_id=$steward AND event_id > $after";
+            command.CommandText = "SELECT path,operation,previous_path FROM file_events WHERE steward_id=$steward AND event_id > $after";
             command.Parameters.AddWithValue("$steward", stewardID);
             command.Parameters.AddWithValue("$after", audited);
             using var reader = command.ExecuteReader();
             while (reader.Read())
             {
                 touched.Add(reader.GetString(0));
-                if (NullableString(reader, 1) is { } previous) touched.Add(previous);
+                if ((StewardFileOperation)reader.GetInt32(1) is not (StewardFileOperation.Delete or StewardFileOperation.Move
+                    or StewardFileOperation.Copy or StewardFileOperation.ReconcileDelete)) continue;
+                cameOrWent.Add(reader.GetString(0));
+                if (NullableString(reader, 2) is { } previous) cameOrWent.Add(previous);
             }
         }
         var gone = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -1609,7 +1654,7 @@ public sealed class StewardFileStore
                     gone.Add(difference.Path);
                 }
             }
-            else if (IsAtOrBelow(touched, difference.Path) || difference.Known == null && OwnTemporaryName.IsMatch(difference.Path))
+            else if (touched.Contains(difference.Path) || IsAtOrBelow(cameOrWent, difference.Path) || difference.Known == null && OwnTemporaryName.IsMatch(difference.Path))
             {
                 if (!TryState(PhysicalPath(root, difference.Path), out DiskState? now) || now is not { } state
                     || difference.Known is { } known && IsSame(known, state)) continue;
@@ -2202,18 +2247,18 @@ CREATE INDEX IF NOT EXISTS idx_upload_items_session ON upload_items(session_id,p
             }));
         foreach (string physical in paths)
         {
-            if ((File.GetAttributes(physical) & FileAttributes.ReparsePoint) != 0) continue;
-            bool directory = Directory.Exists(physical);
-            var info = directory ? null : new FileInfo(physical);
-            DateTime modified = directory ? Directory.GetLastWriteTimeUtc(physical) : info!.LastWriteTimeUtc;
             string relative = Path.GetRelativePath(root, physical).Replace('\\', '/');
+            // What was deleted, and what agents make and delete in here all the time, is not there any more.
+            if (relative.StartsWith(".klive/trash", StringComparison.OrdinalIgnoreCase) || !TryState(physical, out DiskState? found) || found is not { } state) continue;
+            bool directory = state.Kind == StewardFileKind.Directory;
+            DateTime modified = state.Modified;
             results.Add(new StewardFileEntry
             {
                 FileID = "managed:" + relative.ToLowerInvariant(),
                 StewardID = stewardID,
                 Path = relative,
                 Kind = directory ? StewardFileKind.Directory : StewardFileKind.File,
-                Size = info?.Length ?? 0,
+                Size = state.Size,
                 MimeType = directory ? "inode/directory" : "application/json",
                 FileSystemModifiedUtc = modified,
                 CreatedUtc = modified,
@@ -2491,7 +2536,17 @@ CREATE INDEX IF NOT EXISTS idx_upload_items_session ON upload_items(session_id,p
     };
     private static DateTime FileSystemTime(string physicalRoot, StewardFileKind kind) => kind == StewardFileKind.Directory
         ? Directory.GetLastWriteTimeUtc(physicalRoot) : File.GetLastWriteTimeUtc(physicalRoot);
-    private static void TryDeleteFile(string path) { try { if (File.Exists(path)) File.Delete(path); } catch { } }
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (!File.Exists(path)) return;
+            // Windows deletes no file that is read-only.
+            try { File.Delete(path); }
+            catch (UnauthorizedAccessException) { File.SetAttributes(path, FileAttributes.Normal); File.Delete(path); }
+        }
+        catch { }
+    }
     private static void TryDeleteDirectory(string path)
     {
         for (int attempt = 1; ; attempt++)
@@ -2500,13 +2555,14 @@ CREATE INDEX IF NOT EXISTS idx_upload_items_session ON upload_items(session_id,p
                 if (Directory.Exists(path)) Directory.Delete(path, true);
                 return;
             }
-            catch (UnauthorizedAccessException) when (attempt == 1)
+            catch (Exception ex) when (attempt == 1 && ex is UnauthorizedAccessException or IOException)
             {
-                // Windows deletes no file that is read-only, as git makes its own.
+                // Windows deletes nothing that is read-only, as git makes its own files. Of a folder it says that the disk failed.
                 try
                 {
-                    foreach (string file in Directory.EnumerateFiles(path, "*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint }))
-                        if ((File.GetAttributes(file) & FileAttributes.ReadOnly) != 0) File.SetAttributes(file, FileAttributes.Normal);
+                    var everything = new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint };
+                    foreach (var entry in new DirectoryInfo(path).EnumerateFileSystemInfos("*", everything).Prepend(new DirectoryInfo(path)))
+                        if ((entry.Attributes & FileAttributes.ReadOnly) != 0) entry.Attributes &= ~FileAttributes.ReadOnly;
                 }
                 catch { }
             }

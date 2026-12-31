@@ -213,6 +213,20 @@ namespace Omnipotent.Tests.KliveLLM
             Assert.True(Mean(after, r => r.KlivesWaits) < Mean(before, r => r.KlivesWaits) + 3);
         }
 
+        /// <summary>Eight background conversations with answers of minutes, and always one of them waiting. Counted from when it
+        /// was asked for, each is overdue when the one before it ends, and their next turns are held back by no seat: they had
+        /// two or three slots for good, and Klives waited minutes for one.</summary>
+        [Theory]
+        [InlineData(9)]
+        [InlineData(16)]
+        public void ABacklogOfBackgroundCalls_LeavesTheAgentsTheirSlots_AndKlivesHis(int agents)
+        {
+            var (before, after) = BeforeAndAfter(LongToolCalls(agents) with { BackgroundCalls = 8 });
+            Assert.True(after.Sum(r => r.CompletedTurns) > before.Sum(r => r.CompletedTurns) * 2);
+            Assert.True(Mean(after, r => r.KlivesWaits) < 15);
+            Assert.True(after.SelectMany(r => r.KlivesWaits).Max() < 60);
+        }
+
         private (List<Result> Before, List<Result> After) BeforeAndAfter(SimulationOptions options)
         {
             var before = Task.Run(() => Runs(options with { NewcomersUseIdleSlots = false }, 3));
@@ -262,6 +276,7 @@ namespace Omnipotent.Tests.KliveLLM
             int Seed = 20260914,
             int CrowdedAt = 0,                    // with this many wakes under way the provider keeps a prefix a fifth as long
             TimeSpan BackgroundAnswer = default,  // zero: no background readings
+            int BackgroundCalls = 1,              // how many of them there are at once
             TimeSpan QuestionEvery = default,     // zero: no short questions
             double LongToolShare = 0d,            // of an agent's turns, how many are followed by a tool call of minutes
             TimeSpan KlivesEvery = default,       // zero: Klives asks nothing
@@ -404,6 +419,8 @@ namespace Omnipotent.Tests.KliveLLM
                         TurnsLeft = options.TurnsPerWake,
                         LastCompletedAt = Start,
                     });
+                for (int more = 2; more <= options.BackgroundCalls; more++)
+                    conversations.Add(new Conversation { Id = "omniscience-bg-read" + more, Class = AIRouterWorkClass.Background, ReadyAt = Start.AddSeconds(5 + more), TurnsLeft = 6, LastCompletedAt = Start });
                 if (options.BackgroundAnswer > TimeSpan.Zero)
                     conversations.Add(new Conversation { Id = "omniscience-bg-read", Class = AIRouterWorkClass.Background, ReadyAt = Start.AddSeconds(5), TurnsLeft = 6, LastCompletedAt = Start });
                 if (options.QuestionEvery > TimeSpan.Zero)

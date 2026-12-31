@@ -452,6 +452,7 @@ namespace Omnipotent.Tests.KliveLLM
             // when it is returned nobody is warm and only the order of the bands is left to decide.
             var clock = new LimiterClock(T0);
             var limiter = new AIRouterFairUseLimiter(1, 240, 10_000_000, clock.Now, clock.DelayAsync, MeterWithEvidence());
+            limiter.SetNewcomersUseIdleSlots(false); // or whoever is overdue after three minutes would go ahead of the agent
             limiter.SetMode(AIRouterSchedulerMode.Enforce);
             var holder = await limiter.AcquireAsync(1_000, Ticket("holder#e1|qwen"));
 

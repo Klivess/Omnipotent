@@ -471,9 +471,12 @@ namespace Omnipotent.Services.KliveBot_Discord
             {
                 if (part.Length == 0) return;
                 string opened = block;
-                foreach (string line in part.Split('\n').Select(l => l.Trim()).Where(l => l.StartsWith("```")))
-                    if (block != null) block = null;
-                    else if (line.IndexOf("```", 3, StringComparison.Ordinal) < 0) block = line.Length <= MostOfABlockLine ? line : "```";
+                for (int at = part.IndexOf("```", StringComparison.Ordinal); at >= 0; at = part.IndexOf("```", at + 3, StringComparison.Ordinal))
+                {
+                    if (block != null) { block = null; continue; }
+                    string language = part.Substring(at + 3).Split('\n')[0].Trim();
+                    block = language.Length <= MostOfABlockLine - 3 && language.All(c => char.IsLetterOrDigit(c) || c is '+' or '#' or '-' or '_') ? "```" + language : "```";
+                }
                 parts.Add((opened == null ? "" : opened + "\n") + part + (block == null ? "" : "\n```"));
             }
             if (parts.Count == 0) parts.Add("(no reply)");

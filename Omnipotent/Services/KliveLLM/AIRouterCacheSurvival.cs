@@ -103,15 +103,16 @@
         private double recentReusable;
         private double recentHits;
 
-        /// <summary>The share of the latest continuations, some fifty of them, that were served from cache. The decayed one
-        /// above takes an hour to notice a provider that forgets.</summary>
+        /// <summary>The share of the latest continuations, some hundred of them, that were served from cache. The decayed one
+        /// above takes an hour to notice a provider that forgets. Fewer of them, or a stricter limit, and a provider that
+        /// loses one in twenty by chance would count as forgetting for a fifth of the day.</summary>
         private double latelyServed = 1d;
-        private const double LatelyWeight = 0.04;
+        private const double LatelyWeight = 0.02, Forgets = 0.88, KeepsAgain = 0.92;
         private bool keepsPrefixes = true;
         private DateTime forgotAtUtc;
         /// <summary>How long a provider that forgot is not trusted again. Until then only short gaps are tried, and those
         /// come back served even from one that forgets after a minute.</summary>
-        internal static readonly TimeSpan ForgottenFor = TimeSpan.FromMinutes(20);
+        internal static readonly TimeSpan ForgottenFor = TimeSpan.FromMinutes(45);
 
         private long samples;
         private long reusableSamples;      // dispatches that HAD a prefix worth reusing
@@ -352,8 +353,8 @@
                 if (gap > KliveLLM.BriefSessionIdleLimit) return;
 
                 latelyServed += LatelyWeight * ((hit ? 1d : 0d) - latelyServed);
-                if (latelyServed < WorstShareOfHits) { keepsPrefixes = false; forgotAtUtc = nowUtc; }
-                else if (latelyServed > (1d + WorstShareOfHits) / 2 - 0.01 && nowUtc - forgotAtUtc >= ForgottenFor) keepsPrefixes = true;
+                if (latelyServed < Forgets) { keepsPrefixes = false; forgotAtUtc = nowUtc; }
+                else if (latelyServed > KeepsAgain && nowUtc - forgotAtUtc >= ForgottenFor) keepsPrefixes = true;
 
                 reusableSamples++;
                 recentReusable += 1d;

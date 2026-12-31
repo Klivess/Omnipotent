@@ -396,6 +396,70 @@ namespace Omnipotent.Tests.KliveLLM
             else Assert.Null(began);
         }
 
+        /// <summary>One in twenty prefixes is lost by chance on a good day. That is not a provider that forgets.</summary>
+        [Fact]
+        public void PrefixesLostByChance_AreNotTakenForAProviderThatForgets()
+        {
+            var meter = new PrefixSurvivalMeter();
+            var chance = new Random(7);
+            int forgetting = 0;
+            const int turns = 5_000;
+            for (int i = 0; i < turns; i++)
+            {
+                Pair(meter, $"p{i}", TimeSpan.FromSeconds(20), kept: chance.NextDouble() >= 0.05, T0.AddSeconds(i * 36));
+                if (!meter.KeepsPrefixes) forgetting++;
+            }
+            Assert.InRange(forgetting, 0, turns / 10);
+        }
+
+        /// <summary>Speech for background work goes ahead after 90 seconds, also of a slot kept for a returning conversation.
+        /// A background answer that is still being written does not change that.</summary>
+        [Fact]
+        public async Task SpeechPastItsLimit_TakesAKeptSlot_BesideABackgroundCall()
+        {
+            var limiter = Limiter();
+            (await AtOnce(limiter, Agent("second"))).Dispose(); // a returning conversation may take the last slot
+            clock.Advance(TimeSpan.FromSeconds(61));
+            var reading = await AtOnce(limiter, Background("reading"));
+            reading.PrefillIsOver();
+            var first = await AtOnce(limiter, Agent("first"));
+            first.PrefillIsOver();
+            var second = await AtOnce(limiter, Agent("second"));
+            second.PrefillIsOver();
+            var speech = clock.Enqueue(limiter, 1, new("speech", AIRouterWorkClass.Background, AIRouterSlotIntent.Turn) { NoPrefix = true, ParkCeiling = TimeSpan.FromSeconds(90) });
+            clock.Advance(TimeSpan.FromSeconds(91));
+            Assert.Empty(clock.Settle());
+            second.Dispose(); // and its slot is kept for its next turn
+            Assert.Same(speech, Assert.Single(clock.Settle()));
+            (await speech.Lease).Dispose();
+            first.Dispose();
+            reading.Dispose();
+            Assert.Equal(0, limiter.Describe().InFlight);
+        }
+
+        /// <summary>The next turn of a background conversation waits for no seat. With an answer of minutes in every slot
+        /// Klives would wait for all of that.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task BackgroundConversations_LeaveASlotFree_BesideEachOther(bool on)
+        {
+            var limiter = Limiter();
+            limiter.SetNewcomersUseIdleSlots(on);
+            foreach (string key in new[] { "one", "two", "three" })
+            {
+                (await AtOnce(limiter, Background(key))).Dispose();
+                clock.Advance(TimeSpan.FromSeconds(61)); // a first turn waits while another conversation has only just ended
+            }
+            var turns = new[] { "one", "two", "three" }.Select(key => clock.Enqueue(limiter, 1_000, Background(key))).ToList();
+            var granted = clock.Settle().Concat(turns.Where(t => t.Lease.IsCompleted)).Distinct().ToList();
+            Assert.Equal(on ? 2 : 3, granted.Count);
+            foreach (var turn in granted) (await turn.Lease).Dispose();
+            clock.Settle();
+            foreach (var turn in turns.Except(granted)) (await turn.Lease).Dispose();
+            Assert.Equal(0, limiter.Describe().InFlight);
+        }
+
         [Theory]
         [InlineData(true)]
         [InlineData(false)]

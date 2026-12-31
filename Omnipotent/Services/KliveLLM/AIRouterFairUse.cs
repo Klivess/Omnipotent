@@ -98,6 +98,8 @@
         private int coldInFlight;
         private int oneShotInFlight;
         private int backgroundInFlight;
+        // When the last long call of each kind ended.
+        private DateTime oneShotEndedAt, backgroundEndedAt;
 
         /// <summary>A buffered answer shows nothing until it is whole, so its cold prefill counts as over after this.
         /// Not after the measured cold service time: a few short questions pull that average down to seconds, and
@@ -593,8 +595,10 @@
                         waiter.HeldBackBy(penaltyUntilUtc > now ? "cool-off" : "rate-window", now);
                         continue;
                     }
-                    bool pastDeadline = now >= residency.Deadline(waiter.Info, waiter.EnqueuedAt, lifetime);
-                    if (!HasCapacityForLocked(waiter, now, pastDeadline, out string reason))
+                    bool pastDeadline = now >= residency.Deadline(waiter.Info, waiter.EnqueuedAt, lifetime)
+                        && !(newcomersUseIdleSlots && AIRouterResidencyScheduler.IsSlackOnly(waiter.Info.Class) && !waiter.Info.IsPrefixless
+                            && SlackInFlightLocked(waiter.Info.Class, now) > 0);
+                    if (!HasCapacityForLocked(waiter, now, pastDeadline, out string reason) || enforcing && WouldCrowdKlivesOutLocked(waiter, now, out reason))
                     {
                         waiter.HeldBackBy(reason, now);
                         continue;
@@ -665,6 +669,15 @@
             => !SeparatePermitsLocked(now) ? oneShotInFlight + backgroundInFlight
                 : cls == AIRouterWorkClass.Background ? backgroundInFlight : oneShotInFlight;
 
+        /// <summary>The next turn of a background conversation is held back by no other rule, and an answer takes minutes: with
+        /// one in every slot Klives waited for all of that. Beside another of its kind it leaves a slot free.</summary>
+        private bool WouldCrowdKlivesOutLocked(Waiter waiter, DateTime now, out string reason)
+        {
+            reason = "leaves-a-slot";
+            return newcomersUseIdleSlots && AIRouterResidencyScheduler.IsSlackOnly(waiter.Info.Class) && !waiter.Info.IsPrefixless
+                && maxParallel - inFlight < 2 && SlackInFlightLocked(waiter.Info.Class, now) > 0;
+        }
+
         /// <summary>
         /// What the separate permits let in on top of the old rules must leave one slot free, not counting the slots kept
         /// for Klives or for returning conversations, so that a warm turn does not wait for it. That is a one-shot
@@ -674,10 +687,12 @@
         /// </summary>
         private bool TakesTheLastSlotLocked(Waiter waiter, DateTime now)
         {
-            if (!SeparatePermitsLocked(now) || IsOverdueSlack(waiter, now)) return false;
+            if (!SeparatePermitsLocked(now)) return false;
             AIRouterWorkTicket info = waiter.Info;
             bool besideTheOther = AIRouterResidencyScheduler.IsSlackOnly(info.Class)
                 && (info.Class == AIRouterWorkClass.Background ? oneShotInFlight : backgroundInFlight) > 0;
+            // Beside one of the other kind it does leave a slot: with both kinds waiting in numbers the agents had one of three.
+            if (!besideTheOther && IsOverdueSlack(waiter, now)) return false;
             if (!besideTheOther && (IsOverdueShortQuestion(waiter, now)
                 || !inFlightLeases.Any(l => !l.WasResident && !l.HoldsColdPermit && !l.Info.IsPrefixless))) return false;
             int free = Math.Min(maxParallel - inFlight, BackgroundParallelLocked(now) - (inFlight - liveInFlight));
@@ -776,11 +791,13 @@
             && now >= waiter.EnqueuedAt + AIRouterResidencyScheduler.ShortQuestionPatience
             && (newcomersUseIdleSlots || shortQuestionsCatchUp && ReservedSlotsLocked(now) == 0);
 
-        /// <summary>A long question or a background call that the agents have kept out for minutes. One of a kind runs at a
-        /// time, so this gives them a share of one slot and no more.</summary>
+        /// <summary>A long question or a background call that the agents have kept out for minutes. The minutes are counted
+        /// from the end of the last of its kind: with fifty waiting, each would otherwise be overdue when the one before it
+        /// ended, and the agents would have two slots for as long as that goes on.</summary>
         private bool IsOverdueSlack(Waiter waiter, DateTime now) => newcomersUseIdleSlots
-            && AIRouterResidencyScheduler.IsSlackOnly(waiter.Info.Class) && !waiter.Info.IsPrefixless
-            && now >= waiter.EnqueuedAt + AIRouterResidencyScheduler.SlackPatience;
+            && AIRouterResidencyScheduler.IsSlackOnly(waiter.Info.Class) && !waiter.Info.IsPrefixless && SlackInFlightLocked(waiter.Info.Class, now) == 0
+            && now >= waiter.EnqueuedAt + AIRouterResidencyScheduler.SlackPatience
+            && now >= (waiter.Info.Class == AIRouterWorkClass.Background ? backgroundEndedAt : oneShotEndedAt) + AIRouterResidencyScheduler.SlackPatience;
 
         /// <summary>Within a band the earliest deadline goes first. An overdue short question goes ahead of everything but
         /// the turns whose prefix would be lost if they waited for one more call: that costs far more than its wait.
@@ -971,6 +988,9 @@
                 inFlightLeases.Remove(lease);
                 GiveBackColdPermitLocked(lease);
                 CountSlackLocked(lease.Info, -1);
+                if (lease.Info.IsPrefixless) { } // speech takes seconds and has a limit of its own
+                else if (lease.Info.Class == AIRouterWorkClass.Background) backgroundEndedAt = now;
+                else if (lease.Info.Class == AIRouterWorkClass.OneShot && !lease.Info.IsShortQuestion) oneShotEndedAt = now;
                 if (AIRouterResidencyScheduler.IsLive(lease.Info.Class) && liveInFlight > 0) liveInFlight--;
                 residency.OnRelease(lease.Info.PrefixKey, now);
                 OfferGraceLocked(lease, now);

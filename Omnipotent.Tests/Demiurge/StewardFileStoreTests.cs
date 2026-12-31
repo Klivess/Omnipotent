@@ -449,6 +449,26 @@ public sealed class StewardFileStoreTests : IDisposable
         store.Reconcile(StewardID);
     }
 
+    /// <summary>With the folder recorded in two cases, a listing of it finds a file whose record is under the other and takes it
+    /// for new. When the two become one, who made it and what was noted of it is not lost.</summary>
+    [Fact]
+    public async Task OfTwoRecords_TheOneThatSaysWhoMadeTheFile_IsNotLost()
+    {
+        await store.WriteTextAsync(StewardID, "work/Ämter/b.md", "1", klives);
+        store.SetMetadata(StewardID, "work/Ämter/b.md", true, "the offices", klives);
+        using (var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + Directory.GetFiles(Path.Combine(root, "metadata"), "*.db").Single()))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "UPDATE file_entries SET path='work/ämter/b.md' WHERE path='work/Ämter/b.md'";
+            command.ExecuteNonQuery();
+        }
+        store.List(StewardID, new StewardFileListRequest { Directory = "work/Ämter" });
+        store.Reconcile(StewardID);
+        var entry = Assert.Single(store.List(StewardID, new StewardFileListRequest { Directory = "work", Recursive = true }).Entries, e => e.Kind == StewardFileKind.File);
+        Assert.Equal(("work/Ämter/b.md", klives, true, "the offices"), (entry.Path, entry.CreatedBy, entry.Important, entry.Description));
+    }
+
     [Fact]
     public async Task AKeptCopy_TakesNothingFromTheRecordOfAFileThatIsGone()
     {
@@ -515,6 +535,59 @@ public sealed class StewardFileStoreTests : IDisposable
         Assert.False(Directory.Exists(Volume("work", "repo")));
         Assert.DoesNotContain(store.List(StewardID, new StewardFileListRequest { Recursive = true }).Entries, e => e.Path.StartsWith("work/"));
         Assert.True(SpinWait.SpinUntil(() => Directory.GetFileSystemEntries(Volume(".klive", "trash")).Length == 0, TimeSpan.FromSeconds(20)));
+    }
+
+    /// <summary>A deletion that fails puts its folder back. The files of one before it are being deleted in the background then,
+    /// and those of this one must not go with them.</summary>
+    [Fact]
+    public async Task ADeletionThatFails_KeepsTheFolder_WhileAnotherIsStillBeingDeleted()
+    {
+        await store.WriteTextAsync(StewardID, "work/precious/a.md", "a", klives);
+        await store.WriteTextAsync(StewardID, "work/old/b.md", "b", klives);
+        using (var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + Directory.GetFiles(Path.Combine(root, "metadata"), "*.db").Single()))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = @"CREATE TRIGGER refused BEFORE DELETE ON file_entries WHEN old.path = 'work/precious'
+                BEGIN SELECT RAISE(ABORT, 'no'); END;";
+            command.ExecuteNonQuery();
+            for (int i = 0; i < 10; i++)
+            {
+                await store.WriteTextAsync(StewardID, "work/old/b.md", "b", klives);
+                Assert.True(store.Delete(StewardID, "work/old", recursive: true, klives));
+                Assert.ThrowsAny<Exception>(() => store.Delete(StewardID, "work/precious", recursive: true, klives));
+                Assert.Equal("a", File.ReadAllText(Volume("work", "precious", "a.md")));
+            }
+        }
+        Assert.NotNull(store.Stat(StewardID, "work/precious/a.md"));
+    }
+
+    /// <summary>What was being deleted when the service stopped goes at the next start.</summary>
+    [Fact]
+    public void WhatIsLeftInTheTrash_GoesAtTheNextStart_AndIsNeverListed()
+    {
+        Directory.CreateDirectory(Volume(".klive", "trash", "left", "deep"));
+        File.WriteAllText(Volume(".klive", "trash", "left", "deep", "a.txt"), "x");
+        File.SetAttributes(Volume(".klive", "trash", "left", "deep"), FileAttributes.ReadOnly | FileAttributes.Directory);
+        Assert.DoesNotContain(store.List(StewardID, new StewardFileListRequest { Directory = ".klive", Recursive = true }).Entries, e => e.Path.Contains("trash"));
+        var restarted = new StewardFileStore(new StewardFileStoreOptions
+        {
+            VolumesRoot = Path.Combine(root, "volumes"), MetadataRoot = Path.Combine(root, "metadata"), MinimumFreeDiskBytes = 0, TimeProvider = clock,
+        });
+        restarted.EnsureStewardScaffold(StewardID);
+        Assert.True(SpinWait.SpinUntil(() => Directory.GetFileSystemEntries(Volume(".klive", "trash")).Length == 0, TimeSpan.FromSeconds(20)));
+    }
+
+    [Fact]
+    public async Task AFileThatIsReadOnly_IsReplacedAndDeleted_WithNothingLeftBehind()
+    {
+        await store.WriteTextAsync(StewardID, "work/a.txt", "1", klives);
+        File.SetAttributes(Volume("work", "a.txt"), FileAttributes.ReadOnly);
+        await store.WriteTextAsync(StewardID, "work/a.txt", "2", klives);
+        Assert.Equal(["a.txt"], Directory.GetFiles(Volume("work")).Select(Path.GetFileName));
+        File.SetAttributes(Volume("work", "a.txt"), FileAttributes.ReadOnly);
+        Assert.True(store.Delete(StewardID, "work/a.txt", recursive: false, klives));
+        Assert.Empty(Directory.GetFiles(Volume("work")));
     }
 
     [Fact]

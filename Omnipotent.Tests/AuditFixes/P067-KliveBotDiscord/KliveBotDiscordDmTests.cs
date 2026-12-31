@@ -41,6 +41,10 @@ namespace Omnipotent.Tests.AuditFixes.P067_KliveBotDiscord
             var lines = parts.SelectMany(p => p.Split('\n')).Where(l => l.Contains("line_"));
             Assert.Equal(code, string.Join("\n", lines));
             Assert.EndsWith("That is all.", parts[^1]);
+
+            // A block that ends at the end of a line of code ends there, and what follows is no code.
+            string plain = string.Join("\n", Enumerable.Range(0, 120).Select(i => $"Sentence {i} is not code."));
+            Assert.All(Bot.SplitForDiscord($"```cs\nif (a) {{ b(); }}```\n{plain}").Skip(1), p => Assert.DoesNotContain("```", p));
         }
 
         /// <summary>A message made by a builder notifies nobody unless it says so, and Klives missed what mentioned him.</summary>
