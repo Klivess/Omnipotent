@@ -282,6 +282,9 @@ namespace Omnipotent.Services.Stratum
             Action<string>? onStdoutLine,
             CancellationToken ct)
         {
+            // The model writes parts of these scripts, and they run on the server itself.
+            if (CS2ArbitrageBot.Steam.SteamIdentityVault.RefusalForCommand(scriptCode) is { } refusal)
+                return new PythonScriptResult { ExitCode = -1, Stderr = $"Not run: {refusal}.", WorkDirectory = workDir };
             if (!IsBootstrapped && !File.Exists(venvPython))
                 throw new InvalidOperationException("Python runner is not bootstrapped. Call EnsureBootstrappedAsync first.");
 

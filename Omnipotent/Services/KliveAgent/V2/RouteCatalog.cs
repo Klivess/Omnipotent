@@ -60,6 +60,7 @@ internal static class RouteCatalog
         if (method != "GET" && (p.StartsWith("/kliveagent/evals", StringComparison.Ordinal) || p == "/kliveagent/conversations/engine"))
             return "changes how KliveAgent itself is run or judged";
         if (p.TrimEnd('/') == "/generalbotstatistics/updatebot") return DeployRefusal;
+        if (CS2ArbitrageBot.Steam.SteamIdentityVault.RefusalFor(p) is { } refusal) return refusal;
         return null;
     }
 

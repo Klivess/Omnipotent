@@ -40,6 +40,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.CSFloat
         public const string ListingsBucket = "listings";
         public const string MeBucket = "me";
         public const string TradesBucket = "trades";
+        /// <summary>One trade at a time; kept apart so that these reads can't use up what the trade monitor lives on.</summary>
+        public const string SingleTradeBucket = "single-trade";
         public const string BuyBucket = "buy";
         public const string PriceListBucket = "price-list";
         public const string HistoryBucket = "history";
@@ -50,6 +52,10 @@ namespace Omnipotent.Services.CS2ArbitrageBot.CSFloat
         public const string DelistBucket = "delist";
         public const string SingleListingBucket = "single-listing";
         public const string InventoryBucket = "inventory";
+        /// <summary>Acting on one of the account's own trades: accepting a sale, answering a cancel request.</summary>
+        public const string TradeActionBucket = "trade-action";
+        /// <summary>Telling CSFloat what Steam says about a sale's trade offer.</summary>
+        public const string OfferReportBucket = "offer-report";
 
         public HttpClient Client;
         public readonly RateLimitBudget RateLimits = new();
@@ -457,6 +463,48 @@ namespace Omnipotent.Services.CS2ArbitrageBot.CSFloat
             string body = await SendAsync(TradesBucket, HttpMethod.Get, url, null, ct);
             JToken root = JToken.Parse(body);
             return root as JArray ?? root["trades"] as JArray ?? new JArray();
+        }
+
+        /// <summary>One trade in full, with the buyer's trade link.</summary>
+        public async Task<JObject> GetTradeAsync(string tradeId, CancellationToken ct = default) =>
+            JObject.Parse(await SendAsync(SingleTradeBucket, HttpMethod.Get, BaseUrl + "/trades/" + Uri.EscapeDataString(tradeId), null, ct));
+
+        /// <summary>Accepts a sale: from here the seller has to send the item in time.</summary>
+        public Task AcceptSaleAsync(string tradeId, CancellationToken ct = default) =>
+            SendAsync(TradeActionBucket, HttpMethod.Post, BaseUrl + "/trades/bulk/accept", new JObject { ["trade_ids"] = new JArray(tradeId) }.ToString(Formatting.None), ct);
+
+        /// <summary>Agrees to a cancellation the buyer asked for, once no trade offer for it is open on Steam.</summary>
+        public Task AgreeToCancelAsync(string tradeId, string steamId64, CancellationToken ct = default) =>
+            SendAsync(TradeActionBucket, HttpMethod.Post, BaseUrl + "/trades/" + Uri.EscapeDataString(tradeId) + "/cancel-ping", new JObject { ["steam_id"] = steamId64 }.ToString(Formatting.None), ct);
+
+        /// <summary>Tells CSFloat which Steam trade offer belongs to a sale, and what state Steam has it in.</summary>
+        internal async Task ReportOfferAsync(Steam.SteamSentOffer offer, bool alreadyLinked, CancellationToken ct = default)
+        {
+            var given = new JArray(offer.GivenAssetIds);
+            if (!alreadyLinked)
+            {
+                await SendAsync(OfferReportBucket, HttpMethod.Post, BaseUrl + "/trades/steam-status/new-offer", new JObject
+                {
+                    ["offer_id"] = offer.OfferId,
+                    ["given_asset_ids"] = given,
+                    ["received_asset_ids"] = new JArray(),
+                    ["other_steam_id64"] = offer.PartnerSteamId64,
+                }.ToString(Formatting.None), ct);
+            }
+            await SendAsync(OfferReportBucket, HttpMethod.Post, BaseUrl + "/trades/steam-status/offer", new JObject
+            {
+                ["sent_offers"] = new JArray(new JObject
+                {
+                    ["offer_id"] = offer.OfferId,
+                    ["state"] = offer.State,
+                    ["given_asset_ids"] = given.DeepClone(),
+                    ["received_asset_ids"] = new JArray(),
+                    ["time_created"] = offer.TimeCreated,
+                    ["time_updated"] = offer.TimeUpdated,
+                    ["other_steam_id64"] = offer.PartnerSteamId64,
+                }),
+                ["type"] = 1, // read from Steam's own API
+            }.ToString(Formatting.None), ct);
         }
 
         // ───────────────────────────── Account ─────────────────────────────

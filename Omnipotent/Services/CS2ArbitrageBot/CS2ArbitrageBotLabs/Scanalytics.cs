@@ -690,6 +690,42 @@ namespace Omnipotent.Services.CS2ArbitrageBot.CS2ArbitrageBotLabs
             /// <summary>When an inventory check first found no unit for this position (default while it is there); a second miss closes it.</summary>
             public DateTime MissingFromInventorySinceUtc;
 
+            // ── v5 fields: the bot sends the sold item itself (absent in old files → defaults) ──
+            /// <summary>The CSFloat sale <see cref="ResaleSoldAtUtc"/> belongs to: the same listing can be sold again after a cancelled sale.</summary>
+            public string ResaleTradeId = "";
+            /// <summary>The CSFloat sale the bot is delivering, its item and its buyer; saved before anything is sent, so a restart can't send twice.</summary>
+            public string DeliveryTradeId = "";
+            public string DeliveryAssetId = "";
+            public string DeliveryBuyerSteamId = "";
+            /// <summary>The Steam trade offer for it ("" until Steam has given one).</summary>
+            public string DeliveryOfferId = "";
+            /// <summary>False for an offer the bot found rather than made: it may be one Klives sent by hand.</summary>
+            public bool DeliveryOfferMadeByBot;
+            /// <summary>The bot has asked Steam itself to confirm the offer (Klives is told of each).</summary>
+            public bool DeliveryConfirmedByBot;
+            /// <summary>The last message Klives got about the confirmation: "" (none), "asked" or "done".</summary>
+            public string DeliveryTold = "";
+            public int DeliveryAttempts;
+            public DateTime DeliveryLastAttemptUtc;
+            /// <summary>When the offer was confirmed (it is with the buyer), and when the buyer accepted it.</summary>
+            public DateTime DeliveryConfirmedUtc;
+            public DateTime DeliveryAcceptedUtc;
+            public DateTime DeliveryReportedUtc;
+            /// <summary>Since when Steam has shown nothing of a cancelled sale's offer although its id is known.</summary>
+            public DateTime DeliveryUnseenSinceUtc;
+            /// <summary>What is stopping the delivery right now ("" when nothing is).</summary>
+            public string DeliveryProblem = "";
+            /// <summary>The CSFloat sale that problem belongs to: it says nothing about the next one.</summary>
+            public string DeliveryProblemSaleId = "";
+            /// <summary>The last sale the bot agreed to cancel; its trade offer was taken back before that.</summary>
+            public string DeliveryCancelledSaleId = "";
+            /// <summary>What a person can do about it.</summary>
+            public Engine.DeliveryHelp DeliveryHelp;
+            /// <summary>The cancelled sale after which CSFloat was asked whether the listing is still up.</summary>
+            public string RelistCheckedAfterTradeId = "";
+            /// <summary>CSFloat showed the relist as sold without a trade; Klives hears if the next look finds the same.</summary>
+            public bool RelistSoldUnseenAlertDue;
+
             public void RecordExitDecision(ExitDecision decision)
             {
                 ExitHistory ??= new List<ExitDecision>();

@@ -42,6 +42,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         public ExitModelSettings Exit { get; set; } = new();
         /// <summary>Let listing reviews re-price or withdraw CSFloat relists on their own (otherwise they only advise).</summary>
         public bool AutoManageRelists { get; set; } = true;
+        /// <summary>Send an item that sold on CSFloat, once the bot can do the Steam mobile confirmation itself (see <see cref="SaleSender"/>).</summary>
+        public bool AutoSendSales { get; set; } = true;
         /// <summary>How long confirming a Steam Market listing in the mobile app typically takes (it is a person).</summary>
         public double SteamConfirmHours { get; set; } = 12;
         /// <summary>Steam's wallet cap (≈ $2,000-equivalent): a Market listing that would exceed it is refused.</summary>

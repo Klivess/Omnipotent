@@ -25,6 +25,8 @@ internal sealed class FakeExitHost : IExitHost
     public ExitCalibrationSnapshot ExitCalibration { get; set; } = ExitCalibrationSnapshot.Neutral;
     public ExitEnvironment ExitEnvironment { get; set; } = ExitEnvironment.Default;
     public string? OwnSteamId { get; set; } = "76561190000000002";
+    public bool SendsSales { get; set; }
+    public Action? OnInspect { get; set; }
     public bool Tradable { get; set; } = true;
     public List<(string Action, int Price)> Actions { get; } = new();
     public List<string> Notifications { get; } = new();
@@ -78,6 +80,7 @@ internal sealed class FakeExitHost : IExitHost
     public Task<RelistFacts> InspectRelistAsync(PurchasedListing position, CancellationToken ct)
     {
         Inspections++;
+        OnInspect?.Invoke();
         return Task.FromResult(Relist);
     }
 
@@ -395,6 +398,76 @@ public class ExitManagerTests
         p.LastTradeState = "resale:pending";
         Assert.Equal("skip", await new ExitManager(host, () => T0.AddDays(10)).ReviewListingAsync(p, CancellationToken.None));
         Assert.Single(host.Actions);
+    }
+
+    [Fact]
+    public async Task AListingIsLeftAlone_WhileTheLastBuyersOfferMayStillBeOpen()
+    {
+        var host = new FakeExitHost(CSFloat(), Steam());
+        var p = Position();
+        await new ExitManager(host, () => T0).RunSaleAsync(p, CancellationToken.None);
+        p.LastTradeState = "resale:cancelled";
+        (p.DeliveryTradeId, p.DeliveryOfferId, p.DeliveryConfirmedUtc) = ("9001", "7001", T0);
+        Assert.Equal("skip", await new ExitManager(host, () => T0.AddDays(10)).ReviewListingAsync(p, CancellationToken.None));
+        Assert.Single(host.Actions);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)] // its trade shows up while CSFloat is being asked
+    public async Task ASaleThatIsBeingDelivered_IsNotSettledByAnyoneElse(bool meanwhile)
+    {
+        var (host, p) = await RelistedPosition();
+        host.Relist = new RelistFacts("sold", 380, UnitInInventory: false);
+        if (meanwhile) host.OnInspect = () => p.LastTradeState = "resale:pending";
+        else p.LastTradeState = "resale:pending";
+        Assert.Null(await new ExitManager(host, () => T0.AddHours(1)).SettleRelistAsync(p, T0.AddHours(1), CancellationToken.None));
+        Assert.Equal((StrategicStages.WaitingForCSFloatResale, "resale:pending"), (p.CurrentStrategicStage, p.LastTradeState));
+        Assert.Empty(host.Alerts);
+    }
+
+    [Fact]
+    public async Task ASaleWithoutATradeYet_IsLeftToTheBotFirst_AndIsKlivesAtTheNextLook()
+    {
+        var (host, p) = await RelistedPosition();
+        host.SendsSales = true;
+        host.Relist = new RelistFacts("sold", 380, UnitInInventory: true);
+        DateTime first = T0.AddHours(1);
+        Assert.Equal("sold", await new ExitManager(host, () => first).SettleRelistAsync(p, first, CancellationToken.None));
+        Assert.Empty(host.Alerts);
+        Assert.Equal(first + ExitManager.TradeShowsUpWithin, p.NextExitReviewUtc);
+        for (int i = 0; i < 2; i++)
+        {
+            DateTime next = p.NextExitReviewUtc;
+            Assert.Equal("sold", await new ExitManager(host, () => next).ReviewListingAsync(p, CancellationToken.None));
+            Assert.Contains("send the trade", Assert.Single(host.Alerts));
+        }
+    }
+
+    [Theory]
+    [InlineData("delisted", "relist-gone")]
+    [InlineData("listed", null)]
+    public async Task AfterACancelledSale_CSFloatIsAskedOnceWhetherTheListingIsUp(string state, string? outcome)
+    {
+        var (host, p) = await RelistedPosition();
+        (p.LastTradeState, p.ResaleTradeId) = ("resale:cancelled", "9001");
+        host.Relist = new RelistFacts(state, 380, UnitInInventory: true);
+        host.Settings.AutoManageRelists = false;
+        string result = await new ExitManager(host, () => T0.AddHours(1)).ReviewListingAsync(p, CancellationToken.None);
+        if (outcome != null) { Assert.Equal(outcome, result); return; }
+        Assert.Equal(1, host.Inspections);
+        await new ExitManager(host, () => T0.AddHours(2)).ReviewListingAsync(p, CancellationToken.None);
+        Assert.Equal(1, host.Inspections);
+    }
+
+    [Fact]
+    public async Task ANewListing_LeavesTheLastSalesDeliveryBehind()
+    {
+        var host = new FakeExitHost(CSFloat(), Steam());
+        var p = Position(); // sold and delivered, then the trade was reversed and the item came back
+        (p.ResaleTradeId, p.DeliveryTradeId, p.DeliveryOfferId, p.DeliveryAcceptedUtc, p.DeliveryProblem) = ("9001", "9001", "7001", T0.AddDays(-1), "x");
+        Assert.Equal("relist", await new ExitManager(host, () => T0).RunSaleAsync(p, CancellationToken.None));
+        Assert.Equal(("", "", "", default, ""), (p.ResaleTradeId, p.DeliveryTradeId, p.DeliveryOfferId, p.DeliveryAcceptedUtc, p.DeliveryProblem));
     }
 
     // ── Relists the bot can no longer follow (live 2026-11-13: one sat 25 days, re-price refused 14 times in 13.7 h) ──

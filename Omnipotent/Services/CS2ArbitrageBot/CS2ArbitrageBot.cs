@@ -39,6 +39,10 @@ namespace Omnipotent.Services.CS2ArbitrageBot
         public SteamAPIProfileWrapper.SteamBalance? steamBalance;
         public SnipeEngine? Engine { get; private set; }
         public ExitManager? Exits { get; private set; }
+        private SaleSender? saleSender;
+        private DateTime nextSaleSendingCheckUtc;
+        /// <summary>Whether the bot sends what it sold. The secret it needs for that is no setting (<see cref="SteamIdentityVault"/>).</summary>
+        internal const string AutoSendSalesSettingName = "CS2ArbitrageAutoSendSales";
         public LiquidityPlan? CurrentLiquidityPlan { get; private set; }
         public ConversionModelSnapshot? CurrentConversionModel { get; private set; }
 
@@ -131,9 +135,14 @@ namespace Omnipotent.Services.CS2ArbitrageBot
         protected override async void ServiceMain()
         {
             startupClock.Start();
+            var stopping = cancellationToken.Token;
+            // Before the routes: the secret can be removed however long the rest takes to start, or fails to.
+            identityVault ??= new SteamIdentityVault(LabsDirectory);
+            outbox ??= new MessageOutbox(Path.Combine(LabsDirectory, "messages-to-send.json"),
+                m => SendEmbedAsync(m.Title, m.Text, DiscordColor.Orange, m.ImageUrl), m => _ = ServiceLogError(m, false));
+            _ = Task.Run(() => OutboxLoopAsync(stopping));
             // Routes first: they used to wait behind a synchronous load of every listing ever evaluated.
             _ = CreateRoutesAsync();
-            var stopping = cancellationToken.Token;
             try
             {
                 int failures = await StartupRetry.RunAsync(InitialiseAsync, StartupFailedAsync, Task.Delay, stopping);
@@ -255,6 +264,11 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                 TimeSpan.FromDays(7))), cancellationToken.Token);
             Engine = engine;
             Exits = new ExitManager(this);
+            saleSender = new SaleSender(new SteamTradeDesk(SteamAPIProfileWrapper.CommunityHttp, SteamTradeSessionAsync), csFloatWrapper,
+                identityVault!,
+                async () => (await SteamTradeSessionAsync())?.SteamId64,
+                p => scanalytics.UpdatePurchasedListing(p),
+                async message => await ServiceLog(message, false));
             StartupStep("reading the CSFloat balance");
             try { await RefreshBalanceAsync(true, cancellationToken.Token); }
             catch (Exception ex) { await ServiceLogError(ex, "Couldn't read the CSFloat balance at startup.", false); }
@@ -358,6 +372,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             s.Exit.RelistHorizonDays = Math.Clamp(await GetIntOmniSetting("CS2ArbitrageRelistHorizonDays", 21), 3, 120);
             s.Exit.MinimumSteamBuyOrders = s.Evaluation.MinimumSteamBuyOrders;
             s.AutoManageRelists = await GetBoolOmniSetting("CS2ArbitrageAutoManageRelists", true);
+            s.AutoSendSales = await GetBoolOmniSetting(AutoSendSalesSettingName, true);
             s.SteamConfirmHours = Math.Clamp(await GetIntOmniSetting("CS2ArbitrageSteamConfirmHours", 12), 0, 168);
             s.SteamWalletCapUsd = Math.Max(0, await GetIntOmniSetting("CS2ArbitrageSteamWalletCapDollars", 2000));
             return s;
@@ -513,6 +528,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
         MarketDriftModel IExitHost.MarketModel => marketModel;
         ExitCalibrationSnapshot IExitHost.ExitCalibration => CurrentExitCalibration;
         string? IExitHost.OwnSteamId => OwnSteamId;
+        bool IExitHost.SendsSales => engineSettings.AutoSendSales && SendingNow?.State == SaleSendingState.Ready;
         Task<SteamSellResult> IExitHost.SellOnSteamAsync(PurchasedListing position, int pricePence) => SellSkinOnSteam(position, pricePence);
         Task<string?> IExitHost.ListOnCSFloatAsync(PurchasedListing position, int priceCents, CancellationToken ct) => ListOnCSFloatAsync(position, priceCents, ct);
         Task IExitHost.SaveAsync(PurchasedListing position) => scanalytics.UpdatePurchasedListing(position);
@@ -769,13 +785,14 @@ namespace Omnipotent.Services.CS2ArbitrageBot
         /// </summary>
         private async Task TradeMonitorLoopAsync(CancellationToken ct)
         {
-            DateTime nextPoll = DateTime.MinValue;
+            DateTime nextPoll = DateTime.MinValue, monitoringSinceUtc = DateTime.UtcNow;
             while (!ct.IsCancellationRequested)
             {
                 try
                 {
                     var purchases = scanalytics.PurchasesSnapshot();
-                    bool active = purchases.Any(p => p.CurrentStrategicStage < StrategicStages.JustRetrieved || p.CurrentStrategicStage == StrategicStages.WaitingForCSFloatResale)
+                    await RefreshSaleSendingAsync(purchases, ct);
+                    bool active = purchases.Any(p => p.CurrentStrategicStage < StrategicStages.JustRetrieved || FollowsSellerSide(p))
                                   || Engine?.HasUnansweredPurchases == true;
                     if (tradePollInFlight is { IsCompleted: false })
                     {
@@ -823,9 +840,282 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                     lastTradePollError = ex.Message;
                     await ServiceLogError(ex, "CS2 trade monitor poll failed.", false);
                 }
+                await TellOfUnseenSalesAsync(monitoringSinceUtc);
                 try { await Task.Delay(TimeSpan.FromSeconds(15), ct); }
                 catch (OperationCanceledException) { return; }
             }
+        }
+
+        private sealed record HeldSession(SteamWebSession Session, DateTime ReadUtc);
+        private volatile HeldSession? heldSession;
+
+        /// <summary>
+        /// The Steam session for trades. One delivery asks for it at every step, and while a login prompt is open each
+        /// answer takes half a minute, so one is used for a minute.
+        /// </summary>
+        private async Task<SteamWebSession?> SteamTradeSessionAsync()
+        {
+            if (heldSession is { } held && DateTime.UtcNow - held.ReadUtc < TimeSpan.FromMinutes(1)) return held.Session;
+            try
+            {
+                var session = await steamAPIWrapper.profileWrapper.TradeSessionAsync();
+                heldSession = session == null ? null : new HeldSession(session, DateTime.UtcNow);
+                return session;
+            }
+            catch (Exception ex)
+            {
+                await ServiceLogError(ex, "Couldn't get the Steam session for a trade.", false);
+                return null;
+            }
+        }
+
+        /// <summary>Whether the bot can send a sale at this moment: the last check of the confirmation, unless the Steam login has gone since.</summary>
+        private SaleSendingStatus? SendingNow
+        {
+            get
+            {
+                if (saleSender?.Status is not { } status) return null;
+                if (status.State is SaleSendingState.Off or SaleSendingState.NeedsSecret || steamAPIWrapper?.profileWrapper is not { SessionProblem: { } login } profile) return status;
+                return status with { State = SaleSendingState.Problem, Problem = $"the Steam login isn't working ({login})", SinceUtc = profile.SessionProblemSinceUtc };
+            }
+        }
+
+        /// <summary>A relist that is up or sold, or one whose cancelled sale may have left a trade offer open.</summary>
+        private static bool FollowsSellerSide(PurchasedListing p) =>
+            p.CurrentStrategicStage == StrategicStages.WaitingForCSFloatResale || (p.CurrentStrategicStage == StrategicStages.JustRetrieved && SaleSender.HasOpenDelivery(p));
+
+        /// <summary>
+        /// Finds out ahead of any sale whether the bot can confirm a trade, and says so once a day while it has not been
+        /// able to for half an hour and something is up for sale.
+        /// </summary>
+        private async Task RefreshSaleSendingAsync(List<PurchasedListing> purchases, CancellationToken ct)
+        {
+            if (saleSender is not { } sender || DateTime.UtcNow < nextSaleSendingCheckUtc) return;
+            nextSaleSendingCheckUtc = DateTime.UtcNow.AddMinutes(1);
+            try
+            {
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                limit.CancelAfter(TimeSpan.FromMinutes(1));
+                await sender.RefreshStatusAsync(engineSettings.AutoSendSales, limit.Token);
+                if (SendingNow is { State: SaleSendingState.Problem, SinceUtc: DateTime since } status && DateTime.UtcNow - since > TimeSpan.FromMinutes(30)
+                    && purchases.Any(p => p.CurrentStrategicStage == StrategicStages.WaitingForCSFloatResale))
+                    await AlertKlivesAsync("sale-sending", "CS2 Arbitrage — the bot can't send sold items right now",
+                        $"The reason: {status.Problem}. " + (steamAPIWrapper.profileWrapper.SessionNeedsApproval ? "You can approve a new Steam login from the CS2 page. " : "")
+                        + "If something sells before this works again, you'll get a message to send it yourself.", TimeSpan.FromHours(24));
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                await ServiceLogError(ex, "Couldn't check whether the bot can confirm Steam trades.", false);
+            }
+        }
+
+        /// <summary>Most of a poll's time (<see cref="TradePollTimeout"/>); what is left over is picked up by the next one.</summary>
+        internal static readonly TimeSpan DeliveryTimeLimit = TimeSpan.FromSeconds(100);
+
+        private readonly ConcurrentDictionary<string, DateTime> deliveryTurns = new(StringComparer.Ordinal);
+
+        /// <summary>Sends what sold, and takes back the offers of sales that fell through (see <see cref="SaleSender"/>).</summary>
+        private async Task DeliverSalesAsync(List<PurchasedListing> purchases, JArray trades, Dictionary<string, JObject> newestByContract, CancellationToken ct)
+        {
+            if (saleSender is not { } sender) return;
+            bool maySend = engineSettings.AutoSendSales && sender.Status.State is not (SaleSendingState.Off or SaleSendingState.NeedsSecret);
+            using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            limit.CancelAfter(DeliveryTimeLimit);
+            // Whoever waited longest goes first, so one slow delivery can't keep the others from their turn.
+            foreach (var p in purchases.Where(p => p.CurrentStrategicStage == StrategicStages.WaitingForCSFloatResale || p.DeliveryTradeId.Length > 0)
+                         .OrderBy(p => deliveryTurns.GetValueOrDefault(p.CSFloatListingID)).ToList())
+            {
+                if (limit.IsCancellationRequested) return; // the next trade check starts with the rest
+                deliveryTurns[p.CSFloatListingID] = DateTime.UtcNow;
+                newestByContract.TryGetValue(p.CSFloatResaleListingID ?? "", out var newest);
+                var tradeOfDelivery = p.DeliveryTradeId.Length == 0 ? null : trades.OfType<JObject>().FirstOrDefault(t => t["id"]?.ToString() == p.DeliveryTradeId);
+                if (newest != null) saleSeen[p.CSFloatListingID] = (DateTime.UtcNow, TradeProgress.ReadUtc((newest["steam_offer"] as JObject)?["sent_at"]) != null);
+                // Left from a turn the server stopped in: this one may start by clearing the record of that trade.
+                await TellOfConfirmedTradeAsync(p, new(null, false));
+                SaleSender.DeliveryTurn turn;
+                try
+                {
+                    turn = await sender.TakeTurnAsync(p, tradeOfDelivery, newest, maySend, limit.Token);
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    await ServiceLog($"Delivering {p.ItemMarketHashName} took too long; the next trade check carries on.", false);
+                    turn = SaleSender.Interrupted(p, tradeOfDelivery, newest, "Steam or CSFloat took too long to answer");
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    await ServiceLogError(ex, $"Couldn't deliver the sale of {p.ItemMarketHashName}.", false);
+                    turn = SaleSender.Interrupted(p, tradeOfDelivery, newest, "the bot ran into an error (it is in its log)");
+                }
+                foreach (var alert in DeliveryAlerts(p, turn, DateTime.UtcNow)) await TellOnceAsync(alert, p);
+                await TellOfConfirmedTradeAsync(p, turn);
+            }
+        }
+
+        /// <summary>When CSFloat last showed the newest sale of a position's listing, and whether its trade offer had been sent by then.</summary>
+        private readonly ConcurrentDictionary<string, (DateTime Utc, bool OfferSent)> saleSeen = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// A sale is only delivered while CSFloat's trades can be read. When they can't, Klives still has to hear of one that
+        /// waits, so this runs at every tick, whatever became of the trade check.
+        /// </summary>
+        private async Task TellOfUnseenSalesAsync(DateTime monitoringSinceUtc)
+        {
+            try
+            {
+                foreach (var p in scanalytics.PurchasesSnapshot())
+                {
+                    var (seenUtc, offerSent) = saleSeen.GetValueOrDefault(p.CSFloatListingID, (monitoringSinceUtc, false));
+                    if (UnseenSaleAlert(p, seenUtc, offerSent, DateTime.UtcNow) is { } alert) await TellOnceAsync(alert, p);
+                }
+            }
+            catch (Exception ex)
+            {
+                await ServiceLogError(ex, "Couldn't check for sales that are out of sight.", false);
+            }
+        }
+
+        /// <summary>The seller's trades are read every five minutes, so a sale that hasn't been seen for longer than this is out of sight.</summary>
+        internal static readonly TimeSpan UnseenAfter = TimeSpan.FromMinutes(10);
+
+        /// <summary>The message for a sale that waits to be delivered while CSFloat's trades don't show it (or can't be read), or null. Pure.</summary>
+        internal static (string Key, string Title, string Message)? UnseenSaleAlert(PurchasedListing p, DateTime lastSeenUtc, bool offerSent, DateTime nowUtc)
+        {
+            if (p.CurrentStrategicStage != StrategicStages.WaitingForCSFloatResale || p.LastTradeState is not ("resale:queued" or "resale:pending")
+                || string.IsNullOrEmpty(p.ResaleTradeId) || p.ResaleSoldAtUtc == default) return null;
+            var left = p.ResaleSoldAtUtc + RelistReconciliation.SendDeadline - nowUtc;
+            if (nowUtc - p.ResaleSoldAtUtc < DeliveryAlertAfter || nowUtc - lastSeenUtc < UnseenAfter || left <= TimeSpan.Zero) return null;
+            bool onRecord = p.DeliveryTradeId == p.ResaleTradeId;
+            DeliveryHelp? help = p.DeliveryProblem.Length > 0 ? p.DeliveryHelp : null;
+            bool accept = help == DeliveryHelp.AcceptSale; // the buyer has the offer, but CSFloat will cancel a sale nobody accepted
+            if (!accept && (offerSent || (onRecord && p.DeliveryConfirmedUtc != default) || left < SaleSender.LastSendBefore
+                            || help is DeliveryHelp.AgreeToCancel or DeliveryHelp.LeaveIt or DeliveryHelp.Nothing)) return null;
+            string todo = accept ? "The buyer has the trade offer already: please accept the sale on the Trades page on CSFloat."
+                : onRecord && p.DeliveryOfferId.Length > 0 ? "Its trade offer is made: please confirm it in the Steam app." : "Please send it from the Trades page on CSFloat, unless you already have.";
+            return ($"deliver:{p.ResaleTradeId}:{(accept ? "accept" : "send")}", "CS2 sale — the bot can't see it on CSFloat right now",
+                $"**{p.ItemMarketHashName}** sold for ${p.CSFloatResalePriceCents / 100.0:F2}, but for {(nowUtc - lastSeenUtc).TotalMinutes:0} minutes the bot hasn't been able to read that sale from CSFloat, so it can't deliver it.\n{todo} About {left.TotalMinutes:0} minutes are left before CSFloat cancels the sale. The bot keeps trying, and notices if you do it first.");
+        }
+
+        /// <summary>Tells Klives of a trade the bot confirmed, once and for sure (see <see cref="MessageOutbox"/>).</summary>
+        private async Task TellOfConfirmedTradeAsync(PurchasedListing p, SaleSender.DeliveryTurn turn)
+        {
+            bool askedKlives = new[] { "deliver:" + p.DeliveryTradeId + ":send", "deliver:" + p.DeliveryTradeId + ":confirm", "deliver:" + p.DeliveryTradeId + ":accept", "send-trade:" + p.DeliveryTradeId }
+                .Any(key => alertLedger.LastSent(key) != null);
+            if (SentMessage(p, turn, askedKlives) is not { } sent) return;
+            outbox!.Add(sent.Title, sent.Message, p.comparison?.CSFloatListing.ImageURL);
+            _ = SendOutboxAsync();
+            // Remembered with the sale itself: the alert ledger forgets after a month, and would have it told again.
+            p.DeliveryTold = sent.Kind;
+            await scanalytics.UpdatePurchasedListing(p);
+            alertLedger.TryTake($"deliver:{p.DeliveryTradeId}:{sent.Kind}", TimeSpan.FromDays(31), DateTime.UtcNow, sent.Title); // the page lists what was sent
+            await SaveAlertLedgerAsync();
+        }
+
+        private MessageOutbox? outbox;
+
+        private async Task SendOutboxAsync()
+        {
+            try { await outbox!.SendAsync(); }
+            catch (Exception ex) { await ServiceLogError(ex, "Couldn't send the messages that wait for Discord.", false); }
+        }
+
+        private async Task OutboxLoopAsync(CancellationToken ct)
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await SendOutboxAsync();
+                try { await Task.Delay(TimeSpan.FromMinutes(1), ct); }
+                catch (OperationCanceledException) { return; }
+            }
+        }
+
+        /// <summary>
+        /// Sends a message about a trade once. One that Discord didn't take is offered again at the next trade check: a
+        /// sale has two hours, so a lost message must not count as sent.
+        /// </summary>
+        private async Task TellOnceAsync((string Key, string Title, string Message) alert, PurchasedListing p)
+        {
+            if (!alertLedger.TryTake(alert.Key, TimeSpan.FromDays(31), DateTime.UtcNow, alert.Title)) return;
+            if (!await SendEmbedAsync(alert.Title, alert.Message, DiscordColor.Orange, p.comparison?.CSFloatListing.ImageURL)) alertLedger.Release(alert.Key);
+            await SaveAlertLedgerAsync();
+        }
+
+        /// <summary>
+        /// Every trade the bot confirms is told to Klives, whatever came of the sale after that: a confirmation they never
+        /// heard of would mean that something else has got to the secret. Once for each of its two kinds. Pure.
+        /// </summary>
+        internal static (string Kind, string Title, string Message)? SentMessage(PurchasedListing p, SaleSender.DeliveryTurn turn, bool askedKlives)
+        {
+            if (p.DeliveryTradeId.Length == 0) return null;
+            bool through = p.DeliveryConfirmedUtc != default, settled = through && turn.OpenSaleId == p.DeliveryTradeId && p.DeliveryProblem.Length == 0;
+            if (p.DeliveryTold == (through ? "done" : "asked") || (!p.DeliveryConfirmedByBot && !(askedKlives && settled))) return null;
+            string what = $"**{p.ItemMarketHashName}** (sold for ${p.CSFloatResalePriceCents / 100.0:F2}) ";
+            if (!through)
+                return ("asked", "CS2 sale — the bot confirmed a trade offer", $"The bot asked Steam to confirm the trade offer for {what}and hasn't seen the result yet.\n" + SentOffersLink);
+            return ("done", askedKlives ? "CS2 sale — sent after all" : "CS2 sale — sent and confirmed",
+                (p.DeliveryConfirmedByBot && !askedKlives ? $"The bot sent {what}to its buyer and confirmed the trade itself." : $"{what}has now been sent and confirmed.")
+                + (settled ? " There is nothing left for you to do." : "") + "\n" + SentOffersLink);
+        }
+
+        private const string SentOffersLink = "[Your sent trade offers](https://steamcommunity.com/my/tradeoffers/sent/)";
+
+        /// <summary>How long the bot keeps trying a delivery that might still work before Klives hears about it.</summary>
+        internal static readonly TimeSpan DeliveryAlertAfter = TimeSpan.FromMinutes(30);
+
+        /// <summary>
+        /// The messages for a delivery the bot can't finish. For an open sale: at once when trying again won't help, and
+        /// otherwise after <see cref="DeliveryAlertAfter"/>, which leaves most of CSFloat's two hours to do it by hand.
+        /// For a sale that fell through whose offer is still out: at once when the buyer can accept it. Each is sent once
+        /// per sale and kind of trouble, so an early one doesn't silence a later one. In the last minutes before the
+        /// deadline nobody is asked to send or confirm any more. Pure.
+        /// </summary>
+        internal static IReadOnlyList<(string Key, string Title, string Message)> DeliveryAlerts(PurchasedListing p, SaleSender.DeliveryTurn turn, DateTime nowUtc)
+        {
+            var alerts = new List<(string, string, string)>();
+            if (string.IsNullOrEmpty(p.DeliveryProblem)) return alerts;
+            string name = p.ItemMarketHashName;
+            if (turn.OfLostSale)
+            {
+                bool taken = p.DeliveryAcceptedUtc != default, buyerCanTakeIt = p.DeliveryConfirmedUtc != default;
+                // Its own key: "it may still be open" can be followed minutes later by "the buyer has it".
+                if (taken)
+                    alerts.Add(($"withdraw-offer:{p.DeliveryTradeId}:taken", "CS2 sale cancelled — but the buyer has the item",
+                        $"**{name}**: {p.DeliveryProblem}.\nIf the buyer reversed the trade, Steam gives the item back by itself. If not, ask CSFloat's support about this sale.\n{SentOffersLink}"));
+                else if (turn.NeedsKlives || buyerCanTakeIt || nowUtc - p.DeliveryLastAttemptUtc > DeliveryAlertAfter)
+                    alerts.Add(($"withdraw-offer:{p.DeliveryTradeId}", "CS2 sale cancelled — check its trade offer",
+                        $"**{name}**: {p.DeliveryProblem}.\n" + (buyerCanTakeIt ? "The buyer can still accept it without paying, so cancel it on Steam if it is still there." : "Cancel it on Steam if it is still there.") + "\n" + SentOffersLink));
+            }
+
+            string? openSaleId = turn.OpenSaleId;
+            if (string.IsNullOrEmpty(openSaleId) || p.ResaleSoldAtUtc == default || (!turn.NeedsKlives && nowUtc - p.ResaleSoldAtUtc < DeliveryAlertAfter)) return alerts;
+            // What is on record about an earlier sale says nothing about how far this one is.
+            bool isThisSale = p.DeliveryTradeId == openSaleId;
+            bool confirmed = isThisSale && p.DeliveryConfirmedUtc != default, accepted = isThisSale && p.DeliveryAcceptedUtc != default;
+            var left = p.ResaleSoldAtUtc + RelistReconciliation.SendDeadline - nowUtc;
+            string time = left > TimeSpan.Zero ? $" About {left.TotalMinutes:0} minutes are left before CSFloat cancels the sale." : " CSFloat's two hours are over.";
+            string trying = turn.NeedsKlives ? "" : " The bot keeps trying, and notices if you do it first.";
+            var help = turn.OfLostSale ? DeliveryHelp.Send : p.DeliveryHelp;
+            if (help == DeliveryHelp.Nothing) return alerts;
+            if (left < SaleSender.LastSendBefore && (help is DeliveryHelp.Confirm or DeliveryHelp.SendAgain || (help == DeliveryHelp.Send && (turn.OfLostSale ? p.DeliveryAcceptedUtc == default : !confirmed && !accepted))))
+                help = DeliveryHelp.LeaveIt;
+            var (kind, todo) = turn.OfLostSale && help != DeliveryHelp.LeaveIt
+                ? ("send", p.DeliveryAcceptedUtc != default ? "It is a new sale of the same listing, and the last buyer already has the item, so there may be nothing to send." : "It is a new sale of the same listing. Cancel the last buyer's trade offer on Steam first, then send the new one from the Trades page on CSFloat." + time)
+                : help switch
+                {
+                    DeliveryHelp.AcceptSale => ("accept", "Please accept the sale on the Trades page on CSFloat." + time + trying),
+                    DeliveryHelp.AgreeToCancel => ("cancel", "Don't send the item. Agree to cancel the sale on the Trades page on CSFloat." + trying),
+                    DeliveryHelp.LeaveIt => ("late", "Don't send or confirm it any more: CSFloat could cancel the sale while the item is on its way. After that it is sold again."
+                                                     + (isThisSale && p.DeliveryOfferId.Length > 0 ? " Cancel its trade offer on Steam if it is still there.\n" + SentOffersLink : "")),
+                    _ when accepted => ("told", "The buyer has the item."),
+                    DeliveryHelp.Look => ("look", "Please look at it on the Trades page on CSFloat and decide." + time),
+                    DeliveryHelp.SendAgain => ("over:" + p.DeliveryOfferId, "The bot won't send another offer by itself. If the buyer still wants it, send it from the Trades page on CSFloat." + time),
+                    DeliveryHelp.Confirm => ("confirm", "Please confirm the trade offer in the Steam app." + time + trying),
+                    _ when confirmed => ("told", "The trade offer is with the buyer." + time),
+                    _ => ("send", "Please send it from the Trades page on CSFloat." + time + trying),
+                };
+            alerts.Add(($"deliver:{openSaleId}:{kind}", kind == "cancel" ? "CS2 sale — the buyer wants to cancel" : "CS2 sale — the bot couldn't finish sending it",
+                $"**{name}** sold for ${p.CSFloatResalePriceCents / 100.0:F2}, but {p.DeliveryProblem}.\n{todo}"));
+            return alerts;
         }
 
         private async Task PollTradesOnceAsync(List<PurchasedListing> purchases, CancellationToken ct)
@@ -833,7 +1123,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             JArray trades = await csFloatWrapper.GetTradesAsync(100, ct);
             // While a relist is open, the seller side too: the newest 100 trades were all purchases on the live account,
             // so a relist's sale could sit outside them and never be followed (salesObserved 0 on 2026-11-13).
-            if (purchases.Any(p => p.CurrentStrategicStage == StrategicStages.WaitingForCSFloatResale) && DateTime.UtcNow - lastSellerTradesUtc >= TimeSpan.FromMinutes(5))
+            if (purchases.Any(FollowsSellerSide) && DateTime.UtcNow - lastSellerTradesUtc >= TimeSpan.FromMinutes(5))
             {
                 lastSellerTradesUtc = DateTime.UtcNow;
                 try
@@ -886,13 +1176,11 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                 await scanalytics.UpdatePurchasedListing(purchase);
                 if (transition != TradeTransition.None) await NotifyTradeTransitionAsync(purchase, transition);
             }
+            await DeliverSalesAsync(purchases, trades, newestByContract, ct);
             foreach (var purchase in purchases)
             {
                 newestByContract.TryGetValue(purchase.CurrentStrategicStage == StrategicStages.WaitingForCSFloatResale ? purchase.CSFloatResaleListingID ?? "" : purchase.CSFloatListingID, out var trade);
-                if (WaitingTradeReminder(purchase, trade, DateTime.UtcNow) is not { } reminder) continue;
-                if (!alertLedger.TryTake(reminder.Key, TimeSpan.FromDays(31), DateTime.UtcNow, reminder.Title)) continue;
-                await alertLedger.SaveIfChangedAsync((path, json) => GetDataHandler().WriteToFile(path, json), DateTime.UtcNow);
-                await SendEmbedAsync(reminder.Title, reminder.Message, DiscordColor.Orange, purchase.comparison?.CSFloatListing.ImageURL);
+                if (WaitingTradeReminder(purchase, trade, DateTime.UtcNow) is { } reminder) await TellOnceAsync(reminder, purchase);
             }
         }
 
@@ -918,10 +1206,20 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             if (p.CurrentStrategicStage == StrategicStages.WaitingForCSFloatResale && p.ResaleSoldAtUtc != default
                 && p.LastTradeState is "resale:queued" or "resale:pending" && trade != null)
             {
-                if (TradeProgress.ReadUtc((trade["steam_offer"] as JObject)?["sent_at"]) != null) return null;
+                // Nothing may be sent any more, or it already has been, or Klives was told to look at it.
+                if (SaleSender.AsksToCancel(trade) || (p.DeliveryProblem.Length > 0 && p.DeliveryHelp is not (DeliveryHelp.Send or DeliveryHelp.Confirm))) return null;
+                // What the bot knows counts only if it is about this sale: the same listing can sell again after a cancelled sale.
+                string sale = trade["id"]?.ToString() is { Length: > 0 } id ? id : p.CSFloatResaleListingID ?? "";
+                bool offerMade = p.DeliveryTradeId == sale && p.DeliveryOfferId.Length > 0;
+                // An offer that still waits for the mobile confirmation hasn't reached the buyer, whatever CSFloat calls it.
+                if (offerMade && p.DeliveryConfirmedUtc != default) return null;
+                if (!offerMade && TradeProgress.ReadUtc((trade["steam_offer"] as JObject)?["sent_at"]) != null) return null;
                 var left = p.ResaleSoldAtUtc + RelistReconciliation.SendDeadline - nowUtc;
-                if (left > SendTradeReminderBefore || left <= TimeSpan.Zero) return null;
-                return ("send-trade:" + p.CSFloatResaleListingID, "CS2 sale not sent yet",
+                if (left > SendTradeReminderBefore || left < SaleSender.LastSendBefore) return null;
+                if (offerMade)
+                    return ("send-trade:" + sale, "CS2 sale not confirmed yet",
+                        $"**{name}** sold for ${p.CSFloatResalePriceCents / 100.0:F2}. The bot made the trade offer but couldn't confirm it, and about {left.TotalMinutes:0} minutes are left before CSFloat cancels the sale. Confirm it in your Steam authenticator.");
+                return ("send-trade:" + sale, "CS2 sale not sent yet",
                     $"**{name}** sold for ${p.CSFloatResalePriceCents / 100.0:F2} and its trade offer has not been sent. About {left.TotalMinutes:0} minutes are left before CSFloat cancels the sale. Send it from the Trades page on CSFloat.");
             }
             return null;
@@ -965,6 +1263,11 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                     await SendEmbedAsync("CSFloat trade cancelled", $"The trade for **{name}** ({price}) was {p.LastTradeState}. CSFloat refunds the purchase.\n{p.Notes}", DiscordColor.Red, image);
                     break;
                 case TradeTransition.ResaleSold:
+                    if (engineSettings.AutoSendSales && SendingNow?.State == SaleSendingState.Ready)
+                    {
+                        await SendEmbedAsync("CSFloat resale sold", $"**{name}** sold on CSFloat for ${p.CSFloatResalePriceCents / 100.0:F2}. The bot is sending it; there is nothing for you to do.", DiscordColor.Green, image);
+                        break;
+                    }
                     await SendEmbedAsync("CSFloat resale sold — send the trade", $"**{name}** sold on CSFloat for ${p.CSFloatResalePriceCents / 100.0:F2}. Send the trade offer from CSFloat (Trades page) before the deadline.", DiscordColor.Orange, image);
                     break;
                 case TradeTransition.ResaleCompleted:
@@ -1000,6 +1303,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                         p.CurrentStrategicStage == StrategicStages.JustRetrieved
                         && p.PredictedTimeToBeResoldOnSteam != default && p.PredictedTimeToBeResoldOnSteam.ToUniversalTime() <= DateTime.UtcNow
                         && p.SaleDeferredUntilUtc <= DateTime.UtcNow
+                        && !SaleSender.HasOpenDelivery(p) // the last buyer could still accept its trade offer
                         && (p.LastSaleAttemptUtc == default || DateTime.UtcNow - p.LastSaleAttemptUtc >= TimeSpan.FromHours(6))).ToList();
                     if (due.Count > 0) await RefreshAccountForExitsAsync(ct);
                     await ReportPositionsNeedingAttentionAsync(due.Where(p => !IsAutoSellable(p, DateTime.UtcNow)).ToList());
@@ -1069,7 +1373,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                 var units = inventory.Where(i => string.Equals(i.MarketHashName, group.Key, StringComparison.Ordinal)).ToList();
                 // First each position whose float matches a unit exactly; then the rest by count, newest purchases first
                 // (an older position is the likelier one to have been sold by hand).
-                var unmatched = group.OrderByDescending(p => p.TimeOfPurchase).ToList();
+                // One whose buyer has the item although the sale was cancelled comes last.
+                var unmatched = group.OrderBy(SaleSender.BuyerTookTheUnit).ThenByDescending(p => p.TimeOfPurchase).ToList();
                 foreach (var p in unmatched.Where(p => p.ItemFloatValue > 0).ToList())
                 {
                     var unit = units.FirstOrDefault(u => u.FloatValue is double f && Math.Abs(f - p.ItemFloatValue) < 1e-5);
@@ -1277,7 +1582,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
         /// <summary>Lists the unit on CSFloat at the price the exit model chose; null when it is not tradable there yet.</summary>
         private async Task<string?> ListOnCSFloatAsync(PurchasedListing p, int priceCents, CancellationToken ct)
         {
-            var item = await FindUnitToListAsync(csFloatWrapper, p, ct);
+            var item = await FindUnitToListAsync(csFloatWrapper, p, ct, SaleSender.UnitsInOpenOffers(scanalytics.PurchasesSnapshot()));
             if (item == null)
             {
                 await ServiceLog($"{p.ItemMarketHashName} isn't tradable in the CSFloat inventory yet; retrying the sale later.");
@@ -1293,7 +1598,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
         /// answer (far likelier a hiccup than an emptied inventory), is an <see cref="InventoryUnreadableException"/>, so
         /// the exit manager waits instead of counting a failed sale. Rate limits and key errors pass through as they are.
         /// </summary>
-        internal static async Task<CSFloatWrapper.InventoryItem?> FindUnitToListAsync(CSFloatWrapper client, PurchasedListing p, CancellationToken ct)
+        internal static async Task<CSFloatWrapper.InventoryItem?> FindUnitToListAsync(CSFloatWrapper client, PurchasedListing p, CancellationToken ct, IReadOnlySet<string>? inOpenOffers = null)
         {
             List<CSFloatWrapper.InventoryItem> inventory;
             try { inventory = await client.GetInventoryAsync(ct); }
@@ -1302,7 +1607,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                 throw new InventoryUnreadableException($"the CSFloat inventory couldn't be read: {ex.Message}", ex);
             }
             if (inventory.Count == 0) throw new InventoryUnreadableException("the CSFloat inventory came back empty");
-            return UnitToList(p, inventory);
+            return UnitToList(p, inventory, inOpenOffers);
         }
 
         /// <summary>
@@ -1311,12 +1616,15 @@ namespace Omnipotent.Services.CS2ArbitrageBot
         /// of the same item (one Klives keeps) could be listed at the price modelled for the bot's. Null means not
         /// tradable yet (or which unit is ours can't be told yet); throws when no unit has the bought float at all.
         /// </summary>
-        internal static CSFloatWrapper.InventoryItem? UnitToList(PurchasedListing p, IReadOnlyCollection<CSFloatWrapper.InventoryItem> inventory)
+        internal static CSFloatWrapper.InventoryItem? UnitToList(PurchasedListing p, IReadOnlyCollection<CSFloatWrapper.InventoryItem> inventory, IReadOnlySet<string>? inOpenOffers = null)
         {
+            // A unit in a trade offer that may still be open could leave at any moment (see SaleSender.UnitsInOpenOffers).
+            bool Free(CSFloatWrapper.InventoryItem i) => i.Tradable && inOpenOffers?.Contains(i.AssetId) != true;
             var units = inventory.Where(i => string.Equals(i.MarketHashName, p.ItemMarketHashName, StringComparison.Ordinal)).ToList();
-            if (p.ItemFloatValue <= 0) return units.FirstOrDefault(i => i.Tradable); // no float: the units are interchangeable
+            if (p.ItemFloatValue <= 0) // no float: the units are interchangeable
+                return SaleSender.BuyerTookTheUnit(p) ? throw new UnitNotInInventoryException(SaleSender.UnitTaken) : units.FirstOrDefault(Free);
             var own = units.Where(i => i.FloatValue is double f && Math.Abs(f - p.ItemFloatValue) < 1e-5).ToList();
-            if (own.Count > 0) return own.FirstOrDefault(i => i.Tradable);
+            if (own.Count > 0) return own.FirstOrDefault(Free);
             if (inventory.Count == 0 || units.Any(i => i.FloatValue == null)) return null;
             throw new UnitNotInInventoryException($"No unit of {p.ItemMarketHashName} with the bought float {p.ItemFloatValue:0.######} is in the inventory, so nothing was listed.");
         }
@@ -1510,14 +1818,35 @@ namespace Omnipotent.Services.CS2ArbitrageBot
         private async Task AlertKlivesAsync(string key, string title, string message, TimeSpan cooldown)
         {
             DateTime now = DateTime.UtcNow;
+            if (alertRetryUtc.TryGetValue(key, out DateTime again) && now < again) return;
             if (!alertLedger.TryTake(key, cooldown, now, title)) return;
-            try { await alertLedger.SaveIfChangedAsync((path, json) => GetDataHandler().WriteToFile(path, json), now); }
-            catch (Exception ex) { await ServiceLogError(ex, "Couldn't save the CS2 alert ledger; an alert may repeat after a restart.", false); }
             await ServiceLogError($"{title}: {message}", false);
-            await SendEmbedAsync(title, message, DiscordColor.Red, null);
+            if (await SendEmbedAsync(title, message, DiscordColor.Red, null)) alertRetryUtc.TryRemove(key, out _);
+            else
+            {
+                // Not heard is not told: it used to stay silent for the whole cooldown, a day for most of these.
+                alertLedger.Release(key);
+                alertRetryUtc[key] = now + AlertRetryAfter;
+            }
+            await SaveAlertLedgerAsync();
         }
 
-        private async Task SendEmbedAsync(string title, string description, DiscordColor color, string? imageUrl)
+        private async Task SaveAlertLedgerAsync()
+        {
+            try { await alertLedger.SaveIfChangedAsync((path, json) => GetDataHandler().WriteToFile(path, json), DateTime.UtcNow); }
+            catch (Exception ex) { await ServiceLogError(ex, "Couldn't save the CS2 alert ledger; an alert may repeat after a restart.", false); }
+        }
+
+        /// <summary>An alert's key as pages may show it: the ones about a sale carry the id of a CSFloat trade.</summary>
+        internal static string PublicAlertKey(string key) =>
+            key.StartsWith("deliver:", StringComparison.Ordinal) || key.StartsWith("withdraw-offer:", StringComparison.Ordinal) || key.StartsWith("send-trade:", StringComparison.Ordinal)
+                ? key[..key.IndexOf(':')] : key;
+
+        private static readonly TimeSpan AlertRetryAfter = TimeSpan.FromMinutes(15);
+        private readonly ConcurrentDictionary<string, DateTime> alertRetryUtc = new(StringComparer.Ordinal);
+
+        /// <summary>True when Discord took it. The Discord service answers a failure with no message rather than an exception.</summary>
+        private async Task<bool> SendEmbedAsync(string title, string description, DiscordColor color, string? imageUrl)
         {
             try
             {
@@ -1525,11 +1854,12 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                 var builder = Uri.TryCreate(imageUrl, UriKind.Absolute, out var uri) && uri.Scheme.StartsWith("http")
                     ? KliveBot_Discord.KliveBotDiscord.MakeSimpleEmbed(title, description, color, uri)
                     : KliveBot_Discord.KliveBotDiscord.MakeSimpleEmbed(title, description, color);
-                await ExecuteServiceMethod<KliveBot_Discord.KliveBotDiscord>("SendMessageToKlives", builder);
+                return await ExecuteServiceMethod<KliveBot_Discord.KliveBotDiscord>("SendMessageToKlives", builder) != null;
             }
             catch (Exception ex)
             {
                 await ServiceLogError(ex, "Couldn't send a CS2 Discord message.", false);
+                return false;
             }
         }
 
@@ -1602,10 +1932,13 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                     await request.ReturnResponse(JsonConvert.SerializeObject(new { queued = true }), code: HttpStatusCode.Accepted);
                 }, HttpMethod.Post, Cs2Perms.ScansRun, true),
                 ("/cs2arbitragebot/steam/login", SteamLoginRoute, HttpMethod.Post, Cs2Perms.Manage, true),
+                (IdentitySecretRoutePath, IdentitySecretRoute, HttpMethod.Post, Cs2Perms.SteamSecret, true),
+                (RemoveIdentitySecretRoutePath, RemoveIdentitySecretRoute, HttpMethod.Post, Cs2Perms.SteamSecret, false),
                 ("/cs2arbitragebot/positions/recheck", RecheckPositionRoute, HttpMethod.Post, Cs2Perms.Manage, true),
                 ("/cs2arbitragebot/positions/close", ClosePositionRoute, HttpMethod.Post, Cs2Perms.Manage, true),
             };
 
+            MarkSecretRoutes();
             int registered = 0;
             foreach (var (path, handler, method, permission, needsData) in routes)
             {
@@ -1651,12 +1984,32 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             var snapshot = Volatile.Read(ref analyticsSnapshot);
             if (snapshot == null || DateTime.UtcNow - snapshot.GeneratedAtUtc > TimeSpan.FromSeconds(30))
             {
-                string json = JsonConvert.SerializeObject(scanalytics.BuildAnalytics(CurrentConversionCoefficient));
+                string json = AnalyticsJson(scanalytics.BuildAnalytics(CurrentConversionCoefficient));
                 snapshot = new JsonSnapshot { GeneratedAtUtc = DateTime.UtcNow, Json = json, CompactJson = CompactAnalyticsJson(json) };
                 Volatile.Write(ref analyticsSnapshot, snapshot);
             }
             await request.ReturnResponse((compact ? snapshot.CompactJson : null) ?? snapshot.Json!, code: HttpStatusCode.OK);
         }
+
+        /// <summary>Who bought an item and in which trade is for the bot's own records, so no page gets it.</summary>
+        private sealed class WithoutTheBuyer : Newtonsoft.Json.Serialization.DefaultContractResolver
+        {
+            private static readonly HashSet<string> Own = new(StringComparer.Ordinal)
+            {
+                nameof(PurchasedListing.DeliveryBuyerSteamId), nameof(PurchasedListing.DeliveryTradeId), nameof(PurchasedListing.DeliveryAssetId),
+                nameof(PurchasedListing.DeliveryOfferId), nameof(PurchasedListing.ResaleTradeId),
+            };
+
+            protected override Newtonsoft.Json.Serialization.JsonProperty CreateProperty(System.Reflection.MemberInfo member, MemberSerialization memberSerialization)
+            {
+                var property = base.CreateProperty(member, memberSerialization);
+                if (member.DeclaringType == typeof(PurchasedListing) && Own.Contains(member.Name)) property.Ignored = true;
+                return property;
+            }
+        }
+
+        private static readonly JsonSerializerSettings ForPages = new() { ContractResolver = new WithoutTheBuyer() };
+        internal static string AnalyticsJson(object analytics) => JsonConvert.SerializeObject(analytics, ForPages);
 
         /// <summary>
         /// The analytics without what the page never draws: the Steam order books and listing details copied into every
@@ -1757,6 +2110,122 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             await Reply(request, new { requested = true, message = "Approve the sign-in request in the Steam app (a Discord message explains it)." }, HttpStatusCode.Accepted);
         }
 
+        internal const string IdentitySecretRoutePath = "/cs2arbitragebot/steam/identity-secret";
+        internal const string RemoveIdentitySecretRoutePath = IdentitySecretRoutePath + "/remove";
+
+        /// <summary>There from the first moment of the start. Private, and it has no way to return what it keeps.</summary>
+        private SteamIdentityVault? identityVault;
+
+        /// <summary>The secret must not end up in OmniDefence's request log, so this goes before the routes exist.</summary>
+        internal static void MarkSecretRoutes()
+        {
+            Omnipotent.Services.KliveAPI.KliveAPI.MarkSecretBodyRoute(IdentitySecretRoutePath);
+            Omnipotent.Services.KliveAPI.KliveAPI.MarkSecretBodyRoute(RemoveIdentitySecretRoutePath);
+        }
+
+        /// <summary>
+        /// An owner session the server made for its own calls. Agents' code can get one, and it looks like Klives's.
+        /// </summary>
+        internal static bool IsTheServersOwn(Omnipotent.Profiles.Sessions.KMSession? session) => session?.Kind == Omnipotent.Profiles.Sessions.SessionKind.Internal;
+
+        /// <summary>
+        /// Klives hands over the Steam identity secret on the CS2 page. It is tried on Steam before it is kept
+        /// (<see cref="SteamIdentityVault"/>), and neither the answer, the log nor the Discord message repeats it.
+        /// </summary>
+        private async Task IdentitySecretRoute(Omnipotent.Services.KliveAPI.KliveAPI.UserRequest request)
+        {
+            CacheDeps.MarkUncacheable("cs2 action");
+            if (IsTheServersOwn(request.session)) { await Reply(request, new { error = SteamIdentityVault.Refusal }, HttpStatusCode.Forbidden); return; }
+            if (!automationEnabled || saleSender is not { } sender || identityVault is not { } vault)
+            {
+                await Reply(request, new { error = "The Steam identity secret is only used where the bot's automation runs (the server)." }, HttpStatusCode.Conflict);
+                return;
+            }
+            string who = request.user?.Name ?? "Klives";
+            var body = ReadBody(request);
+            string? Text(string field) => (body[field] as JValue)?.Value as string;
+            string change = vault.KeptSecret != null ? "replaced" : "entered";
+            bool enabled = engineSettings.AutoSendSales;
+            string? note = null;
+            SecretEntry outcome;
+            string message;
+            try
+            {
+                using var limit = new CancellationTokenSource(TimeSpan.FromMinutes(1));
+                (outcome, message) = await sender.TakeSecretAsync(Text("secret"), Text("steamId"), enabled, async secret =>
+                {
+                    // Written down before the change, so that Klives hears of it even if the server stops right after.
+                    note = NoteForKlives(SecretMessage(change, who));
+                    try { vault.Store(secret); return true; }
+                    catch (Exception ex)
+                    {
+                        await ServiceLogError(ex, "Couldn't save the Steam identity secret.", false);
+                        return false;
+                    }
+                }, limit.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                (outcome, message) = (SecretEntry.NotSaved, "Steam took too long to answer, so nothing was saved. Try again in a few minutes.");
+            }
+            bool saved = outcome is SecretEntry.Works or SecretEntry.SavedUntested;
+            if (note != null) outbox!.Withdraw(note);
+            if (saved) NoteForKlives(SecretMessage(change, who, outcome, enabled));
+            await ServiceLog($"{who} entered a Steam identity secret on the CS2 page: {outcome}.");
+            if (saved) await Reply(request, new { saved = true, works = outcome == SecretEntry.Works, message }, HttpStatusCode.OK);
+            else await Reply(request, new { error = message }, outcome == SecretEntry.Refused ? HttpStatusCode.UnprocessableEntity : HttpStatusCode.ServiceUnavailable);
+            await SendOutboxAsync();
+        }
+
+        /// <summary>
+        /// One click destroys the secret and its key on the server; sales go back to being sent by hand. It needs nothing but
+        /// the vault, so it also works while the bot is starting or can't start.
+        /// </summary>
+        private async Task RemoveIdentitySecretRoute(Omnipotent.Services.KliveAPI.KliveAPI.UserRequest request)
+        {
+            CacheDeps.MarkUncacheable("cs2 action");
+            if (IsTheServersOwn(request.session)) { await Reply(request, new { error = SteamIdentityVault.Refusal }, HttpStatusCode.Forbidden); return; }
+            string who = request.user?.Name ?? "Klives";
+            string note = NoteForKlives(SecretMessage("removed", who));
+            bool had = false;
+            string? left;
+            try { (had, left) = identityVault!.Remove(); }
+            catch (Exception ex)
+            {
+                await ServiceLogError(ex, "Couldn't remove the Steam identity secret.", false);
+                left = "the server ran into an error";
+            }
+            // Asks Steam nothing: there is no secret to try.
+            if (identityVault!.KeptSecret == null && saleSender is { } sender) await sender.RefreshStatusAsync(engineSettings.AutoSendSales, CancellationToken.None);
+            if (left != null)
+            {
+                outbox!.Withdraw(note);
+                NoteForKlives(("CS2 Arbitrage — the Steam identity secret couldn't be removed completely", $"{who} tried to remove it on the CS2 page: {left}. Try again; to be sure, remove the authenticator in the Steam app, which makes every copy of the secret useless."));
+                await ServiceLogError($"{who} tried to remove the Steam identity secret: {left}.", false);
+                await Reply(request, new { error = $"It couldn't be removed completely: {left}. Try again; to be sure, remove the authenticator in the Steam app." }, HttpStatusCode.ServiceUnavailable);
+            }
+            else
+            {
+                if (!had) outbox!.Withdraw(note);
+                else await ServiceLog($"{who} removed the Steam identity secret from the server.");
+                await Reply(request, new { removed = had, message = had ? "The secret and its key are gone from the server. Sold items have to be sent by hand again." : "There was no secret on the server." }, HttpStatusCode.OK);
+            }
+            await SendOutboxAsync();
+        }
+
+        private string NoteForKlives((string Title, string Message) note) => outbox!.Add(note.Title, note.Message);
+
+        /// <summary>What Klives hears when the secret changes: enough to notice that it was someone else. Pure.</summary>
+        /// <param name="outcome">What Steam said about a new one; null while that isn't known.</param>
+        /// <param name="sendingOn">Whether sending sold items is switched on.</param>
+        internal static (string Title, string Message) SecretMessage(string change, string who, SecretEntry? outcome = null, bool sendingOn = true) =>
+            ($"CS2 Arbitrage — the Steam identity secret was {change}",
+             $"By {who}, on the CS2 page. " + (change == "removed" ? "The bot can no longer confirm trades, so sold items have to be sent by hand."
+                 : outcome != SecretEntry.Works ? "The bot confirms nothing with it until Steam has accepted it."
+                 : sendingOn ? "The bot can now confirm the trades of sold items by itself, and tells you about each one."
+                 : "Steam accepted it. Sending sold items is switched off in the bot's settings, so it isn't used until that is on.")
+             + "\nIf this wasn't you: remove the authenticator in the Steam app, which makes every copy of the secret useless, and change your Steam and KM passwords.");
+
         private PurchasedListing? FindPosition(JObject body)
         {
             string id = body.Value<string>("id") ?? "";
@@ -1772,6 +2241,11 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             if (p.CurrentStrategicStage != StrategicStages.WaitingForCSFloatResale || string.IsNullOrEmpty(p.CSFloatResaleListingID))
             {
                 await Reply(request, new { error = "Only a position relisted on CSFloat can be checked there." }, HttpStatusCode.Conflict);
+                return;
+            }
+            if (SaleSender.IsBeingDelivered(p))
+            {
+                await Reply(request, new { outcome = "unchanged", message = "It has a buyer, and the bot follows that trade: it closes by itself once CSFloat pays out. If that never happens, close the position by hand.", stage = p.CurrentStrategicStage.ToString(), lastTradeState = p.LastTradeState }, HttpStatusCode.OK);
                 return;
             }
             if (!reviewsInFlight.TryAdd(p.CSFloatListingID, 0))
@@ -1930,9 +2404,18 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                     sellerSideUtc = lastSellerTradesUtc == default ? (DateTime?)null : lastSellerTradesUtc,
                     sellerSideError = lastSellerTradesError,
                 },
+                steamSecretKept = identityVault?.KeptSecret != null, // that there is one, never which; also while the bot is starting
+                sending = SendingNow is not { } sending ? null : new
+                {
+                    state = sending.State.ToString(),
+                    problem = sending.Problem,
+                    checkedUtc = sending.CheckedUtc,
+                    lastSent = purchases.Where(p => p.DeliveryConfirmedUtc != default).OrderByDescending(p => p.DeliveryConfirmedUtc)
+                        .Select(p => new { name = p.ItemMarketHashName, atUtc = p.DeliveryConfirmedUtc }).FirstOrDefault(),
+                },
                 startupSteps = StartupStepsSnapshot().Select(s => new { step = s.Step, ms = s.Ms }),
                 // The Discord alerts the bot sent (last 31 days, newest first): each standing one is sent once per cooldown.
-                alerts = alertLedger.Recent(10).Select(a => new { key = a.Key, atUtc = a.AtUtc, title = a.Title }),
+                alerts = alertLedger.Recent(10).Select(a => new { key = PublicAlertKey(a.Key), atUtc = a.AtUtc, title = a.Title }),
                 steamSession = !ready || steamAPIWrapper?.profileWrapper is not { } profile ? null : new
                 {
                     problem = profile.SessionProblem,
@@ -1970,6 +2453,11 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                             p.RelistModelExposure, totalExposure = p.RelistTotalExposure, nextReviewUtc = p.NextExitReviewUtc, listingId = p.CSFloatResaleListingID,
                             soldUtc = p.ResaleSoldAtUtc == default ? (DateTime?)null : p.ResaleSoldAtUtc,
                             overdue = p.ResaleSoldAtUtc == default && p.RelistTotalExposure >= ExitManager.OverdueExpectedSales,
+                            // Of the sale that is open now, not of an earlier one of the same listing.
+                            sentUtc = p.DeliveryConfirmedUtc == default || p.DeliveryTradeId != p.ResaleTradeId ? (DateTime?)null : p.DeliveryConfirmedUtc,
+                            buyerAcceptedUtc = p.DeliveryAcceptedUtc == default || p.DeliveryTradeId != p.ResaleTradeId ? (DateTime?)null : p.DeliveryAcceptedUtc,
+                            sendProblem = string.IsNullOrEmpty(p.DeliveryProblem) || p.DeliveryHelp == DeliveryHelp.Nothing ? null : p.DeliveryProblem,
+                            botSends = engineSettings.AutoSendSales && SendingNow?.State == SaleSendingState.Ready && string.IsNullOrEmpty(p.DeliveryProblem),
                         }
                         : null,
                     saleDeferrals = p.SaleDeferrals,

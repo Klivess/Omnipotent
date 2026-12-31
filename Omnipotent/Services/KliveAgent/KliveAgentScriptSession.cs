@@ -428,6 +428,7 @@ namespace Omnipotent.Services.KliveAgent
                     scriptTask = Task.Run(() =>
                     {
                         ScriptGlobals.BindRunOutput(runOutput);
+                        Data_Handling.AgentCode.Enter();
                         return previous == null
                             ? script.RunAsync(globals, KeepState, cts.Token)
                             : script.RunFromAsync(previous, KeepState, cts.Token);

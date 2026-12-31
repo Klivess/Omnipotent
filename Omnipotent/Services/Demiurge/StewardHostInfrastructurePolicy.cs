@@ -115,6 +115,7 @@ public static class StewardHostInfrastructurePolicy
     private static string? CheckSource(Source source)
     {
         var forms = Forms(source.Text);
+        if (forms.Select(CS2ArbitrageBot.Steam.SteamIdentityVault.RefusalFor).FirstOrDefault(r => r != null) is { } refusal) return $"Not run: {refusal}.";
         if (source.InProcess && forms.Any(f => InProcessLaunch.IsMatch(f)))
         {
             foreach (string form in forms)

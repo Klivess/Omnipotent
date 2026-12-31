@@ -41,6 +41,10 @@ namespace Omnipotent.Data_Handling
         /// that saves long output to a file asks for more.</summary>
         private const int DefaultKeptChars = 64 * 1024;
 
+        /// <summary>Every script that comes here was written by an agent; the Steam identity secret is out of bounds for all of them.</summary>
+        private static string? RefusalOf(string? script) =>
+            Services.CS2ArbitrageBot.Steam.SteamIdentityVault.RefusalForCommand(script) is { } refusal ? $"Not run: {refusal}." : null;
+
         /// <summary>
         /// Runs a PowerShell script. Prefers PowerShell 7 (pwsh) and falls back to Windows
         /// PowerShell (powershell.exe). Runs with -NoProfile -NonInteractive and ExecutionPolicy
@@ -49,6 +53,7 @@ namespace Omnipotent.Data_Handling
         public static Task<ShellResult> RunPowerShellAsync(string script, TimeSpan? timeout = null, string? workingDir = null, CancellationToken ct = default,
             int keptChars = DefaultKeptChars)
         {
+            if (RefusalOf(script) is { } refused) return Task.FromResult(new ShellResult(-1, "", refused, false, "powershell"));
             string exe = ResolveOnPath("pwsh.exe") ?? ResolveOnPath("pwsh") ?? "powershell.exe";
             return RunWithScriptFileAsync(exe,
                 file => $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{file}\"",
@@ -76,6 +81,7 @@ namespace Omnipotent.Data_Handling
         public static async Task<ShellResult> RunBashAsync(string script, TimeSpan? timeout = null, string? workingDir = null, CancellationToken ct = default,
             int keptChars = DefaultKeptChars)
         {
+            if (RefusalOf(script) is { } refused) return new ShellResult(-1, "", refused, false, "bash");
             string? bash = ResolveOnPath("bash.exe") ?? ResolveOnPath("bash");
             if (bash == null)
                 return new ShellResult(-1, "", "bash is not installed or not on PATH on this host (install WSL or Git Bash, or use PowerShell).", false, "bash");
@@ -280,6 +286,7 @@ namespace Omnipotent.Data_Handling
         /// </summary>
         public static Task<BackgroundShell> StartPowerShellAsync(string script, string folder, string? workingDir = null, CancellationToken ct = default)
         {
+            if (RefusalOf(script) is { } refused) return Task.FromException<BackgroundShell>(new UnauthorizedAccessException(refused));
             string exe = ResolveOnPath("pwsh.exe") ?? ResolveOnPath("pwsh") ?? "powershell.exe";
             // With a byte order mark: Windows PowerShell reads a script without one in the system's code page.
             return StartInBackgroundAsync(folder, "script.ps1", new UTF8Encoding(true).GetPreamble().Concat(Encoding.UTF8.GetBytes(WrapPowerShell(script))).ToArray(),
@@ -290,6 +297,7 @@ namespace Omnipotent.Data_Handling
         /// for the reason <see cref="RunBashAsync"/> gives.</summary>
         public static Task<BackgroundShell> StartBashAsync(string script, string folder, string? workingDir = null, CancellationToken ct = default)
         {
+            if (RefusalOf(script) is { } refused) return Task.FromException<BackgroundShell>(new UnauthorizedAccessException(refused));
             string bash = ResolveOnPath("bash.exe") ?? ResolveOnPath("bash")
                 ?? throw new FileNotFoundException("bash is not installed or not on PATH on this host (install WSL or Git Bash, or use PowerShell).");
             // Git Bash writes nothing to a file it may only append to. It gets the plain right to write, and opens the

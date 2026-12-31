@@ -60,6 +60,12 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             }
         }
 
+        /// <summary>Gives a key back when its alert didn't get through, so that the next try is not held back.</summary>
+        public void Release(string key)
+        {
+            if (sent.TryRemove(key, out _)) Interlocked.Exchange(ref dirty, 1);
+        }
+
         public DateTime? LastSent(string key) => sent.TryGetValue(key, out var entry) ? entry.AtUtc : null;
 
         /// <summary>The alerts sent most recently, newest first.</summary>

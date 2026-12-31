@@ -340,6 +340,8 @@ namespace Omnipotent.Service_Manager
                     SynchronizationContext.SetSynchronizationContext(serviceExceptionContext);
                     // Everything this service goes on to do, on any thread, is counted as its own.
                     WorkMeter.Enter(WorkMeter.TagFor(name));
+                    // An agent's script may have restarted it; what a service does from here on is its own work, not the script's.
+                    AgentCode.Leave();
                     try
                     {
                         try

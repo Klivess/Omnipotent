@@ -3466,6 +3466,7 @@ namespace Omnipotent.Services.Demiurge
                 bool ran = false;
                 var run = Task.Run(async () =>
                 {
+                    AgentCode.Enter();
                     object? value = await factory(submissions);
                     ran = true;
                     return (await UnwrapScriptValueAsync(value))?.ToString() ?? "";

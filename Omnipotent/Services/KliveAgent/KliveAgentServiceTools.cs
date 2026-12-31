@@ -243,6 +243,7 @@ public sealed class KliveAgentServiceTools
     /// propose and then approve its own order) and KliveAgent's own pending-action approval.</summary>
     internal static string? RouteRefusal(string method, string path)
     {
+        if (CS2ArbitrageBot.Steam.SteamIdentityVault.RefusalFor(path) is { } refusal) return $"Not called: {refusal}.";
         if (!IsSignOffRoute(method, path)) return null;
         if (path.Contains("omnitrader", StringComparison.OrdinalIgnoreCase))
             return "Approving a held OmniTrader order is Klives' own step; the agent never does it. "
