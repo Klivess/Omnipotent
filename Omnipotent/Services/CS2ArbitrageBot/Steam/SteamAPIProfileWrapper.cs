@@ -254,6 +254,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
         private async Task<(string? AssetId, SteamSellResult? Problem)> FindInventoryAssetAsync(Scanalytics.PurchasedListing position)
         {
             string marketHashName = position.ItemMarketHashName;
+            if (position.ItemFloatValue <= 0 && Engine.SaleSender.BuyerTookTheUnit(position))
+                return (null, new SteamSellResult(SteamSellOutcome.NotInInventory, Engine.SaleSender.UnitTaken));
             CancellationToken ct = parent.parent.ServiceCancellation;
             var (assets, problem) = await ReadSteamInventoryAsync();
             if (problem is SteamSellResult unreadable) return (null, unreadable);
@@ -280,8 +282,9 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
                     .Select(i => i.AssetId).ToHashSet(StringComparer.Ordinal);
             }
 
-            // Other positions' units listed on CSFloat stay in the Steam inventory, still marketable.
-            var excluded = new HashSet<string>(StringComparer.Ordinal);
+            // Other positions' units listed on CSFloat stay in the Steam inventory, still marketable, and so do units in a
+            // trade offer an old buyer can still accept.
+            var excluded = Engine.SaleSender.UnitsInOpenOffers(parent.parent.scanalytics.PurchasesSnapshot());
             var relisted = parent.parent.scanalytics.PurchasesSnapshot().Where(o => o.CSFloatListingID != position.CSFloatListingID
                 && o.ItemMarketHashName == marketHashName && o.CurrentStrategicStage == Scanalytics.StrategicStages.WaitingForCSFloatResale
                 && !string.IsNullOrEmpty(o.CSFloatResaleListingID)).ToList();
@@ -585,7 +588,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
         }
 
         /// <summary>Shared pooled client for logged-in community requests (cookies are set per request).</summary>
-        private static readonly HttpClient CommunityHttp = new(new SocketsHttpHandler
+        internal static readonly HttpClient CommunityHttp = new(new SocketsHttpHandler
         {
             AutomaticDecompression = System.Net.DecompressionMethods.All,
             PooledConnectionLifetime = TimeSpan.FromMinutes(10),
@@ -1211,6 +1214,17 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Steam
             string steamLoginSecure = Uri.EscapeDataString($"{GetEffectiveSteamId()}||{steamAccessToken}");
             return $"sessionid={steamSessionId}; steamLoginSecure={steamLoginSecure}; steamRememberLogin=true";
         }
+
+        /// <summary>The signed-in session for sending and confirming trades, or null when there is none. Never asks Klives to log in.</summary>
+        internal async Task<SteamWebSession?> TradeSessionAsync()
+        {
+            string cookies = await ProduceCommunityCookieString();
+            string steamId = GetEffectiveSteamId();
+            return cookies.Length == 0 || string.IsNullOrEmpty(steamSessionId) || string.IsNullOrEmpty(steamAccessToken) || string.IsNullOrEmpty(steamId)
+                ? null
+                : new SteamWebSession(cookies, steamSessionId, steamId, steamAccessToken);
+        }
+
         private static async Task<bool> ProfileRedirectProvesLogin(string cookieString)
         {
             try

@@ -27,6 +27,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         /// <summary>Trade locks and holds (measured), the conversion route's hold risk, account limits and away mode.</summary>
         ExitEnvironment ExitEnvironment { get; }
         string? OwnSteamId { get; }
+        /// <summary>The bot can send what sells on CSFloat itself at this moment.</summary>
+        bool SendsSales { get; }
         /// <summary>Lists the unit on the Steam market (into the buy order), or says what stopped it.</summary>
         Task<SteamSellResult> SellOnSteamAsync(PurchasedListing position, int pricePence);
         /// <summary>
@@ -274,7 +276,13 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
                 if (p.LastTradeState == RelistReconciliation.InferredSoldState) return await PostponeAsync(p, now + RelistReconciliation.SoldRecheck, "sold");
                 // Listed again: review it like any other live listing.
             }
-            if (p.ResaleSoldAtUtc != default || p.LastTradeState is "resale:queued" or "resale:pending") return "skip"; // a buyer has it
+            if (p.ResaleSoldAtUtc != default || SaleSender.IsBeingDelivered(p)) return "skip"; // a buyer has it, or can still take it
+            // A cancelled sale normally puts the listing back up, but CSFloat may have taken it down instead: ask once.
+            if (p.LastTradeState is "resale:cancelled" or "resale:failed" && p.RelistCheckedAfterTradeId != p.ResaleTradeId)
+            {
+                if (await SettleRelistAsync(p, now, ct) is string gone) return gone;
+                if (p.RelistConfirmedLiveUtc == now) p.RelistCheckedAfterTradeId = p.ResaleTradeId;
+            }
             var environment = host.ExitEnvironment;
             if (environment.CSFloatSellingPaused)
             {
@@ -299,6 +307,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             }
 
             var signals = await host.ExitSignals.GetAsync(p.ItemMarketHashName, SignalUse.Review, ct);
+            if (SaleSender.IsBeingDelivered(p)) return "skip"; // sold while all this was read
             if (!signals.HasCSFloatDemand || signals.Competitors == null)
             {
                 // Never touch a live listing on missing data (the proxies are pessimistic); look again soon.
@@ -376,10 +385,12 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         /// <summary>
         /// Asks CSFloat what became of the relist (and the inventory whether its unit is still there) and settles the
         /// position when the answer says it is no longer a live listing. Returns the outcome when the position moved on
-        /// ("sold", "completed", "relist-gone", "left-inventory"), or null when it is still a live listing or nothing could be read.
+        /// ("sold", "completed", "relist-gone", "left-inventory"), or null when it is still a live listing, when nothing could
+        /// be read, or when the trade check is delivering it.
         /// </summary>
         public async Task<string?> SettleRelistAsync(PurchasedListing p, DateTime now, CancellationToken ct)
         {
+            if (SaleSender.IsBeingDelivered(p)) return null;
             RelistFacts facts;
             // One review can ask twice (overdue, then a refused re-price): the first answer serves both.
             var earlier = lastInspection;
@@ -393,6 +404,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
                     return null;
                 }
                 lastInspection = (p.CSFloatResaleListingID, now, facts);
+                if (SaleSender.IsBeingDelivered(p)) return null; // its trade showed up while CSFloat was asked
             }
             var verdict = RelistReconciliation.Decide(facts, p, now);
             bool wasInferredSale = p.LastTradeState == RelistReconciliation.InferredSoldState;
@@ -418,6 +430,12 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             {
                 RelistReconciliation.Apply(verdict, facts, p, now, host.GbpPerUsd, host.Settings.Exit.SellerFee);
                 await host.SaveAsync(p);
+                if (p.RelistSoldUnseenAlertDue)
+                {
+                    p.RelistSoldUnseenAlertDue = false;
+                    await host.SaveAsync(p);
+                    await AlertSoldUnseenAsync(p, listing);
+                }
                 return "sold";
             }
 
@@ -427,9 +445,16 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             switch (verdict)
             {
                 case RelistVerdict.SoldAwaitingTrade:
-                    await host.AlertAsync("relist-sold-unseen:" + listing, "CS2 Arbitrage — relist sold, send the trade",
-                        $"CSFloat shows the relist of **{p.ItemMarketHashName}** (${p.CSFloatResalePriceCents / 100.0:F2}) as sold, but its trade isn't among the recent trades. " +
-                        $"If CSFloat's Trades page shows it waiting, send it (2-hour deadline): https://csfloat.com/item/{listing}");
+                    if (host.SendsSales)
+                    {
+                        // Sold a moment ago, most likely: the bot sends it as soon as its trade is in the list. Only one
+                        // that still isn't there at the next look is Klives's.
+                        p.RelistSoldUnseenAlertDue = true;
+                        p.NextExitReviewUtc = now + TradeShowsUpWithin;
+                        await host.SaveAsync(p);
+                        return "sold";
+                    }
+                    await AlertSoldUnseenAsync(p, listing);
                     return "sold";
                 case RelistVerdict.SoldAndDelivered:
                     await host.NotifyAsync(p, "CS2 arbitrage completed ✓ (inferred)",
@@ -446,6 +471,14 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
                     return "left-inventory";
             }
         }
+
+        /// <summary>The trade check reads the sales every five minutes, so a sale's trade is in its list well within this.</summary>
+        internal static readonly TimeSpan TradeShowsUpWithin = TimeSpan.FromMinutes(20);
+
+        private Task AlertSoldUnseenAsync(PurchasedListing p, string listing) =>
+            host.AlertAsync("relist-sold-unseen:" + listing, "CS2 Arbitrage — relist sold, send the trade",
+                $"CSFloat shows the relist of **{p.ItemMarketHashName}** (${p.CSFloatResalePriceCents / 100.0:F2}) as sold, but its trade isn't among the recent trades. " +
+                $"If CSFloat's Trades page shows it waiting, send it (2-hour deadline): https://csfloat.com/item/{listing}");
 
         /// <summary>The review's switch to Steam: takes the relist down, then sells the unit like any other Steam sale.</summary>
         private async Task WithdrawAndSellOnSteamAsync(PurchasedListing p, ExitPlan plan, int pricePence, int depthBid, int anchor, DateTime now, CancellationToken ct)
@@ -599,6 +632,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         private void StartRelistEpisode(PurchasedListing p, string listingId, int priceCents, CSFloatDemand demand, int anchor)
         {
             DateTime now = utcNow();
+            SaleSender.Forget(p); // a finished delivery belongs to the last sale
+            p.ResaleTradeId = "";
             p.CSFloatResaleListingID = listingId;
             p.CSFloatResalePriceCents = priceCents;
             p.CurrentStrategicStage = StrategicStages.WaitingForCSFloatResale;

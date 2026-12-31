@@ -82,6 +82,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                 return;
             }
 
+            Data_Handling.AgentCode.Enter();
             var globals = new ScriptGlobals(emit) { CancellationToken = ct };
             while (!ct.IsCancellationRequested)
             {

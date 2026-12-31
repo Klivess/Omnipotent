@@ -90,18 +90,34 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         {
             string state = trade.Value<string>("state")?.ToLowerInvariant() ?? "";
             if (purchase.CurrentStrategicStage != StrategicStages.WaitingForCSFloatResale) return TradeTransition.None;
-            string previous = purchase.LastTradeState;
+            // Another trade for the same listing: the last sale fell through and someone else bought it, possibly between
+            // two polls. Its two hours start again, and Klives hears about it as the new sale it is.
+            string tradeId = trade["id"]?.ToString() ?? "";
+            bool another = tradeId.Length > 0 && !string.IsNullOrEmpty(purchase.ResaleTradeId) && purchase.ResaleTradeId != tradeId;
+            bool known = tradeId.Length > 0 && purchase.ResaleTradeId == tradeId;
+            if (another) purchase.ResaleSoldAtUtc = default;
+            if (tradeId.Length > 0) purchase.ResaleTradeId = tradeId;
+            string previous = another ? "" : purchase.LastTradeState;
             purchase.LastTradeState = "resale:" + state;
             if (state is "cancelled" or "failed")
             {
                 if (previous == purchase.LastTradeState) return TradeTransition.None;
+                if (known && previous == RelistReconciliation.InferredSoldState)
+                {
+                    // This sale's end is old news: the listing has sold again since, and that trade hasn't shown up yet.
+                    purchase.LastTradeState = previous;
+                    return TradeTransition.None;
+                }
+                SaleSender.NoteOfferOfLostSale(purchase, trade, nowUtc);
                 // The buyer backed out: the listing's clock (and the exit model's evidence) resumes from now.
                 purchase.ResaleSoldAtUtc = default;
                 purchase.RelistExposureUpdatedUtc = nowUtc;
-                // A cancelled sale normally puts the listing back up ("listed"); if CSFloat delisted it
-                // instead, hand the item back to the sale scheduler to decide again.
+                // A cancelled sale normally puts the listing back up ("listed"); if CSFloat delisted it instead, hand the item
+                // back to the sale scheduler to decide again. Without a word on it the listing may well be up: forgetting its
+                // id would leave it there unwatched, so the next review asks CSFloat.
                 string contractState = (trade["contract"] as JObject)?.Value<string>("state")?.ToLowerInvariant() ?? "";
-                if (contractState != "listed")
+                if (contractState.Length == 0) purchase.NextExitReviewUtc = nowUtc;
+                else if (contractState != "listed")
                 {
                     purchase.CurrentStrategicStage = StrategicStages.JustRetrieved;
                     purchase.PredictedTimeToBeResoldOnSteam = nowUtc;
@@ -109,13 +125,16 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
                 }
                 return TradeTransition.ResaleCancelled;
             }
+            DateTime? created = ReadUtc(trade["created_at"]) is DateTime at && at <= nowUtc ? at : null;
             if (purchase.ResaleSoldAtUtc == default)
             {
                 // A buyer bought it: close the listing's evidence window (how long it took vs the model).
-                DateTime soldAt = ReadUtc(trade["created_at"]) is DateTime created && created <= nowUtc ? created : nowUtc;
+                DateTime soldAt = created ?? nowUtc;
                 if (soldAt > purchase.RelistExposureUpdatedUtc) ExitManager.AccrueExposure(purchase, soldAt);
                 purchase.ResaleSoldAtUtc = soldAt;
             }
+            // The listing's page can have shown the sale before its trade did, with only the time it was looked at to go by.
+            else if (created is DateTime exact) purchase.ResaleSoldAtUtc = exact;
             if (state == "verified")
             {
                 // Without an exchange rate the revenue would be £0 and the sale stored for good as a total loss: leave

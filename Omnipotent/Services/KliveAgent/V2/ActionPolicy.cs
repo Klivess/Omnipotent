@@ -1,3 +1,4 @@
+using Omnipotent.Services.CS2ArbitrageBot.Steam;
 using System.Text.RegularExpressions;
 
 namespace Omnipotent.Services.KliveAgent.V2;
@@ -190,6 +191,7 @@ internal static class ActionPolicy
     {
         text ??= string.Empty;
         if (StartsDeploy.IsMatch(text)) return PolicyDecision.RefuseFor(RouteCatalog.DeployRefusal);
+        if (SteamIdentityVault.RefusalForCommand(text) is { } refusal) return PolicyDecision.RefuseFor(refusal);
         if (WritesSourceTree(text, shellText))
             return PolicyDecision.RefuseFor("it writes to Omnipotent's source or build; work at runtime instead (if it only reads there, write its output in a separate call)");
         if (GitWritesInTheServersFolder(shellText))

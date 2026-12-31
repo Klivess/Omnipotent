@@ -35,6 +35,10 @@ namespace Omnipotent.Data_Handling
 
         private static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(120);
 
+        /// <summary>Every script that comes here was written by an agent; the Steam identity secret is out of bounds for all of them.</summary>
+        private static string? RefusalOf(string? script) =>
+            Services.CS2ArbitrageBot.Steam.SteamIdentityVault.RefusalForCommand(script) is { } refusal ? $"Not run: {refusal}." : null;
+
         /// <summary>
         /// Runs a PowerShell script. Prefers PowerShell 7 (pwsh) and falls back to Windows
         /// PowerShell (powershell.exe). Runs with -NoProfile -NonInteractive and ExecutionPolicy
@@ -42,6 +46,7 @@ namespace Omnipotent.Data_Handling
         /// </summary>
         public static Task<ShellResult> RunPowerShellAsync(string script, TimeSpan? timeout = null, string? workingDir = null, CancellationToken ct = default)
         {
+            if (RefusalOf(script) is { } refused) return Task.FromResult(new ShellResult(-1, "", refused, false, "powershell"));
             string exe = ResolveOnPath("pwsh.exe") ?? ResolveOnPath("pwsh") ?? "powershell.exe";
             return RunWithScriptFileAsync(exe,
                 file => $"-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{file}\"",
@@ -68,6 +73,7 @@ namespace Omnipotent.Data_Handling
         /// </summary>
         public static async Task<ShellResult> RunBashAsync(string script, TimeSpan? timeout = null, string? workingDir = null, CancellationToken ct = default)
         {
+            if (RefusalOf(script) is { } refused) return new ShellResult(-1, "", refused, false, "bash");
             string? bash = ResolveOnPath("bash.exe") ?? ResolveOnPath("bash");
             if (bash == null)
                 return new ShellResult(-1, "", "bash is not installed or not on PATH on this host (install WSL or Git Bash, or use PowerShell).", false, "bash");
@@ -337,6 +343,7 @@ namespace Omnipotent.Data_Handling
         /// </summary>
         public static async Task<DetachedShellResult> RunPowerShellDetachedAsync(string script, string? workingDir = null, CancellationToken ct = default)
         {
+            if (RefusalOf(script) is { } refused) throw new UnauthorizedAccessException(refused);
             string exe = ResolveOnPath("pwsh.exe") ?? ResolveOnPath("pwsh") ?? "powershell.exe";
             string tempFile = Path.Combine(Path.GetTempPath(), "omni-shell-" + Guid.NewGuid().ToString("N") + ".ps1");
             try
@@ -354,6 +361,7 @@ namespace Omnipotent.Data_Handling
         /// </summary>
         public static async Task<DetachedShellResult> RunBashDetachedAsync(string script, string? workingDir = null, CancellationToken ct = default)
         {
+            if (RefusalOf(script) is { } refused) throw new UnauthorizedAccessException(refused);
             string? bash = ResolveOnPath("bash.exe") ?? ResolveOnPath("bash");
             if (bash == null) throw new FileNotFoundException("bash is not installed or not on PATH on this host (install WSL or Git Bash, or use PowerShell).");
             string tempFile = Path.Combine(Path.GetTempPath(), "omni-shell-" + Guid.NewGuid().ToString("N") + ".sh");

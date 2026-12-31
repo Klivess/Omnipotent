@@ -289,7 +289,7 @@ public sealed class KliveAgentJsSession
             limit.CancelAfter(budget);
             // On a worker of its own: a .NET method that blocks holds the thread that called it, whatever the token and
             // the constraint say, and that used to be the run loop's.
-            var work = Task.Run(() => RunAsync(prepared, run, limit), CancellationToken.None);
+            var work = Task.Run(() => { Data_Handling.AgentCode.Enter(); return RunAsync(prepared, run, limit); }, CancellationToken.None);
             _ = work.ContinueWith(_ => limit.Dispose(), TaskScheduler.Default);
             if (await EndsWithin(work, budget, stop).ConfigureAwait(false) || await EndsWithin(work, StopGrace, CancellationToken.None).ConfigureAwait(false))
                 return await work.ConfigureAwait(false);

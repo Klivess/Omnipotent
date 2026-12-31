@@ -18,5 +18,10 @@ namespace Omnipotent.Profiles.Permissions
         public static readonly PermissionDef Manage = G.Define("positions.manage", "Positions", PermissionTier.Manage,
             "Manage positions and the Steam login", "Check a relist on CSFloat, close a position by hand, and ask for a Steam login approval (sent to Klives's Steam app).",
             ProfileRank.Klives, implies: new[] { "scans.run" });
+
+        /// <summary>Its own permission, so that giving someone the positions never gives them this.</summary>
+        public static readonly PermissionDef SteamSecret = G.Define("steam.secret", "Steam identity secret", PermissionTier.Critical,
+            "Enter or remove the Steam identity secret", "Hand the bot the secret it confirms Steam trades with, or remove it. The secret can't be read back.",
+            ProfileRank.Klives, sensitive: true);
     }
 }

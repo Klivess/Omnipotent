@@ -196,6 +196,7 @@ The result is published as the "liquidity plan" (KM page and `/produceliquidityp
 | `CS2ArbitrageRiskAversionTenths` | 20 | γ in E − (γ/2)·Var/E, in tenths (0 = risk-neutral) |
 | `CS2ArbitrageRelistHorizonDays` | 21 | How long a relist is given before the model assumes its fallback |
 | `CS2ArbitrageAutoManageRelists` | true | Reviews may re-price or withdraw live relists (off: they alert with advice instead) |
+| `CS2ArbitrageAutoSendSales` | true | Accept, send and confirm the trade when a relist sells. Does nothing until Klives has entered the Steam identity secret on the CS2 page (it is not a setting; see "Sending sold items") |
 | `CS2ArbitrageSteamConfirmHours` | 12 | Typical time to confirm a Steam Market listing in the app (part of the Steam exit's time to cash) |
 | `CS2ArbitrageSteamWalletCapDollars` | 2000 | Steam wallet cap; the Steam exit is ruled out when a sale would exceed it (pending Steam sales count) |
 
@@ -213,7 +214,9 @@ Settings are re-read every minute; no restart is needed.
 | `GET /cs2arbitragebot/balanceHistory` | Guest | Daily balance records (kept in memory after the first read) |
 | `POST /cs2arbitragebot/scanNow` | Manager | Run a sweep and structural scan now |
 | `POST /cs2arbitragebot/steam/login` | Klives (`cs2.positions.manage`) | Ask Klives to approve a Steam login now: a Discord prompt and a sign-in request in the Steam app. Not held back by the 6-hour prompt cooldown. 202, or 200 `{open:true}` while one is waiting |
-| `POST /cs2arbitragebot/positions/recheck` `{id}` | Klives | Ask CSFloat what became of a relist and settle the position (see "Relists the bot can no longer follow") |
+| `POST /cs2arbitragebot/steam/identity-secret` `{secret, steamId?}` | Klives (`cs2.steam.secret`) | Hand over the Steam identity secret. Tried on Steam first, then kept: 200 `{works}`, 422 when Steam or the account id says it is the wrong one, 503 when nothing could be saved, 403 for anything but a signed-in person (also the server's own session). HTTPS only, and the body is kept out of OmniDefence's request log |
+| `POST /cs2arbitragebot/steam/identity-secret/remove` | Klives (`cs2.steam.secret`) | Destroy the secret and its key on the server: 200 `{removed}`, 503 with what is left when a file couldn't be deleted. Works while the bot is still starting |
+| `POST /cs2arbitragebot/positions/recheck` `{id}` | Klives | Ask CSFloat what became of a relist and settle the position (see "Relists the bot can no longer follow"). A relist whose sale is being delivered is left to the delivery |
 | `POST /cs2arbitragebot/positions/close` `{id, soldForCents?, note?}` | Klives | Close a position settled outside the bot: with a price, completed with that result; without, closed with no result. Does not touch CSFloat |
 
 `/status` also carries `startupSteps` (how long each start-up step took), `steam.knownMisses` / `missSkips` / `backedOff` (items Steam has no book for), `steamSession.refreshTokenRejectedUtc`, `trades.sellerSideUtc`, and per relist `listingId`, `totalExposure`, `soldUtc` and `overdue`.
@@ -229,6 +232,58 @@ Discord alert cooldowns are kept in `alert-cooldowns.json` (Labs), so a restart 
 
 The KM page (`/schemery/cs2arbitragebot`, rebuilt Nov 2026 as its own console, `.cs2x`) is built on these routes: a verdict line and everything that needs Klives (each with its action), the day's funnel, the deal flow with the screen's and the exit model's value side by side, positions with a sheet per position (shareable `?pos=`), the funnel over 14/30/90 days with why confirmed deals were not bought, balances with carried-forward Steam values marked, the engine's loops and budgets, the exit model, conversion and the track record. The page's e2e spec is `tests/e2e/cs2-arbitrage.spec.ts` (fixture `tests/e2e/fixtures/cs2-api.ts`) in the website repo.
 
+### Sending sold items
+
+When a relist sells, CSFloat gives the seller two hours to send it, and Steam holds the trade offer back until the mobile authenticator confirms it. `Engine/SaleSender.cs` decides, `Steam/SteamTradeDesk.cs` talks to Steam. On every trade check, for each open sale of a listing the bot put up:
+
+1. **Check that the confirmation works.** The bot asks Steam for the waiting confirmations with a request signed by the identity secret. If Steam doesn't accept it, nothing is accepted or sent, and Klives is told.
+2. Look for an offer that already gives this item away (an earlier attempt, or one made by hand), so nothing is sent twice. If the buyer already has one, the sale is accepted on CSFloat all the same: unaccepted, it would be cancelled and refunded. Check that Steam would not hold the trade for either side.
+3. Read the sale again, accept it (`POST /trades/bulk/accept`) and save which sale, item and buyer it is.
+4. Send exactly that item to the buyer CSFloat names (`POST steamcommunity.com/tradeoffer/new/send`), confirm that offer and no other (`/mobileconf/getlist`, `/mobileconf/ajaxop`), and tell CSFloat (`/trades/steam-status/new-offer` and `/offer`).
+
+- **A sale that falls through:** its offer is taken back, and the item is not put up for sale again until no offer for it is open. When the buyer asks to cancel, the offer is taken back first and then the bot agrees (`/trades/{id}/cancel-ping`). An offer whose id Steam no longer answers for counts as gone after it has been missing from Steam's own list for a day.
+- **An offer Klives sends by hand** (after the bot's was turned down, or beside it) is the sale's offer from then on. Before the bot agrees to a cancellation, forgets a sale or reports to CSFloat, it looks at every offer of that item to that buyer, not only at its own. It never takes back one Klives made while the sale is on. When a sale is cancelled that the bot never got hold of (Steam was unreachable, or sending was off) and CSFloat knows of an offer for it, that offer is taken back too. An offer with more in it than the item is left alone, and Klives is told.
+- **The buyer has the item although the sale was cancelled:** Klives is told at once. An item without a float is then not sold again by itself, because another unit of it can't be told from the one that left.
+- **Limits:** no new offer in the last 5 minutes before the deadline, at most 5 tries with 1, 3, 10 and 20 minutes between them (so they outlast half an hour of trouble at Steam), and no second offer after the buyer turned one down or someone cancelled it on Steam.
+- **An offer that waited for its confirmation** is confirmed only after the sale has been read again. In the last 5 minutes the bot takes back an offer it made itself instead: CSFloat could cancel and refund just as the buyer gets the item.
+- **An item in an offer that may still be open** is not listed, re-priced or sold for any position, also not for another position with the same item.
+- **Messages:** at once when trying again won't help, or when an old buyer can still accept the offer of a cancelled sale; otherwise after 30 minutes. What Klives is asked to do depends on what is left to do (`DeliveryHelp`): send the item, confirm the offer in the Steam app, accept the sale on CSFloat, agree to a cancellation (and not send), or nothing when CSFloat shows that Klives has sent it already. In the last 5 minutes nobody is asked to send or confirm any more. Each kind is sent once per sale, and one that Discord didn't take is sent again at the next check. A sale that has been missing from CSFloat's trade list for 10 minutes, and half an hour after it sold is still not sent, is reported too. When the bot succeeds after asking for help, it says so. **Every trade the bot confirms is told, always**: one Klives doesn't recognise means something else is using the secret.
+- **Switching `CS2ArbitrageAutoSendSales` off** stops new offers and confirmations. An offer that is already with a buyer is still followed, reported to CSFloat and, after a cancelled sale, taken back. If a sale the bot was already having trouble with is open at that moment, Klives is told at once that it has to be sent by hand.
+- **`sending` on `/status`** says whether the bot can confirm (`Ready`, `NeedsSecret`, `Problem`, `Off`) tested every 6 hours and every 10 minutes while it fails. `steamSecretKept`, beside it, says whether a secret is kept, also while the bot is still starting.
+- Steam Market listings are still confirmed by hand.
+
+### The Steam identity secret
+
+Whoever has it can confirm trades for the account. The bot needs it, because Steam holds every trade offer back until it is confirmed with it.
+
+**How it is kept** (`Steam/SteamIdentityVault.cs`):
+
+- It is not an OmniSetting: every service and every agent script can read those. The vault has no way to return the secret. All it does is sign a confirmation request for about now, through `IConfirmationSigner`.
+- It is sealed with AES-GCM in `steam-identity.sealed` in the bot's data folder. The key is in `%LOCALAPPDATA%\Omnipotent\Security\SteamIdentity\<one folder per data folder>`, encrypted with Windows data protection for the account the server runs under. A copy or backup of the data folder opens nothing; neither does one of both folders under another Windows account.
+- Every secret gets a new key. Replacing or removing it destroys the old key, so old copies of the sealed file become worthless too. What an interrupted replacement or removal left behind is deleted at the next start.
+- It is decrypted for one signature at a time and wiped from memory after it. The text of the request that brought it stays in memory until .NET reuses that memory.
+- Moving the server to another Windows account or PC means entering the secret again. The page says so when it can't be opened.
+
+**Who can touch it:** only Klives, on the CS2 page, with a permission of its own (`cs2.steam.secret`). Discord says who entered, replaced or removed it. These messages, and the ones about confirmed trades, wait on disk (`messages-to-send.json`, `Engine/MessageOutbox.cs`) until Discord has taken them.
+
+**Agents** (KliveAgent and the Stewards) can't use, replace or remove it:
+
+- Code they run is marked (`Data Handling/AgentCode.cs`), and the vault refuses marked callers, however deep the call.
+- Scripts, commands (also base64-encoded ones), CAD scripts and stimulus hooks that name the secret, its files or the classes that use it are not run, and the two routes are closed to them. The refusal says which words it is about.
+
+**What this can't stop:** the bot opens the secret by itself, so someone with full control of the server can do so as well, and so can an agent that sets out to get round these checks, for example with a program it writes to a file first and runs afterwards. They keep the secret from being read by accident, from being quoted in an answer and from being taken by a script that merely looks around. If a message comes that Klives can't explain: remove the secret on the page and remove the authenticator in the Steam app, which makes every copy worthless.
+
+Don't add it to `KliveAgentSecretGuard`: that would hand the agent's service the secret in plain text in order to mask it.
+
+**Getting it.** The Steam app never shows it. The form on the CS2 page (Engine → "Sending sold items") has the steps for ArchiSteamFarm's "joint authenticator": the authenticator is removed from the phone and added again while ArchiSteamFarm listens in on a PC. The phone keeps making codes and approving. This is the way Klives chose on 30 December 2026.
+
+- Steam blocks trades and Market sales for 15 days after an authenticator is removed. Before starting: nothing on its way to or from the account, CSFloat set to away, and "Buy automatically" and "Allow Steam exit" switched off. All of it goes back on after the 15 days.
+- The version of the server that takes the secret has to be running first; otherwise the 15 days start for nothing.
+- The file ArchiSteamFarm writes (`Main.maFile.NEW`) holds the secret and the account's other keys in plain text. Keep it somewhere safe that isn't the server, and delete ArchiSteamFarm's folder.
+- Moving the Steam app to a new phone makes the secret worthless, so all of this has to be done again then.
+
+**Entering it.** Drop the file on the form, or paste the secret. The page reads the file in the browser (`scripts/cs2Authenticator.ts`) and sends only the secret and the Steam id. The server tries it on Steam with a request that only reads, then keeps it. One that couldn't be tried is kept only when there is none yet.
+
 ## Operating notes
 
 - **Automation runs only on the server.** Elsewhere the routes work but nothing is bought or sold; set `CS2_ENGINE_LOCAL=1` to override.
@@ -241,7 +296,7 @@ The KM page (`/schemery/cs2arbitragebot`, rebuilt Nov 2026 as its own console, `
 - **Purchases you still act on manually:**
   - Accepting the seller's Steam trade offer, only if it was not accepted by itself: Discord tells you when one has waited 10 minutes.
   - Confirming Steam market listings in the mobile app.
-  - Sending the trade when a relisted item sells on CSFloat (Discord says so at once, and again 45 minutes before CSFloat's 2-hour deadline).
+  - Sending the trade when a relisted item sells on CSFloat, unless the bot does it (see "Sending sold items"). Discord says so at once, and again 45 minutes before CSFloat's 2-hour deadline.
   - Converting the Steam wallet back via the plan.
 - **Sweeps rotate** through six views (`SweepPlan`): the biggest discounts, the same for items with 300+ recent sales, three price bands, and CSFloat's best deals. The feed holds back listing searches for the sweeps still due in CSFloat's hour.
 - **A rejected listing is remembered** (`ListingMemory`) for 2 hours at the same price, so it is not checked again on every sweep. A price cut, or a change to what the bot asks for, brings it back at once. The funnel counts a listing once per price per day.
@@ -265,5 +320,7 @@ The KM page (`/schemery/cs2arbitragebot`, rebuilt Nov 2026 as its own console, `
 The live tests hit Steam, CSFloat and the bulk feed. `EngineDryRunAgainstTheLiveMarkets` runs the real engine read-only: purchasing is off, and a transport guard rejects any non-GET request. It reads the CSFloat key from `CS2_CSFLOAT_KEY` or the dev SavedData copy, and `CS2_LIVE_SECONDS` sets the feed duration.
 
 ## Not verified live
+
+Sending sold items has never run against the real Steam and CSFloat: it needs the identity secret and a real sale. The Steam calls follow ArchiSteamFarm, which uses the same library; the CSFloat calls follow CSFloat's browser extension and an open-source seller bot, and CSFloat documents none of them. Not known: whether CSFloat accepts these calls from an API key on this account, and whether it is content with offers its extension did not send. Watch the first sale.
 
 Buying, Steam selling, CSFloat relisting, re-pricing, delisting and wallet reads need the real account and real money, so they are covered by unit tests over the documented request shapes rather than exercised live. The re-price and delist shapes come from an open-source CSFloat client (gradinazz/CSFloat-Helper), not CSFloat documentation. Watch the first purchase and the first relist review end to end. `ExitModelAgainstTheLiveMarkets` runs the exit model read-only on live data for a case, a liquid sticker, a dead sticker and a skin, and walk-forward checks the forecaster.
