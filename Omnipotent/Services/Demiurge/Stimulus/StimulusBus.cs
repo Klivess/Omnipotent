@@ -160,7 +160,7 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                 HookID = hookID,
                 SourceKind = hook.SourceKind,
                 Durability = hook.Durability,
-                Payload = MissedDigest(hook, held),
+                Payload = hook.SourceKind.Equals("timer", StringComparison.OrdinalIgnoreCase) ? MissedTimes(held) : MissedDigest(hook, held),
                 ArtifactIDs = held.Kept.SelectMany(e => e.ArtifactIDs).Distinct().ToList(),
             };
             string? withheld = held.ContentWithheld
@@ -178,6 +178,12 @@ namespace Omnipotent.Services.Demiurge.Stimulus
                 });
             missed.Settle(stewardID, hookID, held);
         }
+
+        /// <summary>A timer's firings differ only in their time, so they are one line and not a list.</summary>
+        private static string MissedTimes(StimulusMissedStore.MissedHook held) =>
+            (held.Count == 1 ? $"This timer went off at {held.LastAtUtc:yyyy-MM-dd HH:mm} UTC"
+                : $"This timer went off {held.Count} times between {held.FirstAtUtc:yyyy-MM-dd HH:mm} and {held.LastAtUtc:yyyy-MM-dd HH:mm} UTC")
+            + $" while the Steward was stopped ({held.Reason}). Do what it is for once, now; the other times need not be made up for.";
 
         private static string MissedDigest(StimulusHookRecord hook, StimulusMissedStore.MissedHook held)
         {

@@ -116,6 +116,29 @@ namespace Omnipotent.Tests.AuditFixes.F3_Demiurge
             Assert.DoesNotContain("<30>", payload);
         }
 
+        [Theory]
+        [InlineData(1)]
+        [InlineData(40)]
+        public async Task ATimersMissedTimes_AreOneShortLine(int times)
+        {
+            var hook = Hook("timer");
+            SetStatus(StewardStatus.Paused);
+            var bus = NewBus();
+            for (int i = 0; i < times; i++) await bus.IngestAsync(hook, $"Timer fired for scheduled occurrence number {i} (1800s interval).");
+            SetStatus(StewardStatus.Active);
+            await bus.DeliverMissedAsync();
+
+            Assert.True(WaitForDelivery(1));
+            string payload = Assert.Single(delivered).Payload;
+            Assert.Contains(times == 1 ? "went off at " : "went off 40 times between ", payload);
+            Assert.Contains("the Steward is Paused", payload);
+            Assert.DoesNotContain("INCOMPLETE", payload);
+            Assert.DoesNotContain("scheduled occurrence", payload);
+            Assert.InRange(payload.Length, 1, 300);
+            Assert.Empty(prompts); // a timer is never judged
+            Assert.Equal(0, FilesLeft);
+        }
+
         [Fact]
         public async Task AHaltDuringTriageKeepsTheEventsHeld()
         {
