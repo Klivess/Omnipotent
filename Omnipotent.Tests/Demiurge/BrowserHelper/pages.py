@@ -118,7 +118,7 @@ DRAFT = """<!doctype html><title>Draft</title><form><label>Message <textarea id=
 GUARDED = """<!doctype html><title>Guarded</title><div id=pad style="height:50px">Canvas editor</div><script>
 addEventListener('beforeunload',e=>{e.preventDefault();e.returnValue='';});</script>"""
 
-DOWNLOADS = """<!doctype html><title>Files</title><a id=one href=/file/report.csv?attach=1>Export</a> <a id=slow href=/trickle.bin>Big file</a>
+DOWNLOADS = """<!doctype html><title>Files</title><a id=one href=/file/report.csv?attach=1>Export</a> <a id=slow href="/trickle.bin?hold=1">Big file</a>
 <a id=none href=#>Nothing</a> <button id=blob>Make file</button><script>
 document.getElementById('blob').onclick=()=>{const a=document.createElement('a');a.href=URL.createObjectURL(new Blob(['hello']));a.download='made here.txt';a.click();};</script>"""
 

@@ -71,7 +71,9 @@ class Pages(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Disposition", "attachment")
                 self.send_header("Content-Length", str(80 * 1000))
                 self.end_headers()
-                for _ in range(80):
+                for piece in range(80):
+                    if piece == 40 and "hold" in query:
+                        Helper.rest_of_the_file.wait(150)
                     self.wfile.write(b"x" * 1000)
                     self.wfile.flush()
                     time.sleep(int(query.get("ms", 80)) / 1000.0)
@@ -82,6 +84,9 @@ class Pages(http.server.BaseHTTPRequestHandler):
 
 
 class Helper(unittest.TestCase):
+    # A file asked for with ?hold stops halfway until this is set, however slow the PC is.
+    rest_of_the_file = threading.Event()
+
     @classmethod
     def setUpClass(cls):
         cls.work = tempfile.mkdtemp(prefix="browser-helper-")
@@ -516,11 +521,18 @@ class Helper(unittest.TestCase):
         page = self.act("download", url=self.site + "/file/login", downloadDir=folder, saveAs="paper.pdf")
         self.assertIn("web page", page["downloads"][0]["note"])
         self.assertEqual(self.act("download", url="http://127.0.0.1:9/x", downloadDir=folder, timeoutMs=8000)["error"]["code"], "download-failed")
+        # A closed tab stays in the browser's list for a moment.
+        for _ in range(100):
+            if len(self.tabs()) == before:
+                break
+            time.sleep(0.1)
         self.assertEqual(len(self.tabs()), before)
         self.assertIn("/downloads", self.value("location.pathname"))
 
     def test_a_long_download_goes_on_between_calls_and_keeps_its_tab(self):
         folder = os.path.join(self.work, "three")
+        self.rest_of_the_file.clear()
+        self.addCleanup(self.rest_of_the_file.set)
         self.open("/downloads")
         nothing = self.act("download", css="#none", downloadDir=folder, timeoutMs=2000)
         self.assertEqual(nothing["error"]["code"], "no-download")
@@ -529,6 +541,7 @@ class Helper(unittest.TestCase):
         self.assertEqual(running["downloads"][0]["totalBytes"], 80000)
         pruned = self.open("/draft?last", newTab=True, maxTabs=1)
         self.assertIn("download", pruned["keptTabs"][0]["reason"])
+        self.rest_of_the_file.set()
         done = self.act("download", downloadDir=folder, timeoutMs=30000)
         self.assertEqual((done["downloads"][0]["state"], done["downloads"][0]["bytes"]), ("completed", 80000), done)
         self.assertEqual(os.path.basename(done["downloads"][0]["path"]), "trickle.bin")
