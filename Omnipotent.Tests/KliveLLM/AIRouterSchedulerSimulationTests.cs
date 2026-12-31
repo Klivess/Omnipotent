@@ -168,11 +168,67 @@ namespace Omnipotent.Tests.KliveLLM
             Assert.True(after.Average(r => r.QuestionWaits.Average()) < before.Average(r => r.QuestionWaits.Average()) / 2);
         }
 
+        /// <summary>The fleet as it was on 31 December 2026: Stewards of whose turns one in ten is followed by a tool call of
+        /// minutes, one long background answer after another, a short question and one of Klives's now and then, a provider
+        /// that keeps a prefix for half an hour, and 3% of continuations that miss whatever their age.</summary>
+        private static SimulationOptions LongToolCalls(int agents) => SimulationOptions.Default with
+        {
+            Conversations = agents, TurnsPerWake = 24, Hours = 3, BaseService = TimeSpan.FromSeconds(9), PrefillPenalty = TimeSpan.FromSeconds(10), ServiceSpread = 1,
+            ProviderCacheLifetime = TimeSpan.FromMinutes(30), RandomMissShare = 0.03, LongToolShare = 0.10, LifetimeByBand = false, WakeBudget = true,
+            BackgroundAnswer = TimeSpan.FromSeconds(200), QuestionEvery = TimeSpan.FromMinutes(5), KlivesEvery = TimeSpan.FromMinutes(7),
+        };
+
+        /// <summary>What was seen live: a Steward back from a tool call of minutes waited a median of 199 s for its first word,
+        /// though the provider still had its prompt, and a new wake waited as long or longer, with two of three slots idle.</summary>
+        [Theory]
+        [InlineData(9)]
+        [InlineData(16)]
+        public void ANewWake_AndAConversationBackFromALongTool_DoNotWaitBesideIdleSlots(int agents)
+        {
+            var (before, after) = BeforeAndAfter(LongToolCalls(agents));
+            Assert.True(Mean(after, r => r.FirstTurnWaits) < Mean(before, r => r.FirstTurnWaits) / 2);
+            Assert.True(Mean(after, r => r.ReturnWaits) < Mean(before, r => r.ReturnWaits) / 2);
+            Assert.True(after.Sum(r => r.CompletedTurns) > before.Sum(r => r.CompletedTurns) * 1.03);
+            Assert.True(after.Sum(r => r.IdleSlotSeconds) < before.Sum(r => r.IdleSlotSeconds));
+            // At no cost to him, or to the cache.
+            Assert.True(Mean(after, r => r.KlivesWaits) < Mean(before, r => r.KlivesWaits) + 2);
+            Assert.True(after.Average(r => r.ReusableEfficiency) > 0.95);
+        }
+
+        /// <summary>The day the provider forgets after a minute, every long tool call ends in a cold prompt that the queue
+        /// now lets in sooner. The agents still get as much done.</summary>
+        [Fact]
+        public void WithAProviderThatForgetsAfterAMinute_TheAgentsGetAsMuchDone()
+        {
+            var (before, after) = BeforeAndAfter(LongToolCalls(9) with { ProviderCacheLifetime = TimeSpan.FromMinutes(1) });
+            Assert.True(after.Sum(r => r.CompletedTurns) > before.Sum(r => r.CompletedTurns) * 0.93);
+            Assert.True(Mean(after, r => r.KlivesWaits) < Mean(before, r => r.KlivesWaits) + 3);
+        }
+
+        private (List<Result> Before, List<Result> After) BeforeAndAfter(SimulationOptions options)
+        {
+            var before = Task.Run(() => Runs(options with { PauseIsANewConversation = true, NewcomersUseIdleSlots = false }, 3));
+            var after = Runs(options, 3);
+            return (before.GetAwaiter().GetResult(), after);
+        }
+
+        private static double Mean(IEnumerable<Result> runs, Func<Result, List<double>> waits) => runs.SelectMany(waits).DefaultIfEmpty().Average();
+
+        private static string Waits(IEnumerable<double> all)
+        {
+            double[] sorted = all.Order().ToArray();
+            return sorted.Length == 0 ? "none" : $"{sorted.Average():0}/{sorted[(int)(sorted.Length * 0.95)]:0}/{sorted[^1]:0}s of {sorted.Length}";
+        }
+
         /// <summary>The same trace with other random numbers each time: one run alone is luck.</summary>
         private List<Result> Runs(SimulationOptions options, int runs)
         {
-            var results = Enumerable.Range(0, runs)
+            var results = Enumerable.Range(0, runs).AsParallel().AsOrdered()
                 .Select(i => Simulation.Run(options with { Seed = options.Seed + i * 101 }, AIRouterSchedulerMode.Enforce)).ToList();
+            if (options.LongToolShare > 0)
+                output.WriteLine($"{options.Conversations} agents, {(options.NewcomersUseIdleSlots ? "now" : "as it was")}: {results.Sum(r => r.CompletedTurns)} turns; waits mean/p95/max: "
+                    + $"later turns {Waits(results.SelectMany(r => r.WarmTurnWaits))}, after a long tool {Waits(results.SelectMany(r => r.ReturnWaits))}, first turns {Waits(results.SelectMany(r => r.FirstTurnWaits))}, "
+                    + $"Klives {Waits(results.SelectMany(r => r.KlivesWaits))}; two slots idle while one waits {results.Average(r => r.IdleSlotSeconds) / 60:0} min; efficiency {results.Average(r => r.ReusableEfficiency):P1}; {results[0].Curve}");
             foreach (Result run in results)
                 output.WriteLine($"by band {options.LifetimeByBand}, permits {options.SeparatePermits}: {run}, warm turns p95 {run.WarmTurnWaitP95:0.0}s, " +
                     $"questions {(run.QuestionWaits.Count > 0 ? run.QuestionWaits.Average() : 0):0}s; {run.Curve}");
@@ -198,7 +254,13 @@ namespace Omnipotent.Tests.KliveLLM
             int Seed = 20260914,
             int CrowdedAt = 0,                    // with this many wakes under way the provider keeps a prefix a fifth as long
             TimeSpan BackgroundAnswer = default,  // zero: no background readings
-            TimeSpan QuestionEvery = default)     // zero: no short questions
+            TimeSpan QuestionEvery = default,     // zero: no short questions
+            double LongToolShare = 0d,            // of an agent's turns, how many are followed by a tool call of minutes
+            TimeSpan KlivesEvery = default,       // zero: Klives asks nothing
+            double ServiceSpread = 0d,            // 1: an answer takes between a fifth of and five times the usual
+            bool PauseIsANewConversation = false, // as it was: a pause past the measured lifetime made a new prefix key
+            bool NewcomersUseIdleSlots = true,
+            bool WakeBudget = false)              // a wake starts only while the queue's budget for live conversations has room
         {
             /// <summary>
             /// Shaped after the real thing: streaming Commander/worker turns that hold a slot for their
@@ -237,6 +299,10 @@ namespace Omnipotent.Tests.KliveLLM
             internal TimeSpan FinalLifetime;
             internal readonly List<double> WarmTurnWaits = new();
             internal readonly List<double> QuestionWaits = new();
+            internal readonly List<double> FirstTurnWaits = new();
+            internal readonly List<double> ReturnWaits = new();   // the first turn after a long tool call
+            internal readonly List<double> KlivesWaits = new();
+            internal double IdleSlotSeconds;                      // two or more slots free while an agent waited
 
             internal double WarmTurnWaitP95 => WarmTurnWaits.Order().ElementAtOrDefault((int)(WarmTurnWaits.Count * 0.95));
 
@@ -261,6 +327,10 @@ namespace Omnipotent.Tests.KliveLLM
             internal int TurnsLeft;
             internal bool Queued;
             internal bool InFlight;
+            internal bool Returning;
+            internal bool Live;                 // its wake has begun and is not over
+            internal DateTime? WantedWakeAt;
+            internal DateTime LastTurnAt;
             internal int Served;
             internal string Key => $"{Id}#e{Epoch}|qwen";
         }
@@ -271,6 +341,7 @@ namespace Omnipotent.Tests.KliveLLM
             internal LimiterClock.Waiter Request = null!;
             internal DateTime EnqueuedAt;
             internal bool Reusable;   // fixed at ASSEMBLY time, exactly as the real client fixes it
+            internal bool Returning;
         }
 
         private sealed class Slot
@@ -309,6 +380,7 @@ namespace Omnipotent.Tests.KliveLLM
                 limiter.SetMode(mode);
                 limiter.SetLifetimeByBand(options.LifetimeByBand);
                 limiter.SetSeparatePermits(options.SeparatePermits);
+                limiter.SetNewcomersUseIdleSlots(options.NewcomersUseIdleSlots);
 
                 // The provider's radix cache: when each prefix was last written, and therefore whether
                 // it is still there. Nothing tells us this in production, which is the whole reason the
@@ -328,6 +400,8 @@ namespace Omnipotent.Tests.KliveLLM
                     conversations.Add(new Conversation { Id = "omniscience-bg-read", Class = AIRouterWorkClass.Background, ReadyAt = Start.AddSeconds(5), TurnsLeft = 6, LastCompletedAt = Start });
                 if (options.QuestionEvery > TimeSpan.Zero)
                     conversations.Add(new Conversation { Id = "demiurge-triage", Class = AIRouterWorkClass.OneShot, ReadyAt = Start.AddSeconds(20), TurnsLeft = 1, LastCompletedAt = Start });
+                if (options.KlivesEvery > TimeSpan.Zero)
+                    conversations.Add(new Conversation { Id = "kliveagent-chat", Class = AIRouterWorkClass.Interactive, ReadyAt = Start.AddSeconds(40), TurnsLeft = 1, LastCompletedAt = Start });
 
                 var slots = new Slot[options.Slots];
                 for (int i = 0; i < slots.Length; i++) slots[i] = new Slot();
@@ -368,17 +442,21 @@ namespace Omnipotent.Tests.KliveLLM
                         if (done.Class == AIRouterWorkClass.Agent)
                         {
                             result.CompletedTurns++;
-                            done.ReadyAt = done.TurnsLeft > 0
-                                ? now + options.ThinkTime
-                                : now + RandomGap(rng, options);
-                            if (done.TurnsLeft <= 0) done.TurnsLeft = options.TurnsPerWake;
+                            bool longTool = options.LongToolShare > 0 && done.TurnsLeft > 0 && rng.NextDouble() < options.LongToolShare;
+                            done.ReadyAt = done.TurnsLeft <= 0 ? now + RandomGap(rng, options)
+                                : longTool ? now + TimeSpan.FromSeconds(100 * Math.Pow(8, rng.NextDouble())) // 100 s to 13 minutes
+                                : now + options.ThinkTime;
+                            done.Returning = longTool;
+                            done.LastTurnAt = now;
+                            if (done.TurnsLeft <= 0) { done.TurnsLeft = options.TurnsPerWake; done.Live = false; }
                         }
                         else if (done.TurnsLeft > 0) done.ReadyAt = now.AddSeconds(5);
                         else
                         {
                             // The next reading, or the next question: another prompt, with nothing to reuse.
                             bool reading = done.Class == AIRouterWorkClass.Background;
-                            done.ReadyAt = now + (reading ? TimeSpan.FromMinutes(1) : options.QuestionEvery);
+                            done.ReadyAt = now + (reading ? TimeSpan.FromMinutes(1)
+                                : done.Class == AIRouterWorkClass.Interactive ? options.KlivesEvery : options.QuestionEvery);
                             done.TurnsLeft = reading ? 6 : 1;
                             done.Epoch++;
                             done.LastDispatchAt = null;
@@ -406,8 +484,21 @@ namespace Omnipotent.Tests.KliveLLM
                     foreach (Conversation conversation in conversations)
                     {
                         if (conversation.Queued || conversation.InFlight || conversation.ReadyAt > now) continue;
-                        if (conversation.LastDispatchAt is { } last
-                            && now - last >= Omnipotent.Services.KliveLLM.KliveLLM.BriefSessionIdleLimit)
+                        DateTime wantedAt = clock.UtcNow;
+                        if (options.WakeBudget && conversation.Class == AIRouterWorkClass.Agent && !conversation.Live)
+                        {
+                            // Demiurge starts a wake only while the queue's budget for live conversations has room.
+                            conversation.WantedWakeAt ??= now;
+                            int active = conversations.Count(c => c.Live && (c.Queued || c.InFlight || now - c.LastTurnAt <= TimeSpan.FromMinutes(6)));
+                            if (active >= limiter.ConversationBudget()) { conversation.ReadyAt = now.AddSeconds(5); continue; }
+                            wantedAt = conversation.WantedWakeAt.Value;
+                            conversation.WantedWakeAt = null;
+                        }
+                        conversation.Live = true;
+                        TimeSpan keptOpen = options.LongToolShare == 0 ? Omnipotent.Services.KliveLLM.KliveLLM.BriefSessionIdleLimit
+                            : !options.PauseIsANewConversation ? TimeSpan.FromMinutes(14) // only the next wake is a new conversation
+                            : Omnipotent.Services.KliveLLM.KliveLLM.EffectiveBriefIdleLimit(meter.EffectiveLifetime());
+                        if (conversation.LastDispatchAt is { } last && now - last >= keptOpen)
                         {
                             conversation.Epoch++;              // the client rebuilds the brief
                             conversation.LastDispatchAt = null; // a fresh prefix: nothing to reuse
@@ -420,9 +511,11 @@ namespace Omnipotent.Tests.KliveLLM
                         {
                             Conversation = conversation,
                             Request = request,
-                            EnqueuedAt = clock.UtcNow,
+                            EnqueuedAt = options.WakeBudget && conversation.TurnsLeft == options.TurnsPerWake ? wantedAt : clock.UtcNow,
                             Reusable = conversation.LastDispatchAt.HasValue,
+                            Returning = conversation.Returning,
                         });
+                        conversation.Returning = false;
                         Settle();
                         settled = true;
                     }
@@ -434,7 +527,10 @@ namespace Omnipotent.Tests.KliveLLM
                     if (lastK >= 0 && k != lastK) result.CohortChanges++;
                     lastK = k;
 
-                    clock.MoveTo(NextInstant(clock, end, slots, conversations));
+                    DateTime next = NextInstant(clock, end, slots, conversations);
+                    if (slots.Count(s => s.Occupant == null) >= 2 && queue.Any(p => p.Conversation.Class == AIRouterWorkClass.Agent))
+                        result.IdleSlotSeconds += (next - clock.UtcNow).TotalSeconds;
+                    clock.MoveTo(next);
                 }
 
                 result.LeastServedConversation = int.MaxValue;
@@ -467,9 +563,14 @@ namespace Omnipotent.Tests.KliveLLM
                     && now - writtenAt <= (crowded ? options.ProviderCacheLifetime / 5 : options.ProviderCacheLifetime);
                 bool hit = pending.Reusable && providerHasIt && misses.NextDouble() >= options.RandomMissShare;
 
+                double waited = (now - pending.EnqueuedAt).TotalSeconds;
+                if (conversation.Class == AIRouterWorkClass.Interactive) result.KlivesWaits.Add(waited);
+                else if (pending.Returning) result.ReturnWaits.Add(waited);
+                else if (!pending.Reusable && conversation.Class == AIRouterWorkClass.Agent) result.FirstTurnWaits.Add(waited);
+
                 if (pending.Reusable)
                 {
-                    if (conversation.Class == AIRouterWorkClass.Agent) result.WarmTurnWaits.Add((now - pending.EnqueuedAt).TotalSeconds);
+                    if (conversation.Class == AIRouterWorkClass.Agent && !pending.Returning) result.WarmTurnWaits.Add((now - pending.EnqueuedAt).TotalSeconds);
                     result.ReusableSamples++;
                     if (hit) result.ReusableHits++;
                     else if (now - conversation.LastDispatchAt < Omnipotent.Services.KliveLLM.KliveLLM.BriefSessionIdleLimit)
@@ -496,7 +597,8 @@ namespace Omnipotent.Tests.KliveLLM
                 {
                     AIRouterWorkClass.Background => options.BackgroundAnswer,
                     AIRouterWorkClass.OneShot => TimeSpan.FromSeconds(4),
-                    _ => options.BaseService,
+                    _ => options.ServiceSpread == 0 ? options.BaseService
+                        : options.BaseService * Math.Pow(5, options.ServiceSpread * (2 * misses.NextDouble() - 1)),
                 };
                 // Only where other work runs beside the agents: they stream, the rest answers in one piece.
                 slot.FirstOutputAt = null;

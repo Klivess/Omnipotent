@@ -1,4 +1,5 @@
 using System.Net;
+using System.Reflection;
 using System.Text;
 using Microsoft.Data.Sqlite;
 using Omnipotent.Services.KliveLLM;
@@ -145,6 +146,43 @@ namespace Omnipotent.Tests.KliveLLM
             Assert.Equal(1000, fallback.CachedTokens);
             Assert.Equal(new[] { "alpha", "alpha", "alpha", "beta" }, fallback.AttemptLog!.Select(a => a.Router));
             Assert.Equal(3, fallback.AttemptLog!.Count(a => a.Outcome == LlmOutcome.Unavailable));
+        }
+
+        /// <summary>An agent waits for a tool: 5 minutes leave its conversation alone. After 20 minutes its cache is taken for
+        /// gone, so a long history is cut, and only then does the queue take the conversation for a new one.</summary>
+        [Theory]
+        [InlineData(5, 200, false, false)]
+        [InlineData(20, 2, false, true)]
+        [InlineData(20, 200, true, true)]
+        public async Task AfterAPause_AConversationKeepsItsPlaceInTheQueue_UnlessItsTextWasRewritten(int minutes, int batches, bool rewritten, bool newEpoch)
+        {
+            const string id = "demiurge-commander-pause";
+            var doc = new LlmRoutingDocument();
+            doc.Routers.Add(Router("flat", LlmBilling.Flat));
+            doc.Lanes["Demiurge/commander"] = new LlmRoutePolicy { Router = "flat" };
+            var service = Service(doc);
+            service.StartOrContinueBriefedToolSession(id, "SYSTEM", new[] { new ToolSessionBriefSection("plan", "Do the thing.") }, "key", 200_000,
+                caller: LlmConsumerCatalog.Callers.DemiurgeCommander);
+            var session = ((Dictionary<string, LlmService.KliveLLMSession>)typeof(LlmService)
+                .GetField("sessions", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(service)!)[id];
+            Task Ask() => service.QueryToolSessionAsync(id, new List<HFWrapper.HFTool>(), maxTokensOverride: 50, compactAboveTokensOverride: 0);
+            await Ask();
+            for (int i = 0; i < batches; i++)
+            {
+                session.structuredMessages.Add(new HFWrapper.HFMessage { role = "assistant", content = "", tool_calls = new() { new() { id = "c" + i, function = new() { name = "read", arguments = "{}" } } } });
+                session.structuredMessages.Add(new HFWrapper.HFMessage { role = "tool", tool_call_id = "c" + i, name = "read", content = i + new string('x', 2_000) });
+            }
+            string sent = Newtonsoft.Json.JsonConvert.SerializeObject(session.structuredMessages), name = session.cachePrefixID, epoch = session.cacheEpochID;
+            session.lastUpdated = DateTime.UtcNow.AddMinutes(-minutes);
+            await Ask();
+
+            Assert.Equal(!rewritten, Newtonsoft.Json.JsonConvert.SerializeObject(session.structuredMessages.SkipLast(1)) == sent);
+            Assert.Equal(rewritten, session.cachePrefixID != name);
+            Assert.Equal(newEpoch, session.cacheEpochID != epoch);
+            await ledger.FlushAsync();
+            var last = ledger.Db.QueryCalls(new LlmCallFilter { FromMs = 0, ToMs = long.MaxValue }, out _).MaxBy(c => c.Id)!;
+            Assert.Equal(newEpoch, last.Has(LlmCallFlags.ColdStart));
+            Assert.Equal(newEpoch && !rewritten, last.Has(LlmCallFlags.AfterPause));
         }
 
         [Fact]

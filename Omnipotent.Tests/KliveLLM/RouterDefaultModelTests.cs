@@ -175,6 +175,7 @@ public sealed class RouterDefaultModelTests : IDisposable
         { "AIRouterShortQuestionsCatchUp", "shortQuestionsCatchUp" },
         { "AIRouterReofferHeldSlots", "reofferHeldSlots" },
         { "AIRouterRaiseForKlives", "raiseForKlives" },
+        { "AIRouterNewcomersUseIdleSlots", "newcomersUseIdleSlots" },
     };
 
     [Theory]

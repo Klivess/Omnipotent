@@ -1881,8 +1881,9 @@ namespace Omnipotent.Services.KliveLLM
             List<HFWrapper.HFMessage> snapshot;
             bool contextWasCompacted = false;
             int previousCacheMessageCount = 0;
-            string cacheEpochID = "";
+            string cacheEpochID = "", cachePrefixID = "";
             int cacheEpochTurnIndex = 0;
+            bool afterPause = false;
             int? preflightMessageBudget = null;
             bool fixedRequestExceedsWindow = false;
             int irreducibleSystemTokens = 0;
@@ -1932,16 +1933,16 @@ namespace Omnipotent.Services.KliveLLM
                 if (compactAbove > 0 && !contextWasCompacted)
                     contextWasCompacted = CompactToolSessionIfNeeded(session, compactAbove, keepRecent, compactProtectPrefixMessages);
                 snapshot = new List<HFWrapper.HFMessage>(session.structuredMessages);
-                // A dead prefix ends the epoch whether or not anything was rewritten. Carrying the old
-                // id forward would have the scheduler hold a residency for a prefix that is gone and
-                // have the analytics score the miss as a lost warm prefix rather than the cold start
-                // it actually is.
+                // A dead prefix ends the epoch whether or not anything was rewritten: carrying the old id
+                // forward would have the analytics score the miss as a lost warm prefix rather than the
+                // cold start it is expected to be. The queue keeps knowing the conversation, though, unless
+                // its text was rewritten: with a new name it lines up behind every conversation under way,
+                // and whether the provider still had the prefix after such a pause is never learned.
                 previousCacheMessageCount = contextWasCompacted || prefixDied ? 0 : session.lastCacheMessageCount;
-                if (contextWasCompacted || prefixDied)
-                {
-                    session.cacheEpochID = Guid.NewGuid().ToString("N");
-                    session.cacheEpochTurnIndex = 0;
-                }
+                if (contextWasCompacted) session.StartNewPrefix();
+                else if (prefixDied) session.StartNewCacheEpoch();
+                afterPause = prefixDied && !contextWasCompacted;
+                cachePrefixID = session.cachePrefixID;
                 cacheEpochID = session.cacheEpochID;
                 cacheEpochTurnIndex = session.cacheEpochTurnIndex + 1;
                 irreducibleSystemTokens = snapshot
@@ -1957,6 +1958,7 @@ namespace Omnipotent.Services.KliveLLM
             call.Trace.CacheEpoch = cacheEpochID;
             call.Trace.CacheEpochTurn = cacheEpochTurnIndex;
             if (contextWasCompacted) call.Trace.Flags |= Telemetry.LlmCallFlags.Compacted;
+            if (afterPause) call.Trace.Flags |= Telemetry.LlmCallFlags.AfterPause;
 
             if (fixedRequestExceedsWindow
                 || (preflightMessageBudget.HasValue
@@ -2014,9 +2016,9 @@ namespace Omnipotent.Services.KliveLLM
                     // exactly as a compaction does, so the scheduler and the ledger read it as a cold start.
                     if (session.lastRouterId != null && !string.Equals(session.lastRouterId, plannedRouter, StringComparison.OrdinalIgnoreCase))
                     {
-                        session.cacheEpochID = Guid.NewGuid().ToString("N");
-                        session.cacheEpochTurnIndex = 0;
+                        session.StartNewPrefix();
                         previousCacheMessageCount = 0;
+                        cachePrefixID = session.cachePrefixID;
                         cacheEpochID = session.cacheEpochID;
                         cacheEpochTurnIndex = 1;
                         call.Trace.CacheEpoch = cacheEpochID;
@@ -2031,9 +2033,9 @@ namespace Omnipotent.Services.KliveLLM
                     modelRoutes: modelRoutes,
                     enableOpenRouterContextCompression: enableOpenRouterContextCompression,
                     samplingParameters: samplingParameters,
-                    // Session id AND cache epoch: the epoch is what makes a compaction or brief rotation
+                    // Session id AND prefix id: the second is what makes a compaction or brief rotation
                     // read as a genuinely new prefix rather than a continuation of one that no longer exists.
-                    cachePrefixHint: $"{sessionId}#{cacheEpochID}",
+                    cachePrefixHint: $"{sessionId}#{cachePrefixID}",
                     workClass: workClass,
                     honourThinkingOnAIRouter: honourThinkingOnAIRouter,
                     toolChoice: toolChoice,
@@ -2054,10 +2056,12 @@ namespace Omnipotent.Services.KliveLLM
                         if (healed != null)
                         {
                             snapshot = new List<HFWrapper.HFMessage>(session.structuredMessages);
-                            session.cacheEpochID = cacheEpochID = Guid.NewGuid().ToString("N");
-                            session.cacheEpochTurnIndex = 0;
+                            session.StartNewPrefix();
+                            cachePrefixID = session.cachePrefixID;
+                            cacheEpochID = session.cacheEpochID;
                             cacheEpochTurnIndex = 1;
                             previousCacheMessageCount = 0;
+                            call.Trace.Flags &= ~Telemetry.LlmCallFlags.AfterPause;
                             call.Trace.CacheEpoch = cacheEpochID;
                             call.Trace.CacheEpochTurn = 1;
                         }
@@ -4681,8 +4685,25 @@ namespace Omnipotent.Services.KliveLLM
             public List<HFWrapper.HFMessage> structuredMessages = new();
             internal ToolSessionBriefState? briefState;
             internal int lastCacheMessageCount;
+            /// <summary>What the calls that should be able to reuse each other's cache are counted under. A pause
+            /// after which the prefix is expected to be gone starts a new one, whatever the text.</summary>
             internal string cacheEpochID = Guid.NewGuid().ToString("N");
             internal int cacheEpochTurnIndex;
+            /// <summary>What the queue knows the prompt by: the same for as long as only messages were added to it.</summary>
+            internal string cachePrefixID = Guid.NewGuid().ToString("N");
+
+            internal void StartNewCacheEpoch()
+            {
+                cacheEpochID = Guid.NewGuid().ToString("N");
+                cacheEpochTurnIndex = 0;
+            }
+
+            /// <summary>The text was rewritten, or goes to a router that never read it.</summary>
+            internal void StartNewPrefix()
+            {
+                cachePrefixID = Guid.NewGuid().ToString("N");
+                StartNewCacheEpoch();
+            }
             /// <summary>The lane this session's turns are routed and attributed as.</summary>
             internal LlmCaller? caller;
             /// <summary>The router that served the last turn: a different one starts a new cache epoch.</summary>

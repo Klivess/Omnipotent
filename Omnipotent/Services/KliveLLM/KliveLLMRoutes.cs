@@ -856,7 +856,7 @@ namespace Omnipotent.Services.KliveLLM
 
         private static object CallView(KliveLLM llm, LlmCallRecord r, bool detail = false)
         {
-            var flags = Enum.GetValues<LlmCallFlags>().Where(f => f != LlmCallFlags.None && r.Has(f)).Select(f => f.ToString()).ToList();
+            var flags = Enum.GetValues<LlmCallFlags>().Where(f => f is not (LlmCallFlags.None or LlmCallFlags.AfterPause) && r.Has(f)).Select(f => f.ToString()).ToList();
             var lane = LlmConsumerCatalog.Find(r.Service, r.Lane);
             return new
             {

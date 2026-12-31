@@ -130,12 +130,13 @@ public partial class KliveLLM
     {
         LlmCaller who;
         List<HFWrapper.HFMessage> snapshot;
-        string epoch;
+        string epoch, prefix;
         lock (sessions)
         {
             if (!sessions.TryGetValue(sessionId, out var session) || session.structuredMessages.Count == 0) return null;
             snapshot = new List<HFWrapper.HFMessage>(session.structuredMessages);
             epoch = session.cacheEpochID;
+            prefix = session.cachePrefixID;
             who = session.caller ?? LlmConsumerCatalog.Callers.KliveAgentTalk;
         }
         using var call = BeginCall(who, "warm", sessionId, AIRouterWorkClass.Interactive, stream: false);
@@ -168,7 +169,7 @@ public partial class KliveLLM
             ApplyPromptCaching(ref payload, remoteProvider);
 
             var response = await SendPayloadWithRetryAsync(remoteProvider, payload, cancellationToken,
-                cachePrefixHint: $"{sessionId}#{epoch}", workClass: AIRouterWorkClass.Interactive);
+                cachePrefixHint: $"{sessionId}#{prefix}", workClass: AIRouterWorkClass.Interactive);
             var record = call.Succeed(response);
             var result = new KliveLLMResponse
             {

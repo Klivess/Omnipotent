@@ -68,6 +68,25 @@ public class RouterPrefixSurvivalTests
         Assert.Equal(TimeSpan.FromSeconds(60), meter.KeptFor("short"));
     }
 
+    /// <summary>A conversation taken for gone starts a new epoch. Only such calls can show that the router keeps it longer
+    /// than one bad afternoon made it look, so those that sent the same text again count.</summary>
+    [Fact]
+    public void CallsServedAfterAPauseThatWasTakenForTheEnd_CorrectTheLifetime()
+    {
+        var meter = ShortLived();
+        void Again(string session, LlmCallFlags flags)
+        {
+            meter.Observe(Call("short", session, 5, 0, true));
+            var call = Call("short", session, 1, 200, true);
+            call.Flags = flags;
+            meter.Observe(call);
+        }
+        for (int i = 0; i < 60; i++) Again("cold" + i, LlmCallFlags.ColdStart);
+        Assert.Equal(TimeSpan.FromSeconds(180), meter.GoneAfter("short"));
+        for (int i = 0; i < 60; i++) Again("same" + i, LlmCallFlags.ColdStart | LlmCallFlags.AfterPause);
+        Assert.Null(meter.GoneAfter("short"));
+    }
+
     [Fact]
     public void AnAnswerMayRunAsLongAsThePrefixIsKept_AtThePaceOfTheRouter()
     {

@@ -50,15 +50,18 @@ public partial class KliveLLM
     internal RouterPrefixSurvival PrefixSurvival { get; } = new();
 
     /// <summary>
-    /// <see cref="EffectiveBriefIdleLimit()"/> for a session a given router served last. AIRouter has its own meter;
-    /// any other router is judged by what its own calls showed, and is given the constant until they have shown something.
+    /// <see cref="EffectiveBriefIdleLimit()"/> for a session a given router served last. Every router is judged by the gap
+    /// from which its own calls came back to nothing, and is given the constant until they have shown one.
     /// The idle time compared with it starts when the last answer ended, a little after the prompt was read, so a session is
     /// called dead late rather than early.
+    ///
+    /// AIRouter used to be judged by the queue's meter, which says how long a prefix is still kept 99 times in 100, and not
+    /// when it is gone. A few misses of any age hold that at 45 s, so from 90 s on every pause was the end of a conversation:
+    /// on 30 and 31 December 2026 an agent that waited two minutes for a tool lost its history down to 24,000 tokens, while
+    /// all 21 calls that came after 2 to 30 minutes were served from cache. And since a new prefix has no gap, none of them
+    /// could ever teach the meter better.
     /// </summary>
-    internal TimeSpan BriefIdleLimitOn(string? routerId) =>
-        string.IsNullOrEmpty(routerId) || string.Equals(routerId, LlmRouterIds.AIRouter, StringComparison.OrdinalIgnoreCase)
-            ? EffectiveBriefIdleLimit()
-            : EffectiveBriefIdleLimit(PrefixSurvival.GoneAfter(routerId));
+    internal TimeSpan BriefIdleLimitOn(string? routerId) => EffectiveBriefIdleLimit(PrefixSurvival.GoneAfter(routerId));
 
     /// <summary><see cref="PrefixIsDead(KliveLLMSession, DateTime)"/>, judged by the router that served the session last.</summary>
     internal bool PrefixIsGone(KliveLLMSession session, DateTime now)

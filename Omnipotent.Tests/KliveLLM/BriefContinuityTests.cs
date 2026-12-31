@@ -315,6 +315,11 @@ public class BriefContinuityTests(ITestOutputHelper output)
         Assert.False(llm.PrefixIsGone(session, Now + TimeSpan.FromMinutes(2)));
         session.lastRouterId = "other";
         Assert.False(llm.PrefixIsGone(session, Now + TimeSpan.FromMinutes(6)));
+        // AIRouter too: how long its prefixes are kept 99 times in 100, which the queue goes by, is not when they are gone.
+        session.lastRouterId = LlmRouterIds.AIRouter;
+        Assert.False(llm.PrefixIsGone(session, Now + TimeSpan.FromMinutes(6)));
+        for (int i = 0; i < 40; i++) RouterPrefixSurvivalTests.Pair(llm.PrefixSurvival, LlmRouterIds.AIRouter, "a" + i, i % 2 == 0 ? 20 : 200, kept: i % 2 == 0);
+        Assert.True(llm.PrefixIsGone(session, Now + TimeSpan.FromMinutes(6)));
         session.lastRouterId = "short";
         session.briefState = null;
         Assert.False(llm.PrefixIsGone(session, Now.AddHours(4)));

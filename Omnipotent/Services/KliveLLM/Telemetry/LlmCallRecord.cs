@@ -100,6 +100,9 @@ namespace Omnipotent.Services.KliveLLM.Telemetry
         /// <summary>Token counts (the local model reports none) or cost (a voice session whose final usage never
         /// arrived) are estimates.</summary>
         Estimated = 512,
+        /// <summary>The first turn after a pause that was taken for the end of its prefix, sent with nothing rewritten:
+        /// whether it is served from cache all the same shows how long the router really keeps one.</summary>
+        AfterPause = 1024,
     }
 
     /// <summary>One HTTP exchange inside a call. A call that succeeds on its third attempt still shows

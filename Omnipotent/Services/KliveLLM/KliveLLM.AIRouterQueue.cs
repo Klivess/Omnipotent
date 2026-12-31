@@ -12,6 +12,7 @@ public partial class KliveLLM
         ("AIRouterShortQuestionsCatchUp", false, FairUse.SetShortQuestionsCatchUp),
         ("AIRouterReofferHeldSlots", true, FairUse.SetReofferHeldSlots),
         ("AIRouterRaiseForKlives", true, FairUse.SetRaiseForKlives),
+        ("AIRouterNewcomersUseIdleSlots", true, FairUse.SetNewcomersUseIdleSlots),
     };
 
     /// <summary>The prompt estimate the queue tells a short question by. Null for the one-shots that keep waiting as they

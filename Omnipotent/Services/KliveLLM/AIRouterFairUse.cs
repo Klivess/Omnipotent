@@ -129,6 +129,25 @@
         /// class it was asked with, and only the calls after his message was read go first.</summary>
         private bool raiseForKlives = true;
 
+        /// <summary>
+        /// On: a new conversation does not wait for a seat among the warm ones while two slots stand idle, nor longer than
+        /// <see cref="LastSlotPatience"/> for the last one. The number of seats, and of wakes (<see cref="ConversationBudget"/>),
+        /// is reckoned from the agents' own answers and never falls below the number of slots.
+        /// Off: it waits for the seat, however idle the key is.
+        ///
+        /// On 30 and 31 December 2026 the queue believed in 3 seats, because a few misses of any age had brought the measured
+        /// lifetime down to its floor and one long background answer had raised the cost of a turn. Stewards then waited a
+        /// median of 199 s and up to 24 minutes for their first word, with two of three slots idle.
+        /// </summary>
+        private bool newcomersUseIdleSlots = true;
+
+        /// <summary>How long a new conversation leaves the last free slot to a warm one.</summary>
+        private static readonly TimeSpan LastSlotPatience = TimeSpan.FromSeconds(90);
+
+        /// <summary>The slots the agents take turns on. A background answer holds its own for minutes.</summary>
+        private int AgentSlotsLocked(DateTime now) =>
+            Math.Max(1, BackgroundParallelLocked(now) - (newcomersUseIdleSlots && backgroundInFlight > 0 ? 1 : 0));
+
         /// <summary>The sessions with such a message.</summary>
         private readonly HashSet<string> raisedSessions = new(StringComparer.Ordinal);
 
@@ -361,6 +380,10 @@
         /// spells that out. The only admission point that costs nothing is the WAKE BOUNDARY, which
         /// lives above this layer — so this publishes the budget and Projects enforces it.
         ///
+        /// Never fewer than the slots: with room for one wake, a slot stands idle through every tool call of it. The lifetime
+        /// is the one judged by gap band, if longer: here it only says how many wakes may be under way, and the fleet-wide
+        /// one stays at its floor for as long as a few prefixes in a hundred are missed at any age.
+        ///
         /// Returns 0 while the survival curve is still guessing: a caller must fall back to its own
         /// configured default rather than act on a number this class does not yet stand behind.
         /// </summary>
@@ -373,9 +396,11 @@
                 double service = Math.Max(1d, survival.ExpectedServiceTime().TotalSeconds);
                 double usable = Math.Clamp(1d - curve.NonResidentSlotShare, 0.1d, 1d);
                 // Background work can only use the unreserved slots, so the fleet budget is costed on those.
-                double derived = residency.Alpha * usable * BackgroundParallelLocked(nowUtc())
-                    * curve.Lifetime.TotalSeconds / service;
-                return Math.Clamp((int)Math.Floor(derived), 1, 64);
+                DateTime now = nowUtc();
+                double lifetime = curve.Lifetime.TotalSeconds;
+                if (newcomersUseIdleSlots) lifetime = Math.Max(lifetime, survival.BandLifetime().TotalSeconds);
+                double derived = residency.Alpha * usable * AgentSlotsLocked(now) * lifetime / service;
+                return Math.Clamp((int)Math.Floor(derived), newcomersUseIdleSlots ? BackgroundParallelLocked(now) : 1, 64);
             }
         }
 
@@ -390,6 +415,8 @@
         internal void SetShortQuestionsCatchUp(bool on) { lock (sync) { shortQuestionsCatchUp = on; DispatchLocked(); } }
 
         internal void SetRaiseForKlives(bool on) { lock (sync) { raiseForKlives = on; if (!on) raisedSessions.Clear(); } }
+
+        internal void SetNewcomersUseIdleSlots(bool on) { lock (sync) { newcomersUseIdleSlots = on; DispatchLocked(); } }
 
         internal void SetReofferHeldSlots(bool on) { lock (sync) { reofferHeldSlots = on; DispatchLocked(); } }
 
@@ -536,7 +563,7 @@
             // expires or evicts one whose next turn is already queued. The cohort is sized on the slots
             // background work can actually use.
             residency.Maintain(now, lifetime, warmService, survival.NonResidentSlotShare(),
-                BackgroundParallelLocked(now), WaitingPrefixKeys());
+                AgentSlotsLocked(now), WaitingPrefixKeys());
 
             // Never schedule on a guess. Until the survival curve rests on real evidence the ordering
             // degrades to arrival order, which is what the gate did before any of this existed.
@@ -567,6 +594,7 @@
                         pastDeadline, coldInFlight, SlackInFlightLocked(waiter.Info.Class, now), warmService, out reason,
                         takesLastSlot: TakesTheLastSlotLocked(waiter, now),
                         overdueShortQuestion: IsOverdueShortQuestion(waiter, now));
+                    if (wouldPark && MayTakeAnIdleSlotLocked(waiter, reason, now)) wouldPark = false;
                     if (wouldPark && enforcing)
                     {
                         residency.NotePark(reason);
@@ -644,6 +672,19 @@
                 || !inFlightLeases.Any(l => !l.WasResident && !l.HoldsColdPermit && !l.Info.IsPrefixless))) return false;
             int free = Math.Min(maxParallel - inFlight, BackgroundParallelLocked(now) - (inFlight - liveInFlight));
             return free - HeldForOthersLocked(info.PrefixKey, now) < 2;
+        }
+
+        /// <summary>
+        /// Seats among the warm conversations are reckoned from a measured lifetime; slots are counted. A new conversation
+        /// that finds two of them idle takes nothing from anybody, since one is left for the next warm turn.
+        /// The one cold prefill at a time (<c>cold-permit</c>) still holds.
+        /// </summary>
+        private bool MayTakeAnIdleSlotLocked(Waiter waiter, string reason, DateTime now)
+        {
+            if (!newcomersUseIdleSlots || waiter.Info.Class != AIRouterWorkClass.Agent || reason is not ("cohort-full" or "leaves-a-slot")) return false;
+            int free = Math.Min(maxParallel - inFlight, BackgroundParallelLocked(now) - (inFlight - liveInFlight))
+                - HeldForOthersLocked(waiter.Info.PrefixKey, now);
+            return free >= 2 || free == 1 && now - waiter.EnqueuedAt >= LastSlotPatience;
         }
 
         private AIRouterFairUseLease AdmitLocked(Waiter self, DateTime now, bool pastDeadline)
@@ -956,7 +997,8 @@
             TimeSpan occupancy)
             => survival.RecordOutcome(lease.Info.PrefixKey, lease.GapSinceLastDispatch, promptTokens,
                 cachedTokens, lease.WasResident, lease.Info.Class == AIRouterWorkClass.OneShot,
-                occupancy, nowUtc());
+                // The time of a turn is what seats are reckoned from, and a background answer takes minutes.
+                newcomersUseIdleSlots && lease.Info.Class == AIRouterWorkClass.Background ? TimeSpan.Zero : occupancy, nowUtc());
 
         internal DateTime UtcNow() => nowUtc();
 

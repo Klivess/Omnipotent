@@ -263,6 +263,102 @@ namespace Omnipotent.Tests.KliveLLM
             agent.Dispose();
         }
 
+        // ── a new conversation and idle slots ──
+
+        /// <summary>A limiter that believes it has room for one warm conversation: prefixes are lost at every age, so the
+        /// lifetime is at its floor, and turns take a minute.</summary>
+        private AIRouterFairUseLimiter Crowded()
+        {
+            var meter = new PrefixSurvivalMeter();
+            for (int i = 0; i < 4 * PrefixSurvivalMeter.MinSamplesToSchedule; i++)
+            {
+                string key = $"earlier-{i / 2}";
+                bool second = i % 2 == 1;
+                meter.RecordOutcome(key, second ? TimeSpan.FromSeconds(20) : null, 50_000, second && i % 8 != 1 ? 50_000 : 0, wasResident: second, outsideCohort: false, TimeSpan.FromSeconds(60), T0);
+            }
+            var limiter = new AIRouterFairUseLimiter(3, 240, 10_000_000, clock.Now, clock.DelayAsync, meter);
+            limiter.SetMode(AIRouterSchedulerMode.Enforce);
+            return limiter;
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ANewConversation_TakesOneOfTwoIdleSlots_WhateverTheSeats(bool on)
+        {
+            var limiter = Crowded();
+            limiter.SetNewcomersUseIdleSlots(on);
+            var first = await AtOnce(limiter, Agent("first"));
+            first.PrefillIsOver();
+            Assert.Equal(1, limiter.Describe().WarmCohortSize);
+
+            var second = clock.Enqueue(limiter, 1_000, Agent("second"));
+            if (on) Assert.Same(second, Assert.Single(clock.Settle()));
+            else Assert.Empty(clock.Settle());
+            first.Dispose();
+            clock.Advance(TimeSpan.FromMinutes(2));
+            clock.Settle();
+            (await second.Lease).Dispose();
+        }
+
+        [Fact]
+        public async Task TheLastFreeSlot_IsLeftToWarmTurnsForAMinuteAndAHalf()
+        {
+            var limiter = Crowded();
+            var first = await AtOnce(limiter, Agent("first"));
+            first.PrefillIsOver();
+            var second = await AtOnce(limiter, Agent("second"));
+            second.PrefillIsOver();
+            var third = clock.Enqueue(limiter, 1_000, Agent("third"));
+
+            clock.Advance(TimeSpan.FromSeconds(80));
+            Assert.Empty(clock.Settle());
+            clock.Advance(TimeSpan.FromSeconds(15));
+            Assert.Same(third, Assert.Single(clock.Settle()));
+            first.Dispose();
+            second.Dispose();
+            (await third.Lease).Dispose();
+        }
+
+        [Fact]
+        public async Task ANewConversation_StaysOutOfTheSlotKeptForKlives_HoweverIdle()
+        {
+            var limiter = Crowded();
+            (await AtOnce(limiter, Agent("first"))).Dispose();
+            limiter.EngageInteractiveReserve("chat", TimeSpan.FromHours(1));
+            var first = await AtOnce(limiter, Agent("first")); // warm, so the one cold prompt at a time is not what holds the next
+            var second = clock.Enqueue(limiter, 1_000, Agent("second"));
+            Assert.Empty(clock.Settle()); // one of the two slots he leaves is free, and it is the last
+            clock.Advance(TimeSpan.FromSeconds(95));
+            Assert.Same(second, Assert.Single(clock.Settle()));
+            (await second.Lease).PrefillIsOver();
+            var third = clock.Enqueue(limiter, 1_000, Agent("third"));
+            clock.Advance(TimeSpan.FromMinutes(5));
+            Assert.Empty(clock.Settle());
+            first.Dispose();
+            (await second.Lease).Dispose();
+            clock.Advance(TimeSpan.FromMinutes(2));
+            clock.Settle();
+            (await third.Lease).Dispose();
+        }
+
+        [Fact]
+        public async Task TheBudgetForLiveConversations_IsNeverBelowTheSlots_AndIgnoresHowLongABackgroundAnswerTook()
+        {
+            var limiter = Crowded();
+            Assert.Equal(3, limiter.ConversationBudget());
+            limiter.SetNewcomersUseIdleSlots(false);
+            Assert.InRange(limiter.ConversationBudget(), 1, 2);
+            limiter.SetNewcomersUseIdleSlots(true);
+
+            var plain = Limiter();
+            int room = plain.ConversationBudget();
+            var reading = await AtOnce(plain, Background("reading"));
+            for (int i = 0; i < 20; i++) plain.RecordCacheOutcome(reading, 50_000, 0, TimeSpan.FromMinutes(4));
+            reading.Dispose();
+            Assert.InRange(plain.ConversationBudget(), room - 1, room + 1);
+        }
+
         [Fact]
         public async Task TurningTheSwitchOffAndOnInMidFlight_LosesNoPermit()
         {
@@ -615,6 +711,7 @@ namespace Omnipotent.Tests.KliveLLM
         public void TheBudgetForLiveConversations_FollowsTheSwitch()
         {
             var limiter = new AIRouterFairUseLimiter(3, 240, 10_000_000, clock.Now, clock.DelayAsync, Watched(keptSeconds: 300));
+            limiter.SetNewcomersUseIdleSlots(false); // or the budget looks at the bands whatever this switch says
             int asBefore = limiter.ConversationBudget();
             Assert.Equal(45, limiter.Describe().EffectiveLifetimeSeconds); // off unless it is asked for
             limiter.SetLifetimeByBand(true);

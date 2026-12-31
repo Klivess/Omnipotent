@@ -51,8 +51,9 @@ internal sealed class RouterPrefixSurvival
         lock (sync)
         {
             if (!routers.TryGetValue(record.Router, out var router)) routers[record.Router] = router = new Router();
-            // A cold start (a new epoch: compacted, re-seeded, another router) was never going to be served.
-            if (record.CacheEpochTurn > 1 && sessions.TryGetValue(record.SessionId, out var last) && last.Served
+            // A cold start (a new epoch: compacted, re-seeded, another router) was never going to be served. One that only a
+            // pause began is judged like any other: without it, a router once taken to forget early could never show otherwise.
+            if ((record.CacheEpochTurn > 1 || record.Has(LlmCallFlags.AfterPause)) && sessions.TryGetValue(record.SessionId, out var last) && last.Served
                 && string.Equals(last.Router, record.Router, StringComparison.OrdinalIgnoreCase) && record.StartedMs >= last.StartedMs)
             {
                 double gap = (record.StartedMs - last.StartedMs) / 1000.0;
