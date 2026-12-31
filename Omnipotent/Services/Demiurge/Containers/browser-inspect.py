@@ -1318,7 +1318,8 @@ def page_condition(state, session):
     if url.startswith("chrome-error:"):
         return "The browser is showing its own error page: the address could not be opened."
     if is_blank(url):
-        return "This tab is blank (about:blank): no page has been opened in it."
+        return ("This tab is blank (about:blank): no page has been opened in it, or one is only just opening, as after "
+                "the computer slept. If there should be a page, use op=wait condition=settled, then look again.")
     if state.get("readyState") in ("loading", "interactive"):
         return "The page is still loading (%s). Use op=wait condition=settled, then look again." % state["readyState"]
     if state.get("empty"):

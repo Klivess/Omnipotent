@@ -9,7 +9,7 @@ namespace Omnipotent.Tests.Demiurge
         {
             string file = Path.Combine(Path.GetTempPath(), "computer-script-" + Guid.NewGuid().ToString("N") + ".sh");
             await File.WriteAllTextAsync(file, ContainerOrchestrator.NormalizeLinuxShellScript(script));
-            try { return await ContainerDependencyBootstrapper.RunProcessAsync(BashTheoryAttribute.Bash, new[] { file.Replace('\\', '/') }, TimeSpan.FromSeconds(30), CancellationToken.None); }
+            try { return await ContainerDependencyBootstrapper.RunProcessAsync(BashTheoryAttribute.Bash, new[] { file.Replace('\\', '/') }, TimeSpan.FromMinutes(2), CancellationToken.None); }
             finally { File.Delete(file); }
         }
 

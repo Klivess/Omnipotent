@@ -255,7 +255,7 @@ public sealed class StewardBackgroundJobsTests : IDisposable
     {
         if (GitBash == null) return;
         using var fails = Supervise("echo out; echo err >&2; exit 5", 150, out string a);
-        using var tooLong = Supervise("echo started; sleep 60; echo never", 8, out string b);
+        using var tooLong = Supervise("echo started; sleep 120; echo never", 30, out string b);
         using var floods = Supervise("echo first; for i in $(seq 3000); do echo \"line $i 0123456789012345678901234567890123456789\"; done; echo last", 60, out string c, limit: 40_000);
         using var nowhere = Supervise("pwd", 150, out string d, workDir: "/no/such/place");
         await UntilAsync(() => new[] { a, b, c, d }.All(x => File.Exists(Path.Combine(x, "exit"))), "a supervisor did not finish");

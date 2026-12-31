@@ -168,11 +168,11 @@ public class StewardWakeStatusTests
     [Fact]
     public void WhatAWakeWritesDownForTheNextOne_IsNotClearedByThatSameWake()
     {
-        var written = new StewardResumeAction { Kind = "work-slice", Summary = "the provider refused the conversation" };
+        var written = new StewardResumeAction { ActionID = "new", Kind = "work-slice", Summary = "the provider refused the conversation" };
 
         Assert.False(StewardWorkSliceBoundary.ShouldClearConsumedResume(false, written, null));
         Assert.False(StewardWorkSliceBoundary.ShouldClearConsumedResume(false, written,
-            new StewardResumeAction { Kind = "work-slice", Summary = "an older one" }));
+            new StewardResumeAction { ActionID = "old", Kind = "work-slice", Summary = "an older one" }));
     }
 
     [Theory]

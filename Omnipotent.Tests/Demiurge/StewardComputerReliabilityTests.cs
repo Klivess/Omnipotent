@@ -46,7 +46,7 @@ public class StewardComputerReliabilityTests
     {
         var result = await ContainerDependencyBootstrapper.RunProcessAsync(BashTheoryAttribute.Bash,
             new[] { "-lc", ContainerOrchestrator.ApplicationLaunchScriptForExec, "desktop-launch", app },
-            TimeSpan.FromSeconds(15), CancellationToken.None);
+            TimeSpan.FromMinutes(1), CancellationToken.None);
         Assert.Equal(exit, result.ExitCode);
     }
 

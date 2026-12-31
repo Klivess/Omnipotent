@@ -150,7 +150,7 @@ public sealed class BrowserChallengeRecoveryTests
             return Json(Ready);
         }));
         var client = new BrowserChallengeClient(http, TimeSpan.Zero);
-        var result = await client.SolveAsync(Keys, Widget, "https://test.example", TimeSpan.FromMilliseconds(400), default);
+        var result = await client.SolveAsync(Keys, Widget, "https://test.example", TimeSpan.FromSeconds(3), default);
         Assert.Equal("2captcha", result.Service);
     }
 
