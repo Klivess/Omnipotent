@@ -549,7 +549,10 @@ class Helper(unittest.TestCase):
 
     def test_a_download_whose_browser_is_gone_has_failed(self):
         folder = os.path.join(self.work, "four")
-        running = self.act("download", url=self.site + "/trickle.bin?ms=900", downloadDir=folder, timeoutMs=12000)
+        self.rest_of_the_file.clear()
+        self.addCleanup(self.rest_of_the_file.set)
+        running = self.act("download", url=self.site + "/trickle.bin?hold=1", downloadDir=folder, timeoutMs=25000)
+        self.assertIn("downloads", running, running)
         self.assertEqual(running["downloads"][0]["state"], "running", running)
         self.assertNotIn("tabKept", running["downloads"][0])
         with open(self.env["KLIVE_BROWSER_STATE_FILE"]) as handle:
