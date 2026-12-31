@@ -3126,8 +3126,7 @@ namespace Omnipotent.Services.KliveLLM
             }
             if (remoteProvider.Provider == LLMProvider.Anthropic)
             {
-                // Read by KliveLLM.Anthropic.cs as the request's effort (off/low → low). Thinking itself is
-                // chosen per model there.
+                // Read by KliveLLM.Anthropic.cs, which turns it into each model's own thinking and effort settings.
                 payload.reasoning_effort = ResolveThinkingLevel(thinkingOverride, remoteProvider.ThinkingCeiling);
                 return;
             }

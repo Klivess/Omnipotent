@@ -135,21 +135,155 @@ public sealed class AnthropicProviderTests
         Assert.Equal("code", schema.GetProperty("required")[0].GetString());
     }
 
+    [Theory]
+    // Switched off where the model allows it; where it does not, the lowest it can do.
+    [InlineData("claude-haiku-5-5", "off", "disabled")]
+    [InlineData("claude-sonnet-5", "off", "disabled")]
+    [InlineData("claude-opus-5", "off", "disabled")]
+    [InlineData("claude-opus-4-8", "off", "disabled")]
+    [InlineData("claude-sonnet-5-5", "off", "between_tools")]
+    [InlineData("claude-opus-5-5", "off", "adaptive")]
+    [InlineData("claude-opus-5-6", "off", "adaptive")]
+    [InlineData("claude-sonnet-5-6", "off", "adaptive")]
+    [InlineData("claude-fable-5-2", "off", "adaptive")]
+    // On, on every model that has it, and on one released after this was written.
+    [InlineData("claude-haiku-5-5", "medium", "adaptive")]
+    [InlineData("claude-sonnet-5", "low", "adaptive")]
+    [InlineData("claude-opus-4-8", "high", "adaptive")]
+    [InlineData("claude-sonnet-4-6", "medium", "adaptive")]
+    [InlineData("claude-opus-5-6", "high", "adaptive")]
+    [InlineData("claude-sonnet-6", "medium", "adaptive")]
+    [InlineData("claude-haiku-4-5-20251001", "medium", "enabled")]
+    [InlineData("claude-sonnet-4-20250514", "low", "enabled")]
+    public void Thinking_FollowsTheSettingsLevel(string model, string level, string expected)
+    {
+        var payload = AgentTurn();
+        payload.reasoning_effort = level;
+        Assert.Equal(expected, Wire(payload, model).GetProperty("thinking").GetProperty("type").GetString());
+    }
+
     [Fact]
-    public void Haiku_RunsWithoutThinking_AtTheEffortAsked_AndOpus55AlwaysThinks()
+    public void TheEffortIsTheSettingsLevel_AndThinkingGetsRoomBesideTheAnswer()
     {
         var payload = AgentTurn();
         payload.reasoning_effort = "medium";
-        var haiku = Wire(payload, "claude-haiku-5-5");
-        Assert.Equal("disabled", haiku.GetProperty("thinking").GetProperty("type").GetString());
-        Assert.Equal("medium", haiku.GetProperty("output_config").GetProperty("effort").GetString());
+        var on = Wire(payload, "claude-sonnet-5-6");
+        Assert.Equal("medium", on.GetProperty("output_config").GetProperty("effort").GetString());
+        Assert.Equal(4096 + 8192, on.GetProperty("max_tokens").GetInt32());
 
-        var opus = Wire(payload, "claude-opus-5-5");
-        Assert.False(opus.TryGetProperty("thinking", out _));
-        Assert.Equal("medium", opus.GetProperty("output_config").GetProperty("effort").GetString());
+        var budgeted = Wire(payload, "claude-haiku-4-5");
+        Assert.Equal(8192, budgeted.GetProperty("thinking").GetProperty("budget_tokens").GetInt32());
+        Assert.Equal(4096 + 8192, budgeted.GetProperty("max_tokens").GetInt32());
 
         payload.reasoning_effort = "off";
-        Assert.Equal("low", Wire(payload, "claude-haiku-5-5").GetProperty("output_config").GetProperty("effort").GetString());
+        var off = Wire(payload, "claude-haiku-5-5");
+        Assert.Equal("low", off.GetProperty("output_config").GetProperty("effort").GetString());
+        Assert.Equal(4096, off.GetProperty("max_tokens").GetInt32());
+
+        payload.max_tokens = 1;
+        Assert.Equal(1, Wire(payload, "claude-sonnet-5-6").GetProperty("max_tokens").GetInt32());
+    }
+
+    [Theory]
+    [InlineData("claude-opus-5-6")]
+    [InlineData("claude-sonnet-5-6")]
+    [InlineData("claude-opus-5-5")]
+    [InlineData("claude-haiku-5-5")]
+    public void AModelThatChecksEarlierTurns_IsAskedToDropStaleThinking_NotToRefuse(string model)
+    {
+        var payload = AgentTurn(model);
+        payload.reasoning_effort = "medium";
+        var parameters = LlmService.BuildAnthropicRequest(payload, model);
+        var thinking = Wire(payload, model).GetProperty("thinking");
+        Assert.Equal("drop_block", thinking.GetProperty("block_binding").GetProperty("prefix_mismatch_behavior").GetString());
+        Assert.Equal("thinking-binding-controls-2026-08-01", parameters.RawHeaderData["anthropic-beta"].GetString());
+
+        var older = LlmService.BuildAnthropicRequest(payload, "claude-sonnet-5");
+        Assert.False(Wire(payload, "claude-sonnet-5").GetProperty("thinking").TryGetProperty("block_binding", out _));
+        Assert.False(older.RawHeaderData.ContainsKey("anthropic-beta"));
+    }
+
+    [Fact]
+    public async Task TheThinkingSettingAndItsBetaHeader_ReachTheWire()
+    {
+        using var listener = new HttpListener();
+        int port = FreePort();
+        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        listener.Start();
+        var served = Task.Run(async () =>
+        {
+            var context = await listener.GetContextAsync();
+            using var reader = new StreamReader(context.Request.InputStream);
+            var seen = (Beta: context.Request.Headers["anthropic-beta"], Body: await reader.ReadToEndAsync());
+            var reply = System.Text.Encoding.UTF8.GetBytes(
+                "{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-5-6\","
+                + "\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"stop_reason\":\"end_turn\",\"stop_sequence\":null,"
+                + "\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}");
+            context.Response.ContentType = "application/json";
+            await context.Response.OutputStream.WriteAsync(reply);
+            context.Response.Close();
+            return seen;
+        });
+
+        var payload = AgentTurn("claude-sonnet-5-6");
+        payload.reasoning_effort = "high";
+        var client = new global::Anthropic.AnthropicClient { ApiKey = "k", BaseUrl = $"http://127.0.0.1:{port}", MaxRetries = 0 };
+        await client.Messages.Create(LlmService.BuildAnthropicRequest(payload, "claude-sonnet-5-6"));
+        var (beta, body) = await served.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal("thinking-binding-controls-2026-08-01", beta);
+        var sent = JObject.Parse(body);
+        Assert.Equal("adaptive", (string?)sent["thinking"]!["type"]);
+        Assert.Equal("drop_block", (string?)sent["thinking"]!["block_binding"]!["prefix_mismatch_behavior"]);
+        Assert.Equal("high", (string?)sent["output_config"]!["effort"]);
+        Assert.Equal("claude-sonnet-5-6", (string?)sent["model"]);
+    }
+
+    private static int FreePort()
+    {
+        var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        probe.Start();
+        int port = ((IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        return port;
+    }
+
+    [Fact]
+    public void AForcedToolCall_IsAskedForInWords_WhereTheModelRefusesToBeForced()
+    {
+        var payload = AgentTurn();
+        payload.reasoning_effort = "medium";
+        payload.tool_choice = new { type = "function", function = new { name = "execute_js" } };
+
+        var forced = Wire(payload, "claude-haiku-5-5");
+        Assert.Equal("tool", forced.GetProperty("tool_choice").GetProperty("type").GetString());
+
+        var asked = Wire(payload, "claude-sonnet-5-6");
+        Assert.Equal("auto", asked.GetProperty("tool_choice").GetProperty("type").GetString());
+        var system = asked.GetProperty("system");
+        Assert.Contains("`execute_js`", system[system.GetArrayLength() - 1].GetProperty("text").GetString());
+
+        // Budgeted thinking cannot be combined with a forced call, so the call wins.
+        Assert.False(Wire(payload, "claude-haiku-4-5").TryGetProperty("thinking", out _));
+    }
+
+    [Fact]
+    public void WithThinkingOff_NoStoredThinkingIsSentBack()
+    {
+        var payload = new HFWrapper.HFLLMInferenceRequest { model = "claude-haiku-5-5", reasoning_effort = "off" };
+        payload.BuildMessagesFromList(new List<HFWrapper.HFMessage>
+        {
+            new() { role = "user", content = "join" },
+            new()
+            {
+                role = "assistant", content = "Done.",
+                AnthropicBlocks = "[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"sig\"},{\"type\":\"text\",\"text\":\"Done.\"}]",
+            },
+            new() { role = "user", content = "again" },
+        });
+        var assistant = Wire(payload, "claude-haiku-5-5").GetProperty("messages")[1].GetProperty("content");
+        Assert.Equal(1, assistant.GetArrayLength());
+        Assert.Equal("text", assistant[0].GetProperty("type").GetString());
     }
 
     [Fact]
@@ -238,9 +372,9 @@ public sealed class AnthropicProviderTests
     }
 
     [Fact]
-    public void TheRouterTest_AsksForLowEffort()
+    public void TheRouterTest_AsksForNoThinking()
     {
         var payload = KliveLLMRoutes.RouterTestPayload(Anthropic(), "claude-haiku-5-5");
-        Assert.Equal("low", payload.reasoning_effort);
+        Assert.Equal("off", payload.reasoning_effort);
     }
 }

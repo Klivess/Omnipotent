@@ -21,10 +21,12 @@ namespace Omnipotent.Services.KliveLLM;
 /// the OpenAI-shaped request the rest of KliveLLM builds is translated here into a Messages request, with
 /// the system prompt's stable part and the conversation tail cached, and the reply translated back.
 ///
-/// Thinking: a model that can run without it does (Haiku 5.5 at effort high or below). Today's sessions
-/// edit their own history (old tool results are trimmed, long sessions compacted), and on models with
-/// preserved thinking an edit before a thinking block invalidates it. A model that always thinks (Opus 5.5)
-/// gets its assistant blocks replayed verbatim from <see cref="HFWrapper.HFMessage.AnthropicBlocks"/>.
+/// Thinking follows the OmniSettings level the call resolved to (ThinkingType, or the caller's own setting):
+/// Off switches it off where the model allows that and otherwise asks for the lowest effort; Low, Medium and
+/// High switch it on at that effort. Assistant blocks are replayed verbatim from
+/// <see cref="HFWrapper.HFMessage.AnthropicBlocks"/>. Today's sessions edit their own history (old tool results
+/// are trimmed, long sessions compacted), which newer models refuse beside a replayed thinking block, so they
+/// are asked to drop the blocks that no longer match instead of rejecting the request.
 /// </summary>
 public partial class KliveLLM
 {
@@ -51,14 +53,57 @@ public partial class KliveLLM
             Timeout = TimeSpan.FromMinutes(10),
         });
 
-    /// <summary>Whether <paramref name="model"/> accepts thinking switched off. Opus 5.5 and the Fable/Mythos
-    /// models always think (disabled is a 400); Sonnet 5.5 only accepts its own "between_tools" mode.</summary>
-    internal static bool AnthropicCanDisableThinking(string? model)
+    // What each model accepts. The older behaviours are listed by the models that have them, so a model
+    // released after this was written gets a request the newest ones take, not a 400.
+    private static bool ModelMatches(string? model, string pattern) =>
+        System.Text.RegularExpressions.Regex.IsMatch((model ?? string.Empty).ToLowerInvariant(), pattern);
+
+    /// <summary>Whether <paramref name="model"/> accepts thinking "disabled". Opus and Sonnet from 5.5 on, and
+    /// the Fable and Mythos models, refuse it.</summary>
+    internal static bool AnthropicCanDisableThinking(string? model) =>
+        ModelMatches(model, @"claude-(3|(opus|sonnet)-4|haiku-4-5|haiku-5-5|(opus|sonnet)-5(?!-\d))");
+
+    private static bool AnthropicSupportsAdaptiveThinking(string? model) =>
+        ModelMatches(model, @"claude-((opus|sonnet)-4-[6-9](?!\d)|(opus|sonnet|haiku|fable|mythos)-[5-9](?!\d)|mythos-preview)");
+
+    /// <summary>Models from before adaptive thinking, which think against a token budget instead.</summary>
+    private static bool AnthropicTakesThinkingBudget(string? model) =>
+        !AnthropicSupportsAdaptiveThinking(model) && ModelMatches(model, @"claude-(3-7|haiku-4-5|(opus|sonnet)-4)");
+
+    /// <summary>Whether the model checks that nothing before a replayed thinking block has changed.</summary>
+    private static bool AnthropicChecksThinkingPrefix(string? model) =>
+        AnthropicSupportsAdaptiveThinking(model)
+        && !ModelMatches(model, @"claude-((opus|sonnet)-4-|(opus|sonnet|fable|mythos)-5(?!-\d)|mythos-preview)");
+
+    /// <summary>Whether the model can be made to call a tool (tool_choice "any" or a named tool).</summary>
+    private static bool AnthropicCanForceTools(string? model) =>
+        ModelMatches(model, @"claude-(3|(opus|sonnet)-4|haiku-4-5|haiku-5-5|(opus|sonnet|fable|mythos)-5(?!-\d))");
+
+    /// <summary>Unstated leaves the model's own default in place.</summary>
+    private enum AnthropicThinking { Unstated, Off, BetweenTools, Adaptive, Budget }
+
+    private static AnthropicThinking ThinkingFor(string model, string level, bool forcesTool)
     {
-        string id = (model ?? string.Empty).ToLowerInvariant();
-        if (id.Contains("opus-5-5") || id.Contains("fable") || id.Contains("mythos") || id.Contains("sonnet-5-5")) return false;
-        return true;
+        bool off = level is "off" or "none" or "minimal";
+        if (off && AnthropicCanDisableThinking(model)) return AnthropicThinking.Off;
+        // Sonnet 5.5 has its own way of being switched off.
+        if (off && ModelMatches(model, @"claude-sonnet-5-5")) return AnthropicThinking.BetweenTools;
+        if (AnthropicSupportsAdaptiveThinking(model))
+            return level.Length == 0 && !AnthropicChecksThinkingPrefix(model) ? AnthropicThinking.Unstated : AnthropicThinking.Adaptive;
+        // Budgeted thinking refuses a forced tool call, and the call matters more than the thought.
+        return AnthropicTakesThinkingBudget(model) && level.Length > 0 && !off && !forcesTool
+            ? AnthropicThinking.Budget
+            : AnthropicThinking.Unstated;
     }
+
+    /// <summary>Output tokens left for thinking on top of the answer the caller asked for: max_tokens covers
+    /// both, so a short answer's budget would otherwise be spent before the answer began.</summary>
+    private static int ThinkingRoom(string level) => level switch
+    {
+        "off" or "none" or "minimal" or "low" => 2_048,
+        "high" => 16_384,
+        _ => 8_192,
+    };
 
     /// <summary>Whether <paramref name="model"/> takes the effort setting (Claude 5 family, Opus/Sonnet 4.6+).</summary>
     internal static bool AnthropicSupportsEffort(string? model)
@@ -80,6 +125,12 @@ public partial class KliveLLM
         var turns = new List<AnthropicTurn>();
         bool conversationStarted = false;
 
+        string level = (payload.reasoning_effort ?? string.Empty).Trim().ToLowerInvariant();
+        var (choice, forcedTool) = MapToolChoice(payload.tool_choice);
+        var thinking = ThinkingFor(model, level, forcesTool: forcedTool != null);
+        // With thinking off there is no way to ask for stale blocks to be dropped, so none are sent.
+        bool replayThinking = thinking is not (AnthropicThinking.Off or AnthropicThinking.BetweenTools);
+
         foreach (var message in payload.messages ?? Array.Empty<HFWrapper.HFMessage>())
         {
             if (message == null) continue;
@@ -95,7 +146,7 @@ public partial class KliveLLM
                     break;
                 case "assistant":
                     conversationStarted = true;
-                    AddAssistant(Turn(turns, "assistant"), message);
+                    AddAssistant(Turn(turns, "assistant"), message, replayThinking);
                     break;
                 case "tool":
                     conversationStarted = true;
@@ -118,26 +169,61 @@ public partial class KliveLLM
         if (turns[^1].Role != "user")
             turns.Add(new AnthropicTurn("user") { Blocks = { new TextBlockParam { Text = "Continue." } } });
 
+        // A model that refuses a forced tool call is told which tool to use instead.
+        if (forcedTool != null && !AnthropicCanForceTools(model))
+        {
+            choice = new ToolChoiceAuto();
+            system.Add(new TextBlockParam { Text = forcedTool.Length == 0 ? "Answer by calling one of the tools." : $"Answer by calling the `{forcedTool}` tool." });
+        }
+
+        int answerTokens = payload.max_tokens is > 0 ? payload.max_tokens.Value : 16_000;
+        // A one-token request only warms the cache.
+        bool thinks = thinking is AnthropicThinking.Adaptive or AnthropicThinking.Budget && answerTokens > 1;
         var parameters = new MessageCreateParams
         {
             Model = model,
-            MaxTokens = payload.max_tokens is > 0 ? payload.max_tokens.Value : 16_000,
+            MaxTokens = thinks ? Math.Min(answerTokens + ThinkingRoom(level), Math.Max(answerTokens, 64_000)) : answerTokens,
             Messages = turns.Select(t => t.ToParam()).ToList(),
         };
         if (system.Count > 0) parameters = parameters with { System = system };
         if (payload.tools is { Count: > 0 } tools)
             parameters = parameters with { Tools = tools.Select(ToAnthropicTool).Select(t => (ToolUnion)t).ToList() };
-        if (MapToolChoice(payload.tool_choice) is { } choice)
+        if (choice != null)
             parameters = parameters with { ToolChoice = choice };
         if (payload.stop is { Count: > 0 } stops)
             parameters = parameters with { StopSequences = stops };
         if (payload.cache_control != null)
             parameters = parameters with { CacheControl = new CacheControlEphemeral() };
-        if (AnthropicCanDisableThinking(model))
-            parameters = parameters with { Thinking = new ThinkingConfigDisabled() };
-        if (AnthropicSupportsEffort(model) && MapEffort(payload.reasoning_effort) is { } effort)
+        if (AnthropicSupportsEffort(model) && MapEffort(level) is { } effort)
             parameters = parameters with { OutputConfig = new OutputConfig { Effort = effort } };
-        return parameters;
+
+        switch (thinking)
+        {
+            case AnthropicThinking.Off:
+                return parameters with { Thinking = new ThinkingConfigDisabled() };
+            case AnthropicThinking.Budget:
+                return parameters with { Thinking = new ThinkingConfigEnabled(ThinkingRoom(level)) };
+            case AnthropicThinking.BetweenTools:
+                return WithRawThinking(parameters, new { type = "between_tools" });
+            case AnthropicThinking.Adaptive when AnthropicChecksThinkingPrefix(model):
+                return WithRawThinking(parameters,
+                    new { type = "adaptive", block_binding = new { prefix_mismatch_behavior = "drop_block" } },
+                    beta: "thinking-binding-controls-2026-08-01");
+            case AnthropicThinking.Adaptive:
+                return parameters with { Thinking = new ThinkingConfigAdaptive() };
+            default:
+                return parameters;
+        }
+    }
+
+    /// <summary>A thinking setting the SDK has no type for yet, written into the request body as it is.</summary>
+    private static MessageCreateParams WithRawThinking(MessageCreateParams parameters, object thinking, string? beta = null)
+    {
+        var body = parameters.RawBodyData.ToDictionary(p => p.Key, p => p.Value);
+        body["thinking"] = StjSerializer.SerializeToElement(thinking);
+        var headers = parameters.RawHeaderData.ToDictionary(p => p.Key, p => p.Value);
+        if (beta != null) headers["anthropic-beta"] = StjSerializer.SerializeToElement(beta);
+        return MessageCreateParams.FromRawUnchecked(headers, parameters.RawQueryData, body);
     }
 
     private sealed class AnthropicTurn
@@ -262,10 +348,10 @@ public partial class KliveLLM
             : null;
     }
 
-    private static void AddAssistant(AnthropicTurn turn, HFWrapper.HFMessage message)
+    private static void AddAssistant(AnthropicTurn turn, HFWrapper.HFMessage message, bool replayThinking)
     {
         // A reply this provider gave is replayed exactly as it came, thinking signatures included.
-        if (!string.IsNullOrWhiteSpace(message.AnthropicBlocks) && ReplayBlocks(message.AnthropicBlocks) is { Count: > 0 } replayed)
+        if (!string.IsNullOrWhiteSpace(message.AnthropicBlocks) && ReplayBlocks(message.AnthropicBlocks, replayThinking) is { Count: > 0 } replayed)
         {
             turn.Blocks.AddRange(replayed);
             return;
@@ -284,7 +370,7 @@ public partial class KliveLLM
         }
     }
 
-    private static List<ContentBlockParam>? ReplayBlocks(string json)
+    private static List<ContentBlockParam>? ReplayBlocks(string json, bool replayThinking)
     {
         try
         {
@@ -296,10 +382,10 @@ public partial class KliveLLM
                     case "text" when !string.IsNullOrEmpty((string?)block["text"]):
                         blocks.Add(new TextBlockParam { Text = (string)block["text"]! });
                         break;
-                    case "thinking":
+                    case "thinking" when replayThinking:
                         blocks.Add(new ThinkingBlockParam { Thinking = (string?)block["thinking"] ?? "", Signature = (string?)block["signature"] ?? "" });
                         break;
-                    case "redacted_thinking":
+                    case "redacted_thinking" when replayThinking:
                         blocks.Add(new RedactedThinkingBlockParam { Data = (string?)block["data"] ?? "" });
                         break;
                     case "tool_use":
@@ -396,22 +482,24 @@ public partial class KliveLLM
         };
     }
 
-    private static ToolChoice? MapToolChoice(object? choice)
+    /// <summary>The tool choice to send. <c>Forced</c> is null unless a call is demanded: then the demanded
+    /// tool's name, or empty for any of them.</summary>
+    private static (ToolChoice? Choice, string? Forced) MapToolChoice(object? choice)
     {
         switch (choice)
         {
             case null:
-                return null;
+                return (null, null);
             case string s when s.Equals("none", StringComparison.OrdinalIgnoreCase):
-                return new ToolChoiceNone();
+                return (new ToolChoiceNone(), null);
             case string s when s.Equals("required", StringComparison.OrdinalIgnoreCase) || s.Equals("any", StringComparison.OrdinalIgnoreCase):
-                return new ToolChoiceAny();
+                return (new ToolChoiceAny(), string.Empty);
             case string:
-                return new ToolChoiceAuto();
+                return (new ToolChoiceAuto(), null);
         }
         var json = choice as JToken ?? JToken.FromObject(choice);
         string? name = (string?)json["function"]?["name"] ?? (string?)json["name"];
-        return string.IsNullOrWhiteSpace(name) ? new ToolChoiceAuto() : new ToolChoiceTool { Name = name };
+        return string.IsNullOrWhiteSpace(name) ? (new ToolChoiceAuto(), null) : (new ToolChoiceTool { Name = name }, name);
     }
 
     private static Effort? MapEffort(string? level) => (level ?? string.Empty).Trim().ToLowerInvariant() switch
