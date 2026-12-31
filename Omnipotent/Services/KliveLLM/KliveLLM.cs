@@ -1936,10 +1936,10 @@ namespace Omnipotent.Services.KliveLLM
                 // A dead prefix ends the epoch whether or not anything was rewritten: carrying the old id
                 // forward would have the analytics score the miss as a lost warm prefix rather than the
                 // cold start it is expected to be. The queue keeps knowing the conversation, though, unless
-                // its text was rewritten: with a new name it lines up behind every conversation under way,
-                // and whether the provider still had the prefix after such a pause is never learned.
+                // its text was rewritten or the router was seen to forget that soon: with a new name it lines
+                // up behind every conversation under way.
                 previousCacheMessageCount = contextWasCompacted || prefixDied ? 0 : session.lastCacheMessageCount;
-                if (contextWasCompacted) session.StartNewPrefix();
+                if (contextWasCompacted || prefixDied && PauseEndsPrefix(session.lastRouterId)) session.StartNewPrefix();
                 else if (prefixDied) session.StartNewCacheEpoch();
                 afterPause = prefixDied && !contextWasCompacted;
                 cachePrefixID = session.cachePrefixID;

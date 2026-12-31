@@ -66,6 +66,7 @@ namespace Omnipotent.Tests.KliveLLM
         {
             var limiter = Limiter();
             limiter.SetSeparatePermits(false);
+            limiter.SetNewcomersUseIdleSlots(false); // or it would have gone ahead of the commander after three minutes
             var reading = await AtOnce(limiter, Background("reading"));
             reading.AnswerIsBuffered();
             var caption = clock.Enqueue(limiter, 1_000, OneShot("caption"));
@@ -168,17 +169,26 @@ namespace Omnipotent.Tests.KliveLLM
             Assert.Equal(0, limiter.Describe().InFlight);
         }
 
-        [Fact]
-        public async Task WhileASlotIsKeptForKlives_AShortQuestionDoesNotCatchUp()
+        /// <summary>One agent is reading its prompt and one slot is free for others. He may talk for hours, and with new
+        /// conversations in the idle slots a question would find none for as long.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task WhileASlotIsKeptForKlives_AShortQuestionCatchesUp_OnlyIfNewcomersFillTheSlots(bool on)
         {
-            // One agent is reading its prompt and one slot is free for others: outside a talk the question would take it.
             var limiter = Limiter();
+            limiter.SetNewcomersUseIdleSlots(on);
             var agent = await AtOnce(limiter, Agent("agent-1"));
             limiter.EngageInteractiveReserve("talk", TimeSpan.FromMinutes(5));
             var question = clock.Enqueue(limiter, 1_000, Question("triage"));
-            clock.Advance(TimeSpan.FromMinutes(4));
+            clock.Advance(TimeSpan.FromSeconds(59));
             Assert.Empty(clock.Settle());
-            clock.Advance(TimeSpan.FromMinutes(2)); // the talk is over without anyone saying so
+            clock.Advance(TimeSpan.FromMinutes(3));
+            if (!on)
+            {
+                Assert.Empty(clock.Settle());
+                clock.Advance(TimeSpan.FromMinutes(2)); // the talk is over without anyone saying so
+            }
             Assert.Same(question, Assert.Single(clock.Settle()));
             (await question.Lease).Dispose();
             agent.Dispose();
@@ -265,20 +275,125 @@ namespace Omnipotent.Tests.KliveLLM
 
         // ── a new conversation and idle slots ──
 
-        /// <summary>A limiter that believes it has room for one warm conversation: prefixes are lost at every age, so the
-        /// lifetime is at its floor, and turns take a minute.</summary>
-        private AIRouterFairUseLimiter Crowded()
+        /// <summary>A limiter that believes it has room for one warm conversation: one prefix in sixteen is lost, whatever its
+        /// age, so the lifetime is at its floor, and turns take a minute.</summary>
+        private AIRouterFairUseLimiter Crowded() => Crowded(out _);
+
+        private AIRouterFairUseLimiter Crowded(out PrefixSurvivalMeter survival)
         {
             var meter = new PrefixSurvivalMeter();
-            for (int i = 0; i < 4 * PrefixSurvivalMeter.MinSamplesToSchedule; i++)
-            {
-                string key = $"earlier-{i / 2}";
-                bool second = i % 2 == 1;
-                meter.RecordOutcome(key, second ? TimeSpan.FromSeconds(20) : null, 50_000, second && i % 8 != 1 ? 50_000 : 0, wasResident: second, outsideCohort: false, TimeSpan.FromSeconds(60), T0);
-            }
+            survival = meter;
+            for (int i = 0; i < 8 * PrefixSurvivalMeter.MinSamplesToSchedule; i++) Pair(meter, $"earlier-{i}", TimeSpan.FromSeconds(20), kept: i % 16 != 5, T0);
             var limiter = new AIRouterFairUseLimiter(3, 240, 10_000_000, clock.Now, clock.DelayAsync, meter);
             limiter.SetMode(AIRouterSchedulerMode.Enforce);
             return limiter;
+        }
+
+        /// <summary>A conversation's first prompt, and its next after <paramref name="gap"/>.</summary>
+        private static void Pair(PrefixSurvivalMeter meter, string key, TimeSpan gap, bool kept, DateTime at)
+        {
+            meter.RecordOutcome(key, null, 50_000, 0, wasResident: false, outsideCohort: false, TimeSpan.FromSeconds(60), at);
+            meter.RecordOutcome(key, gap, 50_000, kept ? 50_000 : 0, wasResident: true, outsideCohort: false, TimeSpan.FromSeconds(60), at);
+        }
+
+        /// <summary>More conversations at once are only worth it while what they sent is kept: read from nothing again and
+        /// again, their prompts cost more than the idle slots, and got the key suspended once.</summary>
+        [Fact]
+        public async Task WhileTheProviderForgets_ANewConversationWaitsForItsSeatAgain()
+        {
+            var limiter = Crowded(out var meter);
+            Assert.True(limiter.FillsIdleSlots);
+            for (int i = 0; i < 6; i++) Pair(meter, $"lost-{i}", TimeSpan.FromSeconds(70), kept: false, clock.UtcNow);
+            Assert.False(limiter.FillsIdleSlots);
+            Assert.InRange(limiter.ConversationBudget(), 1, 2);
+
+            var first = await AtOnce(limiter, Agent("first"));
+            first.PrefillIsOver();
+            var second = clock.Enqueue(limiter, 1_000, Agent("second"));
+            Assert.Empty(clock.Settle());
+            first.Dispose();
+            clock.Advance(TimeSpan.FromMinutes(2));
+            clock.Settle();
+            (await second.Lease).Dispose();
+
+            // Trusted again only a while after the last time: until then short pauses alone are tried, and those say little.
+            for (int i = 0; i < 100; i++) Pair(meter, $"kept-{i}", TimeSpan.FromSeconds(20), kept: true, clock.UtcNow);
+            Assert.False(limiter.FillsIdleSlots);
+            clock.Advance(PrefixSurvivalMeter.ForgottenFor);
+            Pair(meter, "kept-last", TimeSpan.FromSeconds(20), kept: true, clock.UtcNow);
+            Assert.True(limiter.FillsIdleSlots);
+            limiter.SetNewcomersUseIdleSlots(false);
+            Assert.False(limiter.FillsIdleSlots);
+        }
+
+        /// <summary>After half an hour a prefix may be gone or not. Neither says that one in use is lost.</summary>
+        [Fact]
+        public void WhatIsLostAfterAVeryLongPause_SaysNothingOfTheLifetime()
+        {
+            Crowded(out var meter);
+            TimeSpan lifetime = meter.EffectiveLifetime(), band = meter.BandLifetime();
+            for (int i = 0; i < 40; i++) Pair(meter, $"late-{i}", TimeSpan.FromMinutes(30), kept: false, T0);
+            Assert.True(meter.KeepsPrefixes);
+            Assert.Equal((lifetime, band), (meter.EffectiveLifetime(), meter.BandLifetime()));
+        }
+
+        /// <summary>A council is asked for in the middle of a Steward's turn, which stands still until it has its seats.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ACouncilSeat_TakesOneOfTwoIdleSlots_LikeANewConversation(bool on)
+        {
+            var limiter = Crowded();
+            limiter.SetNewcomersUseIdleSlots(on);
+            var agent = await AtOnce(limiter, Agent("agent"));
+            agent.PrefillIsOver();
+            var seat = clock.Enqueue(limiter, 1_000, new AIRouterWorkTicket("council", AIRouterWorkClass.Burst, AIRouterSlotIntent.Turn));
+            Assert.Equal(on ? 1 : 0, clock.Settle().Count);
+            agent.Dispose();
+            clock.Advance(TimeSpan.FromMinutes(5));
+            clock.Settle();
+            (await seat.Lease).Dispose();
+        }
+
+        /// <summary>With three slots always full of agents, a background reading waited for as long as they had work.</summary>
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task ABackgroundCall_GetsItsTurn_AlsoWhenTheAgentsNeverPause(bool on)
+        {
+            var limiter = Limiter();
+            var agents = new List<(string Key, AIRouterFairUseLease Lease)>();
+            foreach (string key in new[] { "a", "b", "c" })
+            {
+                var request = clock.Enqueue(limiter, 1_000, Agent(key));
+                if (clock.Settle().Count == 0) { clock.Advance(TimeSpan.FromSeconds(95)); clock.Settle(); } // the last slot
+                var lease = await request.Lease.WaitAsync(TimeSpan.FromSeconds(10));
+                lease.PrefillIsOver();
+                agents.Add((key, lease));
+            }
+            limiter.SetNewcomersUseIdleSlots(on);
+            var waiting = agents.Select(a => (a.Key, Request: clock.Enqueue(limiter, 1_000, Agent(a.Key)))).ToList(); // the next turn of each is there at once
+            var reading = clock.Enqueue(limiter, 1_000, Background("reading"));
+            DateTime asked = clock.UtcNow;
+            DateTime? began = null;
+            for (int turn = 0; turn < 40 && began == null; turn++)
+            {
+                clock.Advance(TimeSpan.FromSeconds(10));
+                agents[0].Lease.Dispose();
+                agents.RemoveAt(0);
+                foreach (var granted in clock.Settle())
+                {
+                    var lease = await granted.Lease;
+                    lease.PrefillIsOver();
+                    if (granted == reading) { began = clock.UtcNow; lease.Dispose(); continue; }
+                    string key = waiting.Single(w => w.Request == granted).Key;
+                    waiting.RemoveAll(w => w.Request == granted);
+                    agents.Add((key, lease));
+                    waiting.Add((key, clock.Enqueue(limiter, 1_000, Agent(key))));
+                }
+            }
+            if (on) Assert.InRange(began!.Value - asked, AIRouterResidencyScheduler.SlackPatience, AIRouterResidencyScheduler.SlackPatience + TimeSpan.FromMinutes(1));
+            else Assert.Null(began);
         }
 
         [Theory]
@@ -346,7 +461,7 @@ namespace Omnipotent.Tests.KliveLLM
         public async Task TheBudgetForLiveConversations_IsNeverBelowTheSlots_AndIgnoresHowLongABackgroundAnswerTook()
         {
             var limiter = Crowded();
-            Assert.Equal(3, limiter.ConversationBudget());
+            Assert.InRange(limiter.ConversationBudget(), 3, 5);
             limiter.SetNewcomersUseIdleSlots(false);
             Assert.InRange(limiter.ConversationBudget(), 1, 2);
             limiter.SetNewcomersUseIdleSlots(true);
@@ -414,6 +529,7 @@ namespace Omnipotent.Tests.KliveLLM
         {
             var limiter = Limiter();
             limiter.SetShortQuestionsCatchUp(on);
+            limiter.SetNewcomersUseIdleSlots(on); // which has the short questions catch up too
             var turns = await BusyAgents(limiter);
             var question = clock.Enqueue(limiter, 1_000, Question("triage", tokens));
             clock.Advance(TimeSpan.FromSeconds(59));

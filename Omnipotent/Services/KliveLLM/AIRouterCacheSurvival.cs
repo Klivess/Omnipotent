@@ -103,6 +103,16 @@
         private double recentReusable;
         private double recentHits;
 
+        /// <summary>The share of the latest continuations, some fifty of them, that were served from cache. The decayed one
+        /// above takes an hour to notice a provider that forgets.</summary>
+        private double latelyServed = 1d;
+        private const double LatelyWeight = 0.04;
+        private bool keepsPrefixes = true;
+        private DateTime forgotAtUtc;
+        /// <summary>How long a provider that forgot is not trusted again. Until then only short gaps are tried, and those
+        /// come back served even from one that forgets after a minute.</summary>
+        internal static readonly TimeSpan ForgottenFor = TimeSpan.FromMinutes(20);
+
         private long samples;
         private long reusableSamples;      // dispatches that HAD a prefix worth reusing
         private long reusableHits;
@@ -173,6 +183,13 @@
         internal bool HasEnoughEvidence
         {
             get { lock (sync) { return samples >= MinSamplesToSchedule; } }
+        }
+
+        /// <summary>Whether the provider keeps what it is sent at the moment. When it does not, more conversations at once
+        /// only cost more prompts read from nothing, and too many of those get the key suspended.</summary>
+        internal bool KeepsPrefixes
+        {
+            get { lock (sync) { return keepsPrefixes; } }
         }
 
         /// <summary>The lifetime judged by the whole fleet's share of hits.</summary>
@@ -330,6 +347,13 @@
                 // so there is no honest denominator. Recording it either way would invent evidence:
                 // as a miss it convicts a prefix we cannot size, as a hit it is the old bug. Drop it.
                 if (reusable <= 0) return;
+
+                // After a pause this long a session may be gone or not, and neither says how long one is kept that is in use.
+                if (gap > KliveLLM.BriefSessionIdleLimit) return;
+
+                latelyServed += LatelyWeight * ((hit ? 1d : 0d) - latelyServed);
+                if (latelyServed < WorstShareOfHits) { keepsPrefixes = false; forgotAtUtc = nowUtc; }
+                else if (latelyServed > (1d + WorstShareOfHits) / 2 - 0.01 && nowUtc - forgotAtUtc >= ForgottenFor) keepsPrefixes = true;
 
                 reusableSamples++;
                 recentReusable += 1d;

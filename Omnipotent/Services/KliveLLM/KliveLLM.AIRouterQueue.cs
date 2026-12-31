@@ -4,7 +4,8 @@ public partial class KliveLLM
 {
     /// <summary>The rules of the AIRouter queue that can be turned off one by one. Each is on unless its setting says
     /// otherwise, except the longer cache lifetime and the short questions that catch up: both cost the agents. Turning one off brings the rule before
-    /// it back from the next decision on.</summary>
+    /// it back from the next decision on. AIRouterNewcomersUseIdleSlots includes the short questions that catch up, and
+    /// decides whether a conversation keeps its place and its history after a pause.</summary>
     private (string Setting, bool Default, Action<bool> Apply)[] AIRouterQueueSwitches() => new (string, bool, Action<bool>)[]
     {
         ("AIRouterSeparatePermits", true, FairUse.SetSeparatePermits),

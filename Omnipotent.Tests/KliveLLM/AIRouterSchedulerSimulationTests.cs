@@ -140,11 +140,11 @@ namespace Omnipotent.Tests.KliveLLM
                 Conversations = 11, BaseService = TimeSpan.FromSeconds(20), PrefillPenalty = TimeSpan.FromSeconds(30),
                 ProviderCacheLifetime = TimeSpan.FromMinutes(5), RandomMissShare = 0.03, CrowdedAt = 4,
             };
-            var before = Runs(trace with { LifetimeByBand = false }, 4);
+            var before = Runs(trace with { LifetimeByBand = false, NewcomersUseIdleSlots = false }, 4);
             var after = Runs(trace, 4);
 
             Assert.True(after.Sum(r => r.CompletedTurns) >= before.Sum(r => r.CompletedTurns) * 0.95);
-            Assert.True(after.Average(r => r.ReusableEfficiency) >= before.Average(r => r.ReusableEfficiency) - 0.01);
+            Assert.True(after.Average(r => r.ReusableEfficiency) >= before.Average(r => r.ReusableEfficiency) - 0.02);
         }
 
         [Theory]
@@ -193,21 +193,29 @@ namespace Omnipotent.Tests.KliveLLM
             // At no cost to him, or to the cache.
             Assert.True(Mean(after, r => r.KlivesWaits) < Mean(before, r => r.KlivesWaits) + 2);
             Assert.True(after.Average(r => r.ReusableEfficiency) > 0.95);
+            // The slots this fills were the ones that questions and background readings found empty.
+            Assert.True(Mean(after, r => r.QuestionWaits) < Mean(before, r => r.QuestionWaits));
+            Assert.True(after.SelectMany(r => r.QuestionWaits).Max() < 8 * 60);
+            Assert.True(Mean(after, r => r.BackgroundWaits) < Mean(before, r => r.BackgroundWaits) * 1.25);
+            Assert.True(after.SelectMany(r => r.BackgroundWaits).Max() < 8 * 60);
+            Assert.True(after.SelectMany(r => r.WarmTurnWaits).Max() < 4 * 60);
         }
 
-        /// <summary>The day the provider forgets after a minute, every long tool call ends in a cold prompt that the queue
-        /// now lets in sooner. The agents still get as much done.</summary>
+        /// <summary>The day the provider forgets after a minute, the queue notices and goes by seats again. The agents get as
+        /// much done as before, and not many more prompts are read from nothing.</summary>
         [Fact]
         public void WithAProviderThatForgetsAfterAMinute_TheAgentsGetAsMuchDone()
         {
             var (before, after) = BeforeAndAfter(LongToolCalls(9) with { ProviderCacheLifetime = TimeSpan.FromMinutes(1) });
             Assert.True(after.Sum(r => r.CompletedTurns) > before.Sum(r => r.CompletedTurns) * 0.93);
+            Assert.True(after.Average(r => r.ReusableEfficiency) > before.Average(r => r.ReusableEfficiency) - 0.05);
+            Assert.True(after.Sum(r => r.CompletedTurns - r.ReusableHits) < before.Sum(r => r.CompletedTurns - r.ReusableHits) * 1.15);
             Assert.True(Mean(after, r => r.KlivesWaits) < Mean(before, r => r.KlivesWaits) + 3);
         }
 
         private (List<Result> Before, List<Result> After) BeforeAndAfter(SimulationOptions options)
         {
-            var before = Task.Run(() => Runs(options with { PauseIsANewConversation = true, NewcomersUseIdleSlots = false }, 3));
+            var before = Task.Run(() => Runs(options with { NewcomersUseIdleSlots = false }, 3));
             var after = Runs(options, 3);
             return (before.GetAwaiter().GetResult(), after);
         }
@@ -228,7 +236,7 @@ namespace Omnipotent.Tests.KliveLLM
             if (options.LongToolShare > 0)
                 output.WriteLine($"{options.Conversations} agents, {(options.NewcomersUseIdleSlots ? "now" : "as it was")}: {results.Sum(r => r.CompletedTurns)} turns; waits mean/p95/max: "
                     + $"later turns {Waits(results.SelectMany(r => r.WarmTurnWaits))}, after a long tool {Waits(results.SelectMany(r => r.ReturnWaits))}, first turns {Waits(results.SelectMany(r => r.FirstTurnWaits))}, "
-                    + $"Klives {Waits(results.SelectMany(r => r.KlivesWaits))}; two slots idle while one waits {results.Average(r => r.IdleSlotSeconds) / 60:0} min; efficiency {results.Average(r => r.ReusableEfficiency):P1}; {results[0].Curve}");
+                    + $"Klives {Waits(results.SelectMany(r => r.KlivesWaits))}, questions {Waits(results.SelectMany(r => r.QuestionWaits))}, background {Waits(results.SelectMany(r => r.BackgroundWaits))}; two slots idle while one waits {results.Average(r => r.IdleSlotSeconds) / 60:0} min; efficiency {results.Average(r => r.ReusableEfficiency):P1}; {results[0].Curve}");
             foreach (Result run in results)
                 output.WriteLine($"by band {options.LifetimeByBand}, permits {options.SeparatePermits}: {run}, warm turns p95 {run.WarmTurnWaitP95:0.0}s, " +
                     $"questions {(run.QuestionWaits.Count > 0 ? run.QuestionWaits.Average() : 0):0}s; {run.Curve}");
@@ -258,8 +266,7 @@ namespace Omnipotent.Tests.KliveLLM
             double LongToolShare = 0d,            // of an agent's turns, how many are followed by a tool call of minutes
             TimeSpan KlivesEvery = default,       // zero: Klives asks nothing
             double ServiceSpread = 0d,            // 1: an answer takes between a fifth of and five times the usual
-            bool PauseIsANewConversation = false, // as it was: a pause past the measured lifetime made a new prefix key
-            bool NewcomersUseIdleSlots = true,
+            bool NewcomersUseIdleSlots = true,    // off: as it was, and then a pause past the measured lifetime makes a new prefix key too
             bool WakeBudget = false)              // a wake starts only while the queue's budget for live conversations has room
         {
             /// <summary>
@@ -299,6 +306,7 @@ namespace Omnipotent.Tests.KliveLLM
             internal TimeSpan FinalLifetime;
             internal readonly List<double> WarmTurnWaits = new();
             internal readonly List<double> QuestionWaits = new();
+            internal readonly List<double> BackgroundWaits = new();
             internal readonly List<double> FirstTurnWaits = new();
             internal readonly List<double> ReturnWaits = new();   // the first turn after a long tool call
             internal readonly List<double> KlivesWaits = new();
@@ -496,7 +504,7 @@ namespace Omnipotent.Tests.KliveLLM
                         }
                         conversation.Live = true;
                         TimeSpan keptOpen = options.LongToolShare == 0 ? Omnipotent.Services.KliveLLM.KliveLLM.BriefSessionIdleLimit
-                            : !options.PauseIsANewConversation ? TimeSpan.FromMinutes(14) // only the next wake is a new conversation
+                            : limiter.FillsIdleSlots ? TimeSpan.FromMinutes(14) // only the next wake is a new conversation
                             : Omnipotent.Services.KliveLLM.KliveLLM.EffectiveBriefIdleLimit(meter.EffectiveLifetime());
                         if (conversation.LastDispatchAt is { } last && now - last >= keptOpen)
                         {
@@ -564,6 +572,7 @@ namespace Omnipotent.Tests.KliveLLM
                 bool hit = pending.Reusable && providerHasIt && misses.NextDouble() >= options.RandomMissShare;
 
                 double waited = (now - pending.EnqueuedAt).TotalSeconds;
+                if (conversation.Class == AIRouterWorkClass.Background) result.BackgroundWaits.Add(waited);
                 if (conversation.Class == AIRouterWorkClass.Interactive) result.KlivesWaits.Add(waited);
                 else if (pending.Returning) result.ReturnWaits.Add(waited);
                 else if (!pending.Reusable && conversation.Class == AIRouterWorkClass.Agent) result.FirstTurnWaits.Add(waited);

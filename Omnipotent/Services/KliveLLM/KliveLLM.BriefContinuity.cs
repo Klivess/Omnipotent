@@ -59,9 +59,19 @@ public partial class KliveLLM
     /// when it is gone. A few misses of any age hold that at 45 s, so from 90 s on every pause was the end of a conversation:
     /// on 30 and 31 December 2026 an agent that waited two minutes for a tool lost its history down to 24,000 tokens, while
     /// all 21 calls that came after 2 to 30 minutes were served from cache. And since a new prefix has no gap, none of them
-    /// could ever teach the meter better.
+    /// could ever teach the meter better. It is judged that way again with AIRouterNewcomersUseIdleSlots off, as the queue
+    /// then goes by seats alone and more conversations that keep their place leave none for a new one, and while the provider
+    /// forgets: pauses teach where it does only after half an hour or more.
     /// </summary>
-    internal TimeSpan BriefIdleLimitOn(string? routerId) => EffectiveBriefIdleLimit(PrefixSurvival.GoneAfter(routerId));
+    internal TimeSpan BriefIdleLimitOn(string? routerId) =>
+        JudgedByTheQueue(routerId) ? EffectiveBriefIdleLimit() : EffectiveBriefIdleLimit(PrefixSurvival.GoneAfter(routerId));
+
+    private bool JudgedByTheQueue(string? routerId) => !FairUse.FillsIdleSlots
+        && (string.IsNullOrEmpty(routerId) || string.Equals(routerId, LlmRouterIds.AIRouter, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>Whether a session idle for longer than <see cref="BriefIdleLimitOn"/> is a new one to the queue. Not while only
+    /// the constant says so: then its prefix may well be there, and whether it was is worth knowing.</summary>
+    internal bool PauseEndsPrefix(string? routerId) => JudgedByTheQueue(routerId) || PrefixSurvival.GoneAfter(routerId) != null;
 
     /// <summary><see cref="PrefixIsDead(KliveLLMSession, DateTime)"/>, judged by the router that served the session last.</summary>
     internal bool PrefixIsGone(KliveLLMSession session, DateTime now)

@@ -12,8 +12,10 @@ namespace Omnipotent.Services.KliveLLM;
 /// itself, and the question asked straight after it was prefilled from nothing (46% of what Omniscience had prefilled
 /// on NVIDIA). And a Demiurge wake that paused for five minutes sent its whole transcript again to a prefix that was gone.
 ///
-/// The gap is counted from the start of one call to the start of the next: the prompt is read when a call starts, and
-/// reading it is what renews it (70 of 73 calls hit when a short call had come in between). A pair is only learned from
+/// The gap is counted from when one call was sent to when the next was, without the time either waited in our own queue: the
+/// prompt is read when a call starts, and reading it is what renews it (70 of 73 calls hit when a short call had come in
+/// between). A prefix counts as kept when nearly all of the earlier prompt came back, not half of it: the head that every
+/// agent of the fleet shares is half of a small prompt and is never lost. A pair is only learned from
 /// when the earlier call was itself served from cache. While a provider serves nothing at all (NVIDIA on the afternoons of
 /// 21 and 22 Dec) every pair is a miss whatever its gap, and says nothing about a lifetime.
 /// </summary>
@@ -28,6 +30,11 @@ internal sealed class RouterPrefixSurvival
     internal const double KeptShare = 0.85, GoneShare = 0.35;
     private const int MaxPairsPerBucket = 200, MaxSpeeds = 400, MaxSessions = 2_000, MinSpeeds = 20;
     private const int SpeedMinTokens = 500;
+    /// <summary>What may be missing of a prefix that was kept: a tenth, as the queue's own meter has it, or a block or two
+    /// of a router that stores whole blocks.</summary>
+    private const int BlockTokens = 2_048;
+
+    private static bool IsKept(long cachedTokens, long reusableTokens) => cachedTokens >= reusableTokens - Math.Max(reusableTokens / 10, BlockTokens);
 
     private sealed class Router
     {
@@ -38,7 +45,7 @@ internal sealed class RouterPrefixSurvival
         public readonly Queue<double> Speeds = new();
     }
 
-    private sealed record Last(string Router, long StartedMs, long PromptTokens, bool Served);
+    private sealed record Last(string Router, long SentMs, long PromptTokens, bool Served);
 
     private readonly object sync = new();
     private readonly Dictionary<string, Router> routers = new(StringComparer.OrdinalIgnoreCase);
@@ -48,20 +55,21 @@ internal sealed class RouterPrefixSurvival
     {
         if (record.Outcome != LlmOutcome.Ok || !record.CacheMetrics || record.PromptTokens < MinPromptTokens
             || string.IsNullOrEmpty(record.SessionId) || string.IsNullOrEmpty(record.Router)) return;
+        long sentMs = record.StartedMs + Math.Max(0, record.QueueMs);
         lock (sync)
         {
             if (!routers.TryGetValue(record.Router, out var router)) routers[record.Router] = router = new Router();
             // A cold start (a new epoch: compacted, re-seeded, another router) was never going to be served. One that only a
             // pause began is judged like any other: without it, a router once taken to forget early could never show otherwise.
             if ((record.CacheEpochTurn > 1 || record.Has(LlmCallFlags.AfterPause)) && sessions.TryGetValue(record.SessionId, out var last) && last.Served
-                && string.Equals(last.Router, record.Router, StringComparison.OrdinalIgnoreCase) && record.StartedMs >= last.StartedMs)
+                && string.Equals(last.Router, record.Router, StringComparison.OrdinalIgnoreCase) && sentMs >= last.SentMs)
             {
-                double gap = (record.StartedMs - last.StartedMs) / 1000.0;
+                double gap = (sentMs - last.SentMs) / 1000.0;
                 int bucket = Array.FindIndex(EdgesSeconds, edge => gap < edge);
                 if (bucket >= 0)
                 {
                     var pairs = router.Pairs[bucket];
-                    pairs.Enqueue(record.CachedTokens >= 0.5 * Math.Min(last.PromptTokens, record.PromptTokens));
+                    pairs.Enqueue(IsKept(record.CachedTokens, Math.Min(last.PromptTokens, record.PromptTokens)));
                     if (pairs.Count > MaxPairsPerBucket) pairs.Dequeue();
                 }
             }
@@ -72,8 +80,8 @@ internal sealed class RouterPrefixSurvival
                 if (router.Speeds.Count > MaxSpeeds) router.Speeds.Dequeue();
             }
             if (sessions.Count >= MaxSessions && !sessions.ContainsKey(record.SessionId))
-                foreach (string old in sessions.OrderBy(s => s.Value.StartedMs).Take(MaxSessions / 4).Select(s => s.Key).ToList()) sessions.Remove(old);
-            sessions[record.SessionId] = new Last(record.Router, record.StartedMs, record.PromptTokens, record.CachedTokens >= 0.5 * record.PromptTokens);
+                foreach (string old in sessions.OrderBy(s => s.Value.SentMs).Take(MaxSessions / 4).Select(s => s.Key).ToList()) sessions.Remove(old);
+            sessions[record.SessionId] = new Last(record.Router, sentMs, record.PromptTokens, record.CachedTokens >= 0.5 * record.PromptTokens);
         }
     }
 

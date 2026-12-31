@@ -303,7 +303,7 @@ public class BriefContinuityTests(ITestOutputHelper output)
     [Fact]
     public void ASession_IsJudgedByTheRouterThatServedIt()
     {
-        var llm = new Llm();
+        var llm = new Llm { FairUse = new AIRouterFairUseLimiter() };
         Begin(llm);
         var session = Session(llm);
         session.lastUpdated = Now;
@@ -323,6 +323,25 @@ public class BriefContinuityTests(ITestOutputHelper output)
         session.lastRouterId = "short";
         session.briefState = null;
         Assert.False(llm.PrefixIsGone(session, Now.AddHours(4)));
+    }
+
+    /// <summary>The queue then goes by seats alone, and a conversation that keeps its name through a long pause keeps its seat
+    /// from others: so with the switch off a pause ends a conversation as soon as it did before, and only on that router.</summary>
+    [Fact]
+    public void WithTheSwitchOff_APauseEndsAConversationOnAIRouterAsItDid()
+    {
+        var llm = new Llm { FairUse = new AIRouterFairUseLimiter() };
+        Assert.Equal(Llm.BriefSessionIdleLimit, llm.BriefIdleLimitOn(LlmRouterIds.AIRouter));
+        Assert.False(llm.PauseEndsPrefix(LlmRouterIds.AIRouter));
+        llm.FairUse.SetNewcomersUseIdleSlots(false);
+        Assert.Equal(Llm.EffectiveBriefIdleLimit(), llm.BriefIdleLimitOn(LlmRouterIds.AIRouter));
+        Assert.True(llm.PauseEndsPrefix(LlmRouterIds.AIRouter));
+        Assert.Equal(Llm.BriefSessionIdleLimit, llm.BriefIdleLimitOn("other"));
+        Assert.False(llm.PauseEndsPrefix("other"));
+        // Where a router was seen to forget, it is a new conversation to the queue with the switch on too.
+        llm.FairUse.SetNewcomersUseIdleSlots(true);
+        for (int i = 0; i < 40; i++) RouterPrefixSurvivalTests.Pair(llm.PrefixSurvival, LlmRouterIds.AIRouter, "a" + i, i % 2 == 0 ? 20 : 200, kept: i % 2 == 0);
+        Assert.True(llm.PauseEndsPrefix(LlmRouterIds.AIRouter));
     }
 
     [Fact]

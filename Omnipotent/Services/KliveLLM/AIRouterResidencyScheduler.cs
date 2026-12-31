@@ -187,6 +187,9 @@
         /// <summary>How long a short question waits its turn as a one-shot before it is ranked with the agent turns.</summary>
         internal static readonly TimeSpan ShortQuestionPatience = TimeSpan.FromSeconds(60);
 
+        /// <summary>After this wait any other one-shot or background call stops yielding to the agents.</summary>
+        internal static readonly TimeSpan SlackPatience = TimeSpan.FromMinutes(3);
+
         /// <summary>
         /// At most one cold prefill in flight across the whole fleet.
         ///
@@ -375,9 +378,11 @@
         /// warm turn, and it would not.</param>
         /// <param name="overdueShortQuestion">A short question that has waited out its patience: it runs beside a
         /// cold prefill and beside warm conversations, and keeps every other rule.</param>
+        /// <param name="overdueSlack">Any other one-shot or background call that has waited out its own: it no longer
+        /// yields to warm conversations.</param>
         internal bool MayDispatch(in AIRouterWorkTicket info, DateTime now, bool pastDeadline,
             int coldInFlight, int oneShotInFlight, TimeSpan warmServiceTime, out string reason,
-            bool takesLastSlot = false, bool overdueShortQuestion = false)
+            bool takesLastSlot = false, bool overdueShortQuestion = false, bool overdueSlack = false)
         {
             reason = "";
 
@@ -420,7 +425,7 @@
             if (IsSlackOnly(info.Class))
             {
                 if (oneShotInFlight >= 1) { reason = "oneshot-serialised"; return false; }
-                if (overdueShortQuestion) return true;
+                if (overdueShortQuestion || overdueSlack) return true;
                 // Only genuine slack. A one-shot that lands just before a resident's prefix expires
                 // costs that resident its cache, and the one-shot could never have used one.
                 foreach (Resident r in residents.Values)

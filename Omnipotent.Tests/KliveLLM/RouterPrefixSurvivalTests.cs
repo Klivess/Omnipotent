@@ -60,6 +60,43 @@ public class RouterPrefixSurvivalTests
         Assert.Equal(TimeSpan.FromSeconds(60), meter.KeptFor("short"));
     }
 
+    /// <summary>All agents of the fleet begin with the same 27,000 tokens, and those are always there. Of a small prompt that is
+    /// more than half, which is not the same as keeping it.</summary>
+    [Fact]
+    public void ThePartThatEveryAgentShares_DoesNotCountAsAPrefixThatWasKept()
+    {
+        var meter = new RouterPrefixSurvival();
+        for (int i = 0; i < 40; i++)
+            foreach (var (turn, at, cached) in new[] { (1, 0.0, 39_000), (2, 20.0, 39_000), (3, 420.0, 27_000) })
+            {
+                var call = Call("router", "s" + i, turn, at, served: true);
+                (call.PromptTokens, call.CachedTokens) = (40_000, cached);
+                meter.Observe(call);
+            }
+        Assert.NotNull(meter.GoneAfter("router"));
+    }
+
+    /// <summary>What a call waits in our own queue is no pause of the provider's.</summary>
+    [Fact]
+    public void ThePauseIsCountedFromWhenACallWasSent()
+    {
+        RouterPrefixSurvival Learned(int queueMs)
+        {
+            var meter = new RouterPrefixSurvival();
+            for (int i = 0; i < 40; i++)
+            {
+                var first = Call("router", "s" + i, 1, 0, served: true);
+                first.QueueMs = queueMs;
+                meter.Observe(first);
+                meter.Observe(Call("router", "s" + i, 2, 400, served: false));
+                Pair(meter, "router", "t" + i, 20, kept: true);
+            }
+            return meter;
+        }
+        Assert.True(Learned(0).GoneAfter("router") > TimeSpan.FromSeconds(180));
+        Assert.True(Learned(320_000).GoneAfter("router") < TimeSpan.FromSeconds(180)); // sent 80 s apart
+    }
+
     [Fact]
     public void WhatWasLearnedOfLongGaps_OutlivesThousandsOfShortOnes()
     {

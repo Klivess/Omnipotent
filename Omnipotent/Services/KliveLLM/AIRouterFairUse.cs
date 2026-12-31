@@ -131,8 +131,11 @@
 
         /// <summary>
         /// On: a new conversation does not wait for a seat among the warm ones while two slots stand idle, nor longer than
-        /// <see cref="LastSlotPatience"/> for the last one. The number of seats, and of wakes (<see cref="ConversationBudget"/>),
-        /// is reckoned from the agents' own answers and never falls below the number of slots.
+        /// <see cref="LastSlotPatience"/> for the last one, as long as the provider keeps what it is sent
+        /// (<see cref="PrefixSurvivalMeter.KeepsPrefixes"/>). The number of seats, and of wakes (<see cref="ConversationBudget"/>),
+        /// is reckoned from the agents' own answers and does not fall below the number of slots. The slots this fills are those
+        /// that questions and background calls used to find empty, so these stop yielding to the agents once they are overdue.
+        /// KliveLLM keeps a conversation under its name and with its history after a pause only while all this holds.
         /// Off: it waits for the seat, however idle the key is.
         ///
         /// On 30 and 31 December 2026 the queue believed in 3 seats, because a few misses of any age had brought the measured
@@ -140,6 +143,11 @@
         /// median of 199 s and up to 24 minutes for their first word, with two of three slots idle.
         /// </summary>
         private bool newcomersUseIdleSlots = true;
+
+        /// <summary>Whether that is in force now. KliveLLM then keeps a conversation's name and history after a pause.</summary>
+        internal bool FillsIdleSlots { get { lock (sync) { return FillsIdleSlotsLocked(); } } }
+
+        private bool FillsIdleSlotsLocked() => newcomersUseIdleSlots && survival.KeepsPrefixes;
 
         /// <summary>How long a new conversation leaves the last free slot to a warm one.</summary>
         private static readonly TimeSpan LastSlotPatience = TimeSpan.FromSeconds(90);
@@ -398,9 +406,10 @@
                 // Background work can only use the unreserved slots, so the fleet budget is costed on those.
                 DateTime now = nowUtc();
                 double lifetime = curve.Lifetime.TotalSeconds;
-                if (newcomersUseIdleSlots) lifetime = Math.Max(lifetime, survival.BandLifetime().TotalSeconds);
+                bool fillsIdleSlots = FillsIdleSlotsLocked();
+                if (fillsIdleSlots) lifetime = Math.Max(lifetime, survival.BandLifetime().TotalSeconds);
                 double derived = residency.Alpha * usable * AgentSlotsLocked(now) * lifetime / service;
-                return Math.Clamp((int)Math.Floor(derived), newcomersUseIdleSlots ? BackgroundParallelLocked(now) : 1, 64);
+                return Math.Clamp((int)Math.Floor(derived), fillsIdleSlots ? BackgroundParallelLocked(now) : 1, 64);
             }
         }
 
@@ -593,7 +602,8 @@
                     bool wouldPark = (enforcing || observing) && !residency.MayDispatch(waiter.Info, now,
                         pastDeadline, coldInFlight, SlackInFlightLocked(waiter.Info.Class, now), warmService, out reason,
                         takesLastSlot: TakesTheLastSlotLocked(waiter, now),
-                        overdueShortQuestion: IsOverdueShortQuestion(waiter, now));
+                        overdueShortQuestion: IsOverdueShortQuestion(waiter, now),
+                        overdueSlack: IsOverdueSlack(waiter, now));
                     if (wouldPark && MayTakeAnIdleSlotLocked(waiter, reason, now)) wouldPark = false;
                     if (wouldPark && enforcing)
                     {
@@ -664,7 +674,7 @@
         /// </summary>
         private bool TakesTheLastSlotLocked(Waiter waiter, DateTime now)
         {
-            if (!SeparatePermitsLocked(now)) return false;
+            if (!SeparatePermitsLocked(now) || IsOverdueSlack(waiter, now)) return false;
             AIRouterWorkTicket info = waiter.Info;
             bool besideTheOther = AIRouterResidencyScheduler.IsSlackOnly(info.Class)
                 && (info.Class == AIRouterWorkClass.Background ? oneShotInFlight : backgroundInFlight) > 0;
@@ -681,7 +691,8 @@
         /// </summary>
         private bool MayTakeAnIdleSlotLocked(Waiter waiter, string reason, DateTime now)
         {
-            if (!newcomersUseIdleSlots || waiter.Info.Class != AIRouterWorkClass.Agent || reason is not ("cohort-full" or "leaves-a-slot")) return false;
+            if (waiter.Info.Class is not (AIRouterWorkClass.Agent or AIRouterWorkClass.Burst) || reason is not ("cohort-full" or "burst-cap" or "leaves-a-slot")
+                || !FillsIdleSlotsLocked()) return false;
             int free = Math.Min(maxParallel - inFlight, BackgroundParallelLocked(now) - (inFlight - liveInFlight))
                 - HeldForOthersLocked(waiter.Info.PrefixKey, now);
             return free >= 2 || free == 1 && now - waiter.EnqueuedAt >= LastSlotPatience;
@@ -761,15 +772,34 @@
 
         /// <summary>Not <see cref="AIRouterWorkTicket.ParkCeiling"/>: past that one a request ignores every rule and may
         /// take the slot kept for Klives. An overdue short question only moves up in the order and past two of them.</summary>
-        private bool IsOverdueShortQuestion(Waiter waiter, DateTime now) => shortQuestionsCatchUp && ReservedSlotsLocked(now) == 0
-            && waiter.Info.IsShortQuestion && now >= waiter.EnqueuedAt + AIRouterResidencyScheduler.ShortQuestionPatience;
+        private bool IsOverdueShortQuestion(Waiter waiter, DateTime now) => waiter.Info.IsShortQuestion
+            && now >= waiter.EnqueuedAt + AIRouterResidencyScheduler.ShortQuestionPatience
+            && (newcomersUseIdleSlots || shortQuestionsCatchUp && ReservedSlotsLocked(now) == 0);
+
+        /// <summary>A long question or a background call that the agents have kept out for minutes. One of a kind runs at a
+        /// time, so this gives them a share of one slot and no more.</summary>
+        private bool IsOverdueSlack(Waiter waiter, DateTime now) => newcomersUseIdleSlots
+            && AIRouterResidencyScheduler.IsSlackOnly(waiter.Info.Class) && !waiter.Info.IsPrefixless
+            && now >= waiter.EnqueuedAt + AIRouterResidencyScheduler.SlackPatience;
 
         /// <summary>Within a band the earliest deadline goes first. An overdue short question goes ahead of everything but
         /// the turns whose prefix would be lost if they waited for one more call: that costs far more than its wait.
-        /// Never more than half the lifetime is protected, or slow calls would put every warm turn ahead of it.</summary>
+        /// Never more than half the lifetime is protected, or slow calls would put every warm turn ahead of it.
+        /// A conversation that lost its seat while its tool ran goes by the age of its prefix like one that has it, at once
+        /// while that may be saved, or else after a minute: ranked with the new ones, some waited eight minutes in the middle
+        /// of their work. A council seat is asked for in the middle of a turn, so it counts from when it was asked for.</summary>
         private DateTime OrderingDeadline(Waiter waiter, DateTime now, TimeSpan lifetime)
         {
-            if (!IsOverdueShortQuestion(waiter, now)) return residency.Deadline(waiter.Info, waiter.EnqueuedAt, lifetime);
+            if (!IsOverdueShortQuestion(waiter, now) && !IsOverdueSlack(waiter, now))
+            {
+                if (newcomersUseIdleSlots)
+                {
+                    if (residency.GapSinceLastDispatch(waiter.Info.PrefixKey, now) is { } gap
+                        && (gap <= lifetime || now - waiter.EnqueuedAt >= AIRouterResidencyScheduler.ShortQuestionPatience)) return now - gap + lifetime;
+                    if (waiter.Info.Class == AIRouterWorkClass.Burst) return waiter.EnqueuedAt + lifetime;
+                }
+                return residency.Deadline(waiter.Info, waiter.EnqueuedAt, lifetime);
+            }
             TimeSpan oneMoreCall = survival.WarmServiceTime();
             return now + (oneMoreCall < lifetime / 2 ? oneMoreCall : lifetime / 2);
         }
@@ -779,7 +809,7 @@
         private int Band(Waiter waiter, DateTime now)
         {
             int band = AIRouterResidencyScheduler.Band(waiter.Info.Class);
-            return IsOverdueShortQuestion(waiter, now) || waiter.Info.ParkCeiling is { } ceiling && now >= waiter.EnqueuedAt + ceiling
+            return IsOverdueShortQuestion(waiter, now) || IsOverdueSlack(waiter, now) || waiter.Info.ParkCeiling is { } ceiling && now >= waiter.EnqueuedAt + ceiling
                 ? Math.Min(band, AIRouterResidencyScheduler.Band(AIRouterWorkClass.Agent)) : band;
         }
 
