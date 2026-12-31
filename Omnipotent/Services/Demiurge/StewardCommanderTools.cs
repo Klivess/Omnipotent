@@ -1632,12 +1632,15 @@ namespace Omnipotent.Services.Demiurge
                     int maxHits = Math.Clamp((int?)a["max"] ?? 20, 1, 100);
                     var nowS = DateTime.UtcNow;
                     DateTime? sinceS = TemporalParse.TryParsePastInstant((string?)a["since"], nowS, out var sS) ? sS : null;
-                    var hits = Retrieval.SearchAll(q, maxHits, sinceS);
+                    var (hits, behind, gaveUp) = Retrieval.SearchAll(q, maxHits, sinceS, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30));
+                    string newest = behind == 0 ? "" : $" The newest events of {behind} Steward(s) may be missing: the disk is slow at the moment.";
+                    if (gaveUp)
+                        return FailedResult("The search was stopped after 30 seconds: these words are in too many events. Use rarer words, such as a name or an address, or a later 'since'." + newest);
                     if (hits.Count == 0)
-                        return new CommanderToolResult("No events matched across all Stewards" + (sinceS.HasValue ? $" since {TemporalFormat.Stamp(sinceS.Value)}" : "") + ".");
+                        return new CommanderToolResult("No events matched across all Stewards" + (sinceS.HasValue ? $" since {TemporalFormat.Stamp(sinceS.Value)}" : "") + "." + newest);
                     var names = stewardStore.ListStewards().ToDictionary(p => p.StewardID, p => p.Name, StringComparer.Ordinal);
                     var sb = new StringBuilder();
-                    sb.AppendLine($"{hits.Count} event(s) matching '{q}' across all Stewards" + (sinceS.HasValue ? $" since {TemporalFormat.Stamp(sinceS.Value)}" : "") + ":");
+                    sb.AppendLine($"{hits.Count} event(s) matching '{q}' across all Stewards" + (sinceS.HasValue ? $" since {TemporalFormat.Stamp(sinceS.Value)}" : "") + "." + newest);
                     foreach (var h in hits)
                     {
                         string name = names.TryGetValue(h.StewardID, out var n) ? n : h.StewardID;

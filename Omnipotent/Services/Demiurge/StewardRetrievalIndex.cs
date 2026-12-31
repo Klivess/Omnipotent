@@ -97,10 +97,12 @@ namespace Omnipotent.Services.Demiurge
             }
         }
 
-        public void EnsureFresh(string stewardID)
+        public void EnsureFresh(string stewardID, CancellationToken cancellationToken = default)
         {
-            while (true)
+            while (!cancellationToken.IsCancellationRequested)
             {
+                // Its writes would wait minutes for that, once in the life of an index. The next search adds them.
+                if (Volatile.Read(ref indexingTimes) != 0) return;
                 long cursor;
                 using (var conn = Open()) cursor = GetCursor(conn, stewardID);
                 // Append publishes Ingest while holding the event-log lock. Never acquire that
@@ -201,31 +203,122 @@ ORDER BY best.score, best.id;";
         }
 
         /// <summary>Bring the shared index up to date for every Steward that has an event log (per-Steward cursors are preserved).</summary>
-        public void EnsureAllFresh()
+        public void EnsureAllFresh() => EnsureAllFresh(default);
+
+        /// <summary>Returns how many Stewards it did not get to before it was cancelled.</summary>
+        private int EnsureAllFresh(CancellationToken cancellationToken)
         {
+            var cursors = new Dictionary<string, long>(StringComparer.Ordinal);
+            using (var conn = Open())
+            using (var cmd = conn.CreateCommand())
+            {
+                cmd.CommandText = "SELECT steward_id, contiguous_sequence FROM steward_retrieval_cursors;";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read()) cursors[reader.GetString(0)] = reader.GetInt64(1);
+            }
+            int behind = 0;
             foreach (var stewardID in eventLog.AllStewardIDsWithLogs())
-                EnsureFresh(stewardID);
+            {
+                if (!cancellationToken.IsCancellationRequested)
+                {
+                    if (eventLog.GetLastSequence(stewardID) <= cursors.GetValueOrDefault(stewardID)) continue;
+                    EnsureFresh(stewardID, cancellationToken);
+                }
+                if (cancellationToken.IsCancellationRequested || Volatile.Read(ref indexingTimes) != 0) behind++;
+            }
+            return behind;
         }
 
+        public List<SearchHit> SearchAll(string query, int topK = 20, DateTime? sinceUtc = null) =>
+            SearchAll(query, topK, sinceUtc, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan).Hits;
+
+        /// <summary>What a search over all Stewards found. <paramref name="Behind"/> Stewards may have newer events than it
+        /// saw; when <paramref name="GaveUp"/>, the search itself took too long and there are no hits to show.</summary>
+        public sealed record AllHits(List<SearchHit> Hits, int Behind, bool GaveUp);
+
         /// <summary>Cross-Steward FTS/BM25 search over the whole shared index: the same query as Search but without the per-Steward filter, each hit annotated with its Steward id. Timestamps are ISO-8601 UTC, so the optional window filters by string comparison.</summary>
-        public List<SearchHit> SearchAll(string query, int topK = 20, DateTime? sinceUtc = null)
+        /// <remarks>As in <see cref="SearchIndexed"/>, only the rows of the hits are read. With a row for every match of a
+        /// common word, one search took twelve minutes on the server.</remarks>
+        public AllHits SearchAll(string query, int topK, DateTime? sinceUtc, TimeSpan forFreshness, TimeSpan forSearch)
         {
-            EnsureAllFresh();
+            int behind;
+            using (var catchUp = new CancellationTokenSource(forFreshness)) behind = EnsureAllFresh(catchUp.Token);
             var terms = Tokenize(query).Distinct(StringComparer.Ordinal).Take(24).ToList();
-            if (terms.Count == 0) return new();
-            string ftsQuery = BuildFtsQuery(terms);
+            if (terms.Count == 0) return new([], behind, false);
+            using var limit = new CancellationTokenSource(forSearch);
             using var conn = Open();
+            using var interrupt = limit.Token.Register(() => SQLitePCL.raw.sqlite3_interrupt(conn.Handle));
+            try { return new(ReadAllHits(conn, BuildFtsQuery(terms), topK, sinceUtc, limit.Token), behind, false); }
+            catch (Exception ex) when (limit.IsCancellationRequested
+                && ex is OperationCanceledException or SqliteException { SqliteErrorCode: SQLitePCL.raw.SQLITE_INTERRUPT })
+            {
+                return new([], behind, true);
+            }
+        }
+
+        private const string TimeIndex = "ix_steward_events_time";
+        /// <summary>Up to this many events, an index that lacks the one on time gets it at the start of the service.</summary>
+        internal const int FewEvents = 20_000;
+        private int indexingTimes;
+
+        /// <summary>Adds the index on time to an index of before it had one, in the background: that reads every event
+        /// once. Until then a search with 'since' looks at the row of each match.</summary>
+        private void IndexTimesInBackground()
+        {
+            if (Interlocked.CompareExchange(ref indexingTimes, 1, 0) != 0) return;
+            _ = Task.Factory.StartNew(() =>
+            {
+                try
+                {
+                    using (gate.Enter())
+                    {
+                        using var conn = OpenForWrite();
+                        using var cmd = conn.CreateCommand();
+                        cmd.CommandTimeout = 0;
+                        cmd.CommandText = $"CREATE INDEX IF NOT EXISTS {TimeIndex} ON steward_events(timestamp_utc);";
+                        cmd.ExecuteNonQuery();
+                    }
+                }
+                catch { } // the next search with 'since' tries again
+                finally { Volatile.Write(ref indexingTimes, 0); }
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        }
+
+        private static bool HasTimeIndex(SqliteConnection conn)
+        {
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = $name;";
+            cmd.Parameters.AddWithValue("$name", TimeIndex);
+            return cmd.ExecuteScalar() != null;
+        }
+
+        private List<SearchHit> ReadAllHits(SqliteConnection conn, string ftsQuery, int topK, DateTime? sinceUtc, CancellationToken cancellationToken)
+        {
+            string inTime = "";
+            if (sinceUtc != null)
+            {
+                bool indexed = HasTimeIndex(conn);
+                if (!indexed) IndexTimesInBackground();
+                inTime = !indexed || HasFewMatches(conn, ftsQuery, cancellationToken)
+                    ? "AND EXISTS (SELECT 1 FROM steward_events o WHERE o.id = steward_event_fts.rowid AND o.timestamp_utc >= $since)"
+                    : "AND +rowid IN (SELECT id FROM steward_events WHERE timestamp_utc >= $since)";
+            }
             using var cmd = conn.CreateCommand();
             cmd.CommandText = @"
-SELECT e.sequence, e.event_id, e.type, e.timestamp_utc, e.snippet, e.steward_id, bm25(steward_event_fts) AS rank
-FROM steward_event_fts
-JOIN steward_events e ON e.id = steward_event_fts.rowid
-WHERE steward_event_fts MATCH $query AND (e.timestamp_utc >= $since OR $since = '')
-ORDER BY rank
-LIMIT $limit;";
+SELECT e.sequence, e.event_id, e.type, e.timestamp_utc, e.snippet, e.steward_id, best.score
+FROM (
+    SELECT rowid AS id, bm25(steward_event_fts) AS score
+    FROM steward_event_fts
+    WHERE steward_event_fts MATCH $query " + inTime + @"
+    ORDER BY score, id
+    LIMIT $limit
+) AS best
+JOIN steward_events e ON e.id = best.id
+ORDER BY best.score, best.id;";
             cmd.Parameters.AddWithValue("$query", ftsQuery);
-            cmd.Parameters.AddWithValue("$since", sinceUtc.HasValue ? sinceUtc.Value.ToUniversalTime().ToString("O") : "");
+            if (sinceUtc != null) cmd.Parameters.AddWithValue("$since", sinceUtc.Value.ToUniversalTime().ToString("O"));
             cmd.Parameters.AddWithValue("$limit", Math.Clamp(topK, 1, 100));
+            cancellationToken.ThrowIfCancellationRequested();
             using var reader = cmd.ExecuteReader();
             var hits = new List<SearchHit>();
             while (reader.Read())
@@ -306,6 +399,15 @@ CREATE TRIGGER IF NOT EXISTS steward_events_ad AFTER DELETE ON steward_events BE
     INSERT INTO steward_event_fts(steward_event_fts, rowid, body) VALUES ('delete', old.id, old.body);
 END;";
                 cmd.ExecuteNonQuery();
+                using (var events = conn.CreateCommand())
+                {
+                    events.CommandText = "SELECT COALESCE(MAX(id), 0) FROM steward_events;";
+                    if (Convert.ToInt64(events.ExecuteScalar()) <= FewEvents)
+                    {
+                        events.CommandText = $"CREATE INDEX IF NOT EXISTS {TimeIndex} ON steward_events(timestamp_utc);";
+                        events.ExecuteNonQuery();
+                    }
+                }
                 if (rebuildFullText)
                 {
                     using var rebuild = conn.CreateCommand();

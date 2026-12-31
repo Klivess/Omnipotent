@@ -90,6 +90,46 @@ namespace Omnipotent.Tests.Demiurge
             Assert.False(File.Exists(PathOf(two)));
         }
 
+        /// <summary>Those who wait while the disk confirms a write are written together by the next, in the order they came.</summary>
+        [Fact]
+        public async Task WhoeverWaits_IsWrittenByTheNext_AndHearsOfItsOwnFailureOnly()
+        {
+            string id = NewId();
+            var store = new StewardEventLogStore(_ => { });
+            using var inside = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var published = new List<long>();
+            store.EventAppended += e =>
+            {
+                published.Add(e.Sequence);
+                if (e.Sequence != 1) return;
+                inside.Set();
+                release.Wait(TimeSpan.FromSeconds(30));
+            };
+            var first = Task.Factory.StartNew(() => store.Append(Event(id, 1)), TaskCreationOptions.LongRunning);
+            Assert.True(inside.Wait(TimeSpan.FromSeconds(30)));
+
+            int writes = 0;
+            using var watcher = new FileSystemWatcher(Path.GetDirectoryName(PathOf(id))!, Path.GetFileName(PathOf(id))) { NotifyFilter = NotifyFilters.Size, EnableRaisingEvents = true };
+            watcher.Changed += (_, _) => Interlocked.Increment(ref writes);
+            var waiting = new List<Task<StewardEvent>>();
+            for (int i = 2; i <= 21; i++)
+            {
+                int number = i;
+                waiting.Add(Task.Factory.StartNew(() => store.Append(Event(id, number)), TaskCreationOptions.LongRunning));
+                Assert.True(SpinWait.SpinUntil(() => store.WaitingToAppend(id) == number - 1, TimeSpan.FromSeconds(30)));
+            }
+            release.Set();
+            await first;
+            var stored = await Task.WhenAll(waiting).WaitAsync(TimeSpan.FromSeconds(30));
+
+            Assert.Equal(Enumerable.Range(2, 20).Select(i => (long)i), stored.Select(e => e.Sequence));
+            Assert.Equal(Enumerable.Range(1, 21).Select(i => (long)i), published);
+            Assert.Equal(stored.Select(e => e.Text), new StewardEventLogStore(_ => { }) { NewestInMemoryEnabled = false }.ReadTail(id, 20).Select(e => e.Text));
+            Assert.InRange(writes, 0, 5); // twenty events, not twenty writes
+            Assert.Equal(22, store.Append(Event(id, 22)).Sequence);
+        }
+
         [Fact]
         public async Task WritersSideBySideNeverShareANumberOrSplitABatch()
         {

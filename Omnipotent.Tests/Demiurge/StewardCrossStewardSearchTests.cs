@@ -97,6 +97,81 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Contains("recent event", recentOnly[0].Snippet, StringComparison.OrdinalIgnoreCase);
         }
 
+        /// <summary>Common words in many events: the same hits as reading the row of every match, with the index on time and
+        /// without it, as an index from before has none until the first search with 'since' adds it.</summary>
+        [Fact]
+        public void SearchAll_FindsTheSame_WhateverIsIndexed()
+        {
+            string path = Path.Combine(Path.GetTempPath(), "search-all-" + Guid.NewGuid().ToString("N") + ".sqlite");
+            var log = new StewardEventLogStore(_ => { });
+            var index = new StewardRetrievalIndex(log, path);
+            string common = "q" + Guid.NewGuid().ToString("N")[..13], rare = common + "rare";
+            for (int s = 0; s < 3; s++)
+            {
+                string id = "test_" + Guid.NewGuid().ToString("N");
+                log.AppendMany(Enumerable.Range(0, 600).Select(i => new StewardEvent
+                {
+                    StewardID = id, Type = StewardEventTypes.Status, Author = "commander", Timestamp = DateTime.UtcNow.AddMinutes(-i),
+                    Text = string.Join(" ", Enumerable.Repeat(common, 1 + i % 5)) + (i % 200 == 7 ? " " + rare : "") + " filler" + i,
+                }).ToList());
+            }
+            index.EnsureAllFresh();
+            DateTime since = DateTime.UtcNow.AddMinutes(-100);
+
+            using var conn = index.Open();
+            object? Sql(string text) { using var cmd = conn.CreateCommand(); cmd.CommandText = text; return cmd.ExecuteScalar(); }
+            List<(string, long)> RowByRow(string word, DateTime? from)
+            {
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"SELECT e.steward_id, e.sequence FROM steward_event_fts JOIN steward_events e ON e.id = steward_event_fts.rowid
+                    WHERE steward_event_fts MATCH $q AND e.timestamp_utc >= $s ORDER BY bm25(steward_event_fts), e.id LIMIT 20";
+                cmd.Parameters.AddWithValue("$q", word);
+                cmd.Parameters.AddWithValue("$s", from?.ToString("O") ?? "");
+                using var reader = cmd.ExecuteReader();
+                var rows = new List<(string, long)>();
+                while (reader.Read()) rows.Add((reader.GetString(0), reader.GetInt64(1)));
+                return rows;
+            }
+            void SameAsRowByRow()
+            {
+                foreach (string word in new[] { common, rare })
+                    foreach (DateTime? from in new DateTime?[] { null, since })
+                    {
+                        var expected = RowByRow(word, from);
+                        Assert.Equal(word == common ? 20 : from == null ? 9 : 3, expected.Count);
+                        Assert.Equal(expected, index.SearchAll(word, 20, from).Select(h => (h.StewardID, h.Sequence)));
+                    }
+            }
+            const string has = "SELECT COUNT(*) FROM sqlite_master WHERE name='ix_steward_events_time'";
+            Assert.Equal(1L, Sql(has));
+            SameAsRowByRow();
+            Sql("DROP INDEX ix_steward_events_time");
+            SameAsRowByRow();
+            Assert.True(SpinWait.SpinUntil(() => Sql(has) is 1L, TimeSpan.FromSeconds(30)));
+            SameAsRowByRow();
+        }
+
+        [Fact]
+        public void SearchAll_StopsInTime_AndSaysWhatItDidNotSee()
+        {
+            string path = Path.Combine(Path.GetTempPath(), "search-all-" + Guid.NewGuid().ToString("N") + ".sqlite");
+            var log = new StewardEventLogStore(_ => { });
+            string marker = "q" + Guid.NewGuid().ToString("N")[..13], id = "test_" + Guid.NewGuid().ToString("N");
+            Seed(log, id, marker + " first", 1);
+            var index = new StewardRetrievalIndex(log, path);
+            index.EnsureFresh(id);
+            Seed(log, id, marker + " second", 0);
+
+            var late = index.SearchAll(marker, 20, null, TimeSpan.Zero, TimeSpan.FromSeconds(30));
+            Assert.False(late.GaveUp);
+            Assert.True(late.Behind >= 1);
+            Assert.Contains("first", Assert.Single(late.Hits).Snippet);
+            var stopped = index.SearchAll(marker, 20, null, Timeout.InfiniteTimeSpan, TimeSpan.Zero);
+            Assert.True(stopped.GaveUp);
+            Assert.Equal(0, stopped.Behind);
+            Assert.Equal(2, index.SearchAll(marker).Count);
+        }
+
         [Fact]
         public void PerStewardSearch_Unchanged_NoLeakOfCrossStewardHits()
         {

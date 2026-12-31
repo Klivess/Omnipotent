@@ -91,92 +91,154 @@ namespace Omnipotent.Services.Demiurge
             if (events.Any(e => e.StewardID != stewardID))
                 throw new ArgumentException("events appended together must belong to one Steward");
             using var step = StewardToolCallWatch.During("event append");
+            var own = new Appending(events);
+            var line = appending.GetOrAdd(stewardID, _ => new());
+            line.Enqueue(own);
             using (LockFor(stewardID).Enter(nameof(Append)))
+                while (!own.Done) AppendWaitingLocked(stewardID, line);
+            own.Failure?.Throw();
+        }
+
+        /// <summary>Events one caller wants appended. Whoever gets the lock writes for everybody who waits.</summary>
+        private sealed class Appending(IReadOnlyList<StewardEvent> events)
+        {
+            public readonly IReadOnlyList<StewardEvent> Events = events;
+            public bool Done;
+            public System.Runtime.ExceptionServices.ExceptionDispatchInfo? Failure;
+        }
+
+        private readonly ConcurrentDictionary<string, ConcurrentQueue<Appending>> appending = new(StringComparer.Ordinal);
+        private const int MostEventsInOneWrite = 500;
+
+        /// <summary>Callers whose events wait to be written.</summary>
+        internal int WaitingToAppend(string stewardID) => appending.TryGetValue(stewardID, out var line) ? line.Count : 0;
+
+        /// <summary>
+        /// Appends what waits, in the order it came, with one wait for the disk. A write is confirmed only once the disk has
+        /// it, which takes most of a second on the server's; one after the other, the agents of a busy Steward
+        /// waited minutes for each other's.
+        /// </summary>
+        private void AppendWaitingLocked(string stewardID, ConcurrentQueue<Appending> line)
+        {
+            var taken = new List<Appending>();
+            for (int waitingEvents = 0; waitingEvents < MostEventsInOneWrite && line.TryDequeue(out var waiting); waitingEvents += waiting.Events.Count)
+                taken.Add(waiting);
+            var events = new List<StewardEvent>();
+            var records = new List<byte[]>();
+            try
             {
                 long next = GetLastSequenceLocked(stewardID);
-                // This is the Steward's source of truth, including side-effecting tool-call/result
-                // pairs. Flush the complete JSONL records to disk before publishing them so a process
-                // restart cannot acknowledge an event that existed only in an OS write buffer.
-                var records = new byte[events.Count][];
-                for (int i = 0; i < events.Count; i++)
+                foreach (var waiting in taken)
                 {
-                    var evt = events[i];
-                    evt.Sequence = ++next;
-                    if (string.IsNullOrWhiteSpace(evt.EventID)) evt.EventID = Guid.NewGuid().ToString("N");
-                    if (evt.Timestamp == default) evt.Timestamp = DateTime.UtcNow;
-                    if (evt.PayloadJson != null && System.Text.Encoding.UTF8.GetByteCount(evt.PayloadJson) > MaxPayloadBytes)
-                        evt.PayloadJson = TruncateUtf8(evt.PayloadJson, MaxPayloadBytes - 64) + "…(truncated)";
-                    records[i] = System.Text.Encoding.UTF8.GetBytes(
-                        JsonConvert.SerializeObject(evt) + Environment.NewLine);
-                }
-                byte[] all = records.Length == 1 ? records[0] : records.SelectMany(r => r).ToArray();
-
-                string path = LogPath(stewardID);
-                long offset = 0, before = 0;
-                var newest = newestInMemory.GetOrAdd(stewardID, _ => new NewestEvents());
-                newest.BeginAppend();
-                bool stored = false;
-                try
-                {
-                    using (var fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read,
-                               bufferSize: 4096, FileOptions.WriteThrough))
+                    // This is the Steward's source of truth, including side-effecting tool-call/result
+                    // pairs. Flush the complete JSONL records to disk before publishing them so a process
+                    // restart cannot acknowledge an event that existed only in an OS write buffer.
+                    long number = next;
+                    var own = new List<byte[]>(waiting.Events.Count);
+                    try
                     {
-                        long end = before = fs.Seek(0, SeekOrigin.End);
-                        if (end > 0)
+                        foreach (var evt in waiting.Events)
                         {
-                            fs.Seek(-1, SeekOrigin.End);
-                            int last = fs.ReadByte();
-                            fs.Seek(0, SeekOrigin.End);
-                            if (last != '\n')
-                            {
-                                // A hard stop can leave one incomplete trailing JSON record. Isolate
-                                // it before this append; otherwise both records become one unreadable
-                                // line and the first post-restart event disappears with the tail.
-                                fs.WriteByte((byte)'\n');
-                            }
+                            evt.Sequence = ++number;
+                            if (string.IsNullOrWhiteSpace(evt.EventID)) evt.EventID = Guid.NewGuid().ToString("N");
+                            if (evt.Timestamp == default) evt.Timestamp = DateTime.UtcNow;
+                            if (evt.PayloadJson != null && System.Text.Encoding.UTF8.GetByteCount(evt.PayloadJson) > MaxPayloadBytes)
+                                evt.PayloadJson = TruncateUtf8(evt.PayloadJson, MaxPayloadBytes - 64) + "…(truncated)";
+                            own.Add(System.Text.Encoding.UTF8.GetBytes(JsonConvert.SerializeObject(evt) + Environment.NewLine));
                         }
-                        offset = fs.Position;
-                        fs.Write(all, 0, all.Length);
-                        fs.Flush(flushToDisk: true);
                     }
-                    stored = true;
-                }
-                finally
-                {
-                    // Parsed back from the bytes written, so memory gives exactly what the file would.
-                    newest.EndAppendMany(stored ? records.Select(r => ParseLine(r)).ToList() : null, before, offset + all.Length);
-                    // Some of the records may have reached the file all the same: the next append asks the file
-                    // for the last number instead of giving one of theirs out again.
-                    if (!stored) seqCache.TryRemove(stewardID, out _);
-                }
-                seqCache[stewardID] = next;
-                for (int i = 0; i < events.Count; i++)
-                {
-                    var evt = events[i];
-                    // Extend the sparse index only while it is complete. A partial index built from
-                    // appends alone would leave earlier offsets missing, and the early-return in
-                    // EnsureIndex would then accept it as authoritative.
-                    if (fullyIndexed.ContainsKey(stewardID) && (evt.Sequence - 1) % SparseStride == 0)
+                    catch (Exception ex)
                     {
-                        var offsets = sparseOffsets.GetOrAdd(stewardID, _ => new());
-                        lock (offsets) offsets.Add((evt.Sequence, offset));
+                        // Its own fault, so nobody else's events fail with it, and its numbers go to the next.
+                        waiting.Failure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
+                        continue;
                     }
-                    offset += records[i].Length;
-                    lastByType.GetOrAdd(stewardID, _ => new(StringComparer.Ordinal))[evt.Type] = evt;
-                    if (evt.Type == StewardEventTypes.ExternalAction
-                        && externalActions.TryGetValue(stewardID, out var ledger))
-                        lock (ledger) ledger.Add(evt);
+                    next = number;
+                    events.AddRange(waiting.Events);
+                    records.AddRange(own);
                 }
-                // Bump under the append lock (write is durably visible above): invalidates
-                // any cached read of this Steward's log, and the coarse Steward-set key.
-                CacheDeps.Bump(CacheKey(stewardID));
-                CacheDeps.Bump(CacheKeyAll);
-                // Publish while holding the per-Steward append lock so concurrent writers cannot
-                // deliver sequence N+1 to retrieval/WebSocket subscribers before sequence N.
-                using (StewardToolCallWatch.During("publish"))
-                    foreach (var evt in events)
-                        try { EventAppended?.Invoke(evt); } catch { }
+                if (events.Count > 0) WriteLocked(stewardID, events, records, next);
             }
+            catch (Exception ex)
+            {
+                var failure = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
+                foreach (var waiting in taken) waiting.Failure ??= failure;
+            }
+            finally
+            {
+                foreach (var waiting in taken) waiting.Done = true;
+            }
+        }
+
+        private void WriteLocked(string stewardID, List<StewardEvent> events, List<byte[]> records, long next)
+        {
+            byte[] all = records.Count == 1 ? records[0] : records.SelectMany(r => r).ToArray();
+
+            string path = LogPath(stewardID);
+            long offset = 0, before = 0;
+            var newest = newestInMemory.GetOrAdd(stewardID, _ => new NewestEvents());
+            newest.BeginAppend();
+            bool stored = false;
+            try
+            {
+                using (var fs = new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.Read,
+                           bufferSize: 4096))
+                {
+                    long end = before = fs.Seek(0, SeekOrigin.End);
+                    if (end > 0)
+                    {
+                        fs.Seek(-1, SeekOrigin.End);
+                        int last = fs.ReadByte();
+                        fs.Seek(0, SeekOrigin.End);
+                        if (last != '\n')
+                        {
+                            // A hard stop can leave one incomplete trailing JSON record. Isolate
+                            // it before this append; otherwise both records become one unreadable
+                            // line and the first post-restart event disappears with the tail.
+                            fs.WriteByte((byte)'\n');
+                        }
+                    }
+                    offset = fs.Position;
+                    fs.Write(all, 0, all.Length);
+                    fs.Flush(flushToDisk: true); // the one wait for the disk; writing through as well was a second
+                }
+                stored = true;
+            }
+            finally
+            {
+                // Parsed back from the bytes written, so memory gives exactly what the file would.
+                newest.EndAppendMany(stored ? records.Select(r => ParseLine(r)).ToList() : null, before, offset + all.Length);
+                // Some of the records may have reached the file all the same: the next append asks the file
+                // for the last number instead of giving one of theirs out again.
+                if (!stored) seqCache.TryRemove(stewardID, out _);
+            }
+            seqCache[stewardID] = next;
+            for (int i = 0; i < events.Count; i++)
+            {
+                var evt = events[i];
+                // Extend the sparse index only while it is complete. A partial index built from
+                // appends alone would leave earlier offsets missing, and the early-return in
+                // EnsureIndex would then accept it as authoritative.
+                if (fullyIndexed.ContainsKey(stewardID) && (evt.Sequence - 1) % SparseStride == 0)
+                {
+                    var offsets = sparseOffsets.GetOrAdd(stewardID, _ => new());
+                    lock (offsets) offsets.Add((evt.Sequence, offset));
+                }
+                offset += records[i].Length;
+                lastByType.GetOrAdd(stewardID, _ => new(StringComparer.Ordinal))[evt.Type] = evt;
+                if (evt.Type == StewardEventTypes.ExternalAction
+                    && externalActions.TryGetValue(stewardID, out var ledger))
+                    lock (ledger) ledger.Add(evt);
+            }
+            // Bump under the append lock (write is durably visible above): invalidates
+            // any cached read of this Steward's log, and the coarse Steward-set key.
+            CacheDeps.Bump(CacheKey(stewardID));
+            CacheDeps.Bump(CacheKeyAll);
+            // Publish while holding the per-Steward append lock so concurrent writers cannot
+            // deliver sequence N+1 to retrieval/WebSocket subscribers before sequence N.
+            using (StewardToolCallWatch.During("publish"))
+                foreach (var evt in events)
+                    try { EventAppended?.Invoke(evt); } catch { }
         }
 
         /// <summary>Reads events with Sequence &gt; <paramref name="sinceExclusive"/>, ascending, capped at <paramref name="max"/>.</summary>
