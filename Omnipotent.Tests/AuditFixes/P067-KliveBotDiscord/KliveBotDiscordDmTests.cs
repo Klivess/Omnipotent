@@ -27,6 +27,47 @@ namespace Omnipotent.Tests.AuditFixes.P067_KliveBotDiscord
         }
 
         [Fact]
+        public void ALongText_BecomesSeveralMessages_AndAVeryLongOneAFile()
+        {
+            Assert.Equal("  as it is ", Assert.Single(Bot.InMessages("  as it is ")).Content);
+
+            string report = string.Join("\n", Enumerable.Range(0, 200).Select(i => $"line {i} of a long agent report"));
+            var parts = Bot.InMessages(report);
+            Assert.InRange(parts.Count, 2, Bot.MostParts);
+            Assert.All(parts, p => { Assert.InRange(p.Content.Length, 1, Bot.DiscordMessageLimit); Assert.Empty(p.Files); });
+            Assert.Equal(report.Replace("\n", ""), string.Concat(parts.Select(p => p.Content)).Replace("\n", ""));
+
+            string book = string.Join("\n", Enumerable.Repeat(report, 10));
+            var only = Assert.Single(Bot.InMessages(book));
+            Assert.InRange(only.Content.Length, 1000, Bot.DiscordMessageLimit);
+            Assert.Equal(book, TextOf(Assert.Single(only.Files)));
+        }
+
+        [Fact]
+        public void AnEmbedThatIsTooLong_KeepsAllOfItsText()
+        {
+            string title = "Approval needed: " + new string('t', 400), why = string.Join(" ", Enumerable.Range(0, 1500).Select(i => "reason" + i));
+            foreach (var card in new[]
+            {
+                Bot.MakeSimpleEmbed(title, why, DSharpPlus.Entities.DiscordColor.Orange),
+                Bot.MakeSimpleEmbed(title, why, DSharpPlus.Entities.DiscordColor.Orange, new Uri("https://example.com/a.png")),
+            })
+            {
+                var embed = Assert.Single(card.Embeds);
+                Assert.InRange(embed.Title.Length, 100, 256);
+                Assert.InRange(embed.Description.Length, 3000, 4096);
+                string all = TextOf(Assert.Single(card.Files));
+                Assert.Contains(title, all);
+                Assert.EndsWith(why, all);
+            }
+            var small = Bot.MakeSimpleEmbed("a", "b", DSharpPlus.Entities.DiscordColor.Orange);
+            Assert.Empty(small.Files);
+            Assert.Equal("b", Assert.Single(small.Embeds).Description);
+        }
+
+        private static string TextOf(DSharpPlus.Entities.DiscordMessageFile file) => new StreamReader(file.Stream).ReadToEnd();
+
+        [Fact]
         public void TrimChatHistory_KeepsTheSystemPromptAndStartsOnAUserTurn()
         {
             var history = new ChatHistory();

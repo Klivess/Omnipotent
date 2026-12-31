@@ -69,7 +69,7 @@ namespace Omnipotent.Services.Demiurge.Discord
             var guild = await discord.Client.GetGuildAsync(OmniPaths.DiscordServerContainingKlives);
             var category = await GetOrCreateCategoryAsync(guild, CategoryNameFor(steward.Status));
             string name = ChannelPrefix + Sanitise(steward.Name);
-            var channel = await guild.CreateTextChannelAsync(name, parent: category, topic: $"Steward: {steward.Goal}");
+            var channel = await guild.CreateTextChannelAsync(name, parent: category, topic: TopicFor(steward));
             steward.DiscordChannelID = channel.Id;
             parent.Store.SaveSteward(steward);
             channelToSteward[channel.Id] = steward.StewardID;
@@ -81,6 +81,9 @@ namespace Omnipotent.Services.Demiurge.Discord
             log($"Created Discord channel #{name} for Steward {steward.StewardID}.");
             return channel.Id;
         }
+
+        /// <summary>Discord refuses to make a channel whose topic is longer than 1,024 characters.</summary>
+        internal static string TopicFor(Steward steward) => KliveBotDiscord.SplitForDiscord("Steward: " + steward.Goal, 1024)[0];
 
         /// <summary>Renames the Steward's Discord channel to match a Steward rename (best-effort).</summary>
         public async Task RenameStewardChannelAsync(Steward steward)
@@ -117,11 +120,11 @@ namespace Omnipotent.Services.Demiurge.Discord
                     || (channel.Topic?.StartsWith("Project: ", StringComparison.Ordinal) ?? false))
                 {
                     string name = ChannelPrefix + Sanitise(steward.Name);
-                    string topic = "Steward: " + steward.Goal;
+                    string topic = TopicFor(steward);
                     await channel.ModifyAsync(c => { c.Name = name; c.Topic = topic; });
                 }
                 if (!string.IsNullOrWhiteSpace(announcement))
-                    await channel.SendMessageAsync(announcement);
+                    await KliveBotDiscord.SendTextAsync(channel, announcement);
             }
             catch (Exception ex) { log($"Sync channel failed for {steward.StewardID}: {ex.Message}"); }
         }
@@ -335,8 +338,7 @@ namespace Omnipotent.Services.Demiurge.Discord
             try
             {
                 var channel = await discord.Client.GetChannelAsync(steward.DiscordChannelID);
-                for (int at = 0; at < text.Length; at += 1900)
-                    await channel.SendMessageAsync(text.Substring(at, Math.Min(1900, text.Length - at)));
+                await KliveBotDiscord.SendTextAsync(channel, text);
             }
             catch (Exception ex) { log($"Commander reply post failed for {steward.StewardID}: {ex.Message}"); }
         }
@@ -385,7 +387,7 @@ namespace Omnipotent.Services.Demiurge.Discord
                 var channel = await discord.Client.GetChannelAsync(steward.DiscordChannelID);
                 string files = artifactPaths.Count == 0 ? "No file deliverables were recorded."
                     : "Verified deliverables: " + string.Join(", ", artifactPaths.Select(x => $"`/project/{x.TrimStart('/').Replace('\\', '/')}`"));
-                await channel.SendMessageAsync($"[Directive complete] `{directive.DirectiveID}` completed by {directive.CompletedBy ?? "agent"}.\n{summary}\n{files}");
+                await KliveBotDiscord.SendTextAsync(channel, $"[Directive complete] `{directive.DirectiveID}` completed by {directive.CompletedBy ?? "agent"}.\n{summary}\n{files}");
 
                 foreach (string path in artifactPaths)
                 {

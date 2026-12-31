@@ -467,6 +467,37 @@ namespace Omnipotent.Services.KliveBot_Discord
             return parts;
         }
 
+        /// <summary>More messages than this in a row are harder to read than a file.</summary>
+        internal const int MostParts = 5;
+        private const string FullTextFile = "full text.txt";
+        private const string FullTextNote = "\n\n(It goes on in the attached file, which has all of it.)";
+
+        /// <summary>A text as the messages it takes: Discord refuses one that is too long, and all of it was lost then.
+        /// Beyond <see cref="MostParts"/> it is the beginning, with the whole text attached.</summary>
+        internal static List<DiscordMessageBuilder> InMessages(string text)
+        {
+            if (text.Length <= DiscordMessageLimit) return [new DiscordMessageBuilder().WithContent(text)];
+            var parts = SplitForDiscord(text);
+            if (parts.Count <= MostParts) return parts.Select(part => new DiscordMessageBuilder().WithContent(part)).ToList();
+            string beginning = SplitForDiscord(text, DiscordMessageLimit - FullTextNote.Length)[0];
+            return [new DiscordMessageBuilder().WithContent(beginning + FullTextNote).AddFile(FullTextFile, new MemoryStream(Encoding.UTF8.GetBytes(text)))];
+        }
+
+        /// <summary>Sends a text of any length and returns the first message of it. Throws when not all of it was sent.</summary>
+        public static async Task<DiscordMessage> SendTextAsync(DiscordChannel channel, string text) =>
+            await SendAllAsync(InMessages(text), channel.SendMessageAsync);
+
+        private static async Task<DiscordMessage> SendAllAsync(List<DiscordMessageBuilder> messages, Func<DiscordMessageBuilder, Task<DiscordMessage>> send)
+        {
+            DiscordMessage first = null;
+            foreach (var message in messages)
+            {
+                var sent = await send(message);
+                first ??= sent;
+            }
+            return first;
+        }
+
         /// <summary>Keeps the leading system prompt and the latest <paramref name="keepRecent"/>
         /// messages, starting on a user turn, so a chat's history stops growing.</summary>
         public static void TrimChatHistory(LLama.Common.ChatHistory history, int keepRecent)
@@ -531,7 +562,7 @@ namespace Omnipotent.Services.KliveBot_Discord
                 }
 
                 string prefix = OmniPaths.CheckIfOnServer() == false ? "(Not Production) " : "";
-                return await KlivesMember.SendMessageAsync(prefix + message);
+                return await SendAllAsync(InMessages(prefix + message), KlivesMember.SendMessageAsync);
             }
             catch (Exception ex)
             {
@@ -596,12 +627,33 @@ namespace Omnipotent.Services.KliveBot_Discord
             }
         }
 
+        private const int EmbedTitleLimit = 256, EmbedDescriptionLimit = 4096;
+
+        /// <summary>Discord refuses an embed whose title or text is too long, and an approval card that is refused leaves
+        /// an agent waiting for an answer nobody was asked for. What does not fit is attached.</summary>
+        private static void FillEmbed(DiscordMessageBuilder builder, DiscordEmbedBuilder embed, string title, string description)
+        {
+            title ??= "";
+            description ??= "";
+            if (title.Length > EmbedTitleLimit)
+            {
+                description = title + "\n\n" + description;
+                title = SplitForDiscord(title, EmbedTitleLimit - 1)[0] + "…";
+            }
+            if (description.Length > EmbedDescriptionLimit)
+            {
+                builder.AddFile(FullTextFile, new MemoryStream(Encoding.UTF8.GetBytes(description)));
+                description = SplitForDiscord(description, EmbedDescriptionLimit - FullTextNote.Length)[0] + FullTextNote;
+            }
+            embed.Title = title;
+            embed.Description = description;
+        }
+
         public static DiscordMessageBuilder MakeSimpleEmbed(string title, string description, DiscordColor color, string imagefilepath = "")
         {
             DiscordMessageBuilder builder = new DiscordMessageBuilder();
             DiscordEmbedBuilder discordEmbed = new DiscordEmbedBuilder();
-            discordEmbed.Title = (OmniPaths.CheckIfOnServer() == false ? "(Not Production) " : "") + title;
-            discordEmbed.Description = description;
+            FillEmbed(builder, discordEmbed, (OmniPaths.CheckIfOnServer() == false ? "(Not Production) " : "") + title, description);
             discordEmbed.Color = color;
             if (imagefilepath != "")
             {
@@ -616,8 +668,7 @@ namespace Omnipotent.Services.KliveBot_Discord
         {
             DiscordMessageBuilder builder = new DiscordMessageBuilder();
             DiscordEmbedBuilder discordEmbed = new DiscordEmbedBuilder();
-            discordEmbed.Title = title;
-            discordEmbed.Description = description;
+            FillEmbed(builder, discordEmbed, title, description);
             discordEmbed.Color = color;
             discordEmbed.WithThumbnail(imageLink);
             builder.AddEmbed(discordEmbed);
