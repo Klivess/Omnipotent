@@ -381,6 +381,151 @@ public sealed class StewardFileStoreTests : IDisposable
         Assert.Equal(120, Recorded().Count(path => path.EndsWith("/deep/a.txt")));
     }
 
+    /// <summary>A copy keeps the time of its source, so a file that takes the place of another may look older than what a look saw
+    /// a moment before. The record of the agent stays, and so does who made it.</summary>
+    [Fact]
+    public async Task AnOlderFileThatTakesThePlaceOfAnother_WhileALookIsUnderWay_KeepsItsRecord()
+    {
+        await store.WriteTextAsync(StewardID, "aa/template.md", "the template", klives);
+        File.SetLastWriteTimeUtc(Volume("aa", "template.md"), DateTime.UtcNow.AddDays(-3));
+        for (int i = 0; i < 1500; i++) Directory.CreateDirectory(Volume("zz", "d" + i));
+        store.Reconcile(StewardID);
+        int during = 0;
+        for (int round = 0; round < 12; round++)
+        {
+            await store.WriteTextAsync(StewardID, "aa/report.md", new string('r', 5000 + round), klives);
+            var look = store.LookBelowAsync(StewardID, "");
+            await Task.Delay(round * 2);
+            store.Delete(StewardID, "aa/report.md", recursive: false, klives);
+            store.Copy(StewardID, "aa/template.md", "aa/report.md", klives);
+            if (!look.IsCompleted) during++;
+            await look;
+            var record = store.Stat(StewardID, "aa/report.md", reconcile: false)!;
+            Assert.Equal(12, record.Size);
+            Assert.Equal(klives, record.ModifiedBy);
+            store.Delete(StewardID, "aa/report.md", recursive: false, klives);
+        }
+        Assert.True(during > 2, $"only {during} looks were still under way");
+        Assert.DoesNotContain(store.ListAudit(StewardID, 200), e => e.Path == "aa/report.md" && e.Actor.Type == StewardFileActorType.Unknown);
+    }
+
+    [Fact]
+    public async Task ANameInAnotherCase_IsTheSameFile_AlsoOutsideAscii()
+    {
+        await store.WriteTextAsync(StewardID, "work/Ämter/Übersicht.md", "1", klives);
+        var again = await store.WriteTextAsync(StewardID, "work/ämter/übersicht.md", "22", klives);
+        Assert.Equal("work/Ämter/Übersicht.md", again.Path);
+        Assert.Equal("Übersicht.md", Path.GetFileName(Assert.Single(Directory.GetFiles(Volume("work", "Ämter")))));
+        Assert.Equal("work/Ämter/Übersicht.md", Assert.Single(store.List(StewardID, new StewardFileListRequest { Directory = "work/ämter" }).Entries).Path);
+        Assert.Equal("work/Ämter/Übersicht.md", Assert.Single(store.List(StewardID, new StewardFileListRequest { Directory = "WORK/ÄMTER", Recursive = true }).Entries).Path);
+        Assert.Equal(2, store.Stat(StewardID, "WORK/ämter/ÜBERSICHT.md")!.Size);
+
+        store.SetMetadata(StewardID, "work/ämter/übersicht.md", true, "the overview", klives);
+        Assert.Equal("work/Ämter/übersicht 2.md", store.Copy(StewardID, "work/ÄMTER/ÜBERSICHT.md", "work/ämter/übersicht 2.md", klives).Path);
+        Assert.Equal("the overview", store.Stat(StewardID, "work/Ämter/übersicht 2.md")!.Description);
+        Assert.Equal("work/plan.md", store.Move(StewardID, "work/ämter/ÜBERSICHT 2.md", "work/plan.md", klives).Path);
+        Assert.True(store.Delete(StewardID, "work/ÄMTER/übersicht.md", recursive: false, klives));
+        Assert.Equal(["work", "work/plan.md", "work/Ämter"], Recorded().Where(path => path.StartsWith("work")).Order(StringComparer.Ordinal));
+    }
+
+    /// <summary>Before, writing under another case left two records of one file, and every listing with it failed from then on.</summary>
+    [Fact]
+    public async Task TwoRecordsOfOneFile_BecomeOneAtTheNextLook()
+    {
+        await store.WriteTextAsync(StewardID, "work/Übersicht.md", "1", klives);
+        store.SetMetadata(StewardID, "work/Übersicht.md", null, "the overview", klives);
+        using (var connection = new Microsoft.Data.Sqlite.SqliteConnection("Data Source=" + Directory.GetFiles(Path.Combine(root, "metadata"), "*.db").Single()))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = @"CREATE TEMP TABLE twice AS SELECT * FROM file_entries WHERE path='work/Übersicht.md';
+                UPDATE twice SET file_id='second', path='work/übersicht.md', description=NULL; INSERT INTO file_entries SELECT * FROM twice;";
+            command.ExecuteNonQuery();
+        }
+        Assert.Equal(2, Recorded().Count(path => path.EndsWith("bersicht.md")));
+        var listed = Assert.Single(store.List(StewardID, new StewardFileListRequest { Directory = "work" }).Entries);
+        Assert.Equal(("work/Übersicht.md", "the overview"), (listed.Path, listed.Description));
+        Assert.Single(Recorded(), path => path.EndsWith("bersicht.md"));
+        store.Reconcile(StewardID);
+    }
+
+    [Fact]
+    public async Task AKeptCopy_TakesNothingFromTheRecordOfAFileThatIsGone()
+    {
+        await store.WriteTextAsync(StewardID, "shared/a.txt", "first", klives);
+        await store.WriteTextAsync(StewardID, "shared/a (2).txt", "a draft", klives);
+        store.SetMetadata(StewardID, "shared/a (2).txt", true, "the signed contract", klives);
+        File.Delete(Volume("shared", "a (2).txt")); // by a command
+
+        var session = store.CreateUploadSession(StewardUploadPurpose.ExistingSteward, StewardID, klives);
+        await store.AppendUploadChunkAsync(session.SessionID, "shared/a.txt", 0, 3, "text/plain", new MemoryStream("new"u8.ToArray()), klives);
+        store.CommitUploadSession(session.SessionID, StewardID, klives, new StewardFileCommitOptions { ConflictPolicy = StewardFileConflictPolicy.KeepBoth });
+
+        var uploaded = store.Stat(StewardID, "shared/a (2).txt")!;
+        Assert.Equal((3L, false, (string?)null, StewardFileOrigin.UserUpload), (uploaded.Size, uploaded.Important, uploaded.Description, uploaded.Origin));
+    }
+
+    [Fact]
+    public async Task ReadingAnAgentsOwnOutput_WritesNoManifest()
+    {
+        Directory.CreateDirectory(Volume(".klive", "agent-runtime", "a1"));
+        File.WriteAllText(Volume(".klive", "agent-runtime", "a1", "out.txt"), "hello");
+        store.Reconcile(StewardID);
+        byte[] before = File.ReadAllBytes(Volume(".klive", "manifest.json"));
+        await store.WriteTextAsync(StewardID, "work/later.md", "x", klives);
+        Assert.Equal("hello", await store.ReadTextAsync(StewardID, ".klive/agent-runtime/a1/out.txt"));
+        Assert.NotNull(store.Stat(StewardID, ".klive/agent-runtime/a1/out.txt"));
+        Assert.Single(store.List(StewardID, new StewardFileListRequest { Directory = ".klive/agent-runtime/a1" }).Entries);
+        Assert.Equal(before, File.ReadAllBytes(Volume(".klive", "manifest.json")));
+        Assert.Contains("work/later.md", await store.ReadTextAsync(StewardID, ".klive/manifest.json"));
+    }
+
+    [Fact]
+    public async Task CopyingAFolder_InWhichFilesComeAndGo_CopiesWhatIsThere()
+    {
+        for (int i = 0; i < 40; i++) await store.WriteTextAsync(StewardID, $"work/job/d{i}/x.txt", "x", klives);
+        Directory.CreateDirectory(Volume("work", "job", "aaa"));
+        using var stop = new CancellationTokenSource();
+        var job = Task.Factory.StartNew(() =>
+        {
+            for (int i = 0; !stop.IsCancellationRequested; i++)
+            {
+                string part = Volume("work", "job", "aaa", $"part{i}.tmp");
+                File.WriteAllText(part, "x");
+                Thread.Sleep(20);
+                while (File.Exists(part)) try { File.Delete(part); } catch (IOException) { Thread.Sleep(1); }
+            }
+        }, TaskCreationOptions.LongRunning);
+        for (int i = 0; i < 4; i++)
+        {
+            store.Copy(StewardID, "work/job", $"outputs/copy{i}", klives);
+            Assert.Equal(40, Recorded().Count(path => path.StartsWith($"outputs/copy{i}/") && path.EndsWith("x.txt")));
+        }
+        stop.Cancel();
+        await job;
+    }
+
+    /// <summary>The files of a deleted folder go in the background, and those that are read-only, as in a git repository, too.</summary>
+    [Fact]
+    public async Task ADeletedFolder_IsGoneAtOnce_AndSoonFromTheDisk()
+    {
+        await store.WriteTextAsync(StewardID, "work/repo/objects/ab.txt", "x", klives);
+        File.SetAttributes(Volume("work", "repo", "objects", "ab.txt"), FileAttributes.ReadOnly);
+        Assert.True(store.Delete(StewardID, "work/repo", recursive: true, klives));
+        Assert.False(Directory.Exists(Volume("work", "repo")));
+        Assert.DoesNotContain(store.List(StewardID, new StewardFileListRequest { Recursive = true }).Entries, e => e.Path.StartsWith("work/"));
+        Assert.True(SpinWait.SpinUntil(() => Directory.GetFileSystemEntries(Volume(".klive", "trash")).Length == 0, TimeSpan.FromSeconds(20)));
+    }
+
+    [Fact]
+    public void NewFolders_AreRecordedOnce_WhateverTheirFolderSaysOfTheirTime()
+    {
+        for (int i = 0; i < 200; i++) Directory.CreateDirectory(Volume("work", "d" + i, "e", "f"));
+        Assert.Equal(600, store.Reconcile(StewardID).Created);
+        var again = store.Reconcile(StewardID);
+        Assert.Equal((0, 0, 0), (again.Created, again.Modified, again.Deleted));
+    }
+
     [Fact]
     public void WhenTheDiskIsTooSlow_AListingAnswersFromTheRecords_AndSaysSo()
     {
@@ -397,8 +542,8 @@ public sealed class StewardFileStoreTests : IDisposable
 
         // It goes on by itself; the next listing has what it found, and says how old that is.
         StewardFileListResult? after = null;
-        Assert.True(SpinWait.SpinUntil(() => (after = impatient.List(StewardID, new StewardFileListRequest { Recursive = true })).LookedThroughUtc != null, TimeSpan.FromSeconds(20)));
-        Assert.Contains(after!.Entries, e => e.Path == "work/d299" || after.Total >= 300);
+        Assert.True(SpinWait.SpinUntil(() => (after = impatient.List(StewardID, new StewardFileListRequest { Recursive = true, Limit = 500 })).LookedThroughUtc != null, TimeSpan.FromSeconds(20)));
+        Assert.Equal(300, after!.Entries.Count(e => e.Path.StartsWith("work/d")));
         Assert.Contains("after 10:00 UTC", StewardFileStore.NotLookedThrough(after.LookedThroughUtc));
 
         // A single folder is never answered from memory.

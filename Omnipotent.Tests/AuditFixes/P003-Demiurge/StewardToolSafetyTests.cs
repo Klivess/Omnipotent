@@ -70,17 +70,19 @@ namespace Omnipotent.Tests.AuditFixes.P003Demiurge
                 Assert.Contains("DIRECTIVE_DELIVERABLE_MISSING", missing.ResultText);
                 Assert.Contains("outputs/report.pdf", missing.ResultText);
 
+                // All of them made by commands: each is looked for on the disk, not only the first of the list.
+                File.WriteAllText(Path.Combine(outputs, "extra.csv"), "1,2");
                 File.WriteAllText(Path.Combine(outputs, "report.pdf"), "not a pdf");
                 Assert.Contains("DIRECTIVE_DELIVERABLE_MISSING", (await Complete("outputs/notes.md", "outputs/report.pdf")).ResultText);
                 File.WriteAllText(Path.Combine(outputs, "report.pdf"), "%PDF-1.7");
                 Assert.Contains("DIRECTIVE_DELIVERABLE_MISSING", (await Complete("outputs/report.pdf")).ResultText); // not passed
                 Assert.Equal(StewardDirectiveStatus.Acknowledged, directives.Get(stewardID, directive.DirectiveID)!.Status);
 
-                var done = await Complete("outputs/extra-missing.md", "outputs/notes.md", "outputs/report.pdf");
+                var done = await Complete("outputs/extra-missing.md", "outputs/notes.md", "outputs/report.pdf", "outputs/extra.csv");
                 Assert.True(done.Succeeded, done.ResultText);
                 var completed = directives.Get(stewardID, directive.DirectiveID)!;
                 Assert.Equal(StewardDirectiveStatus.Completed, completed.Status);
-                Assert.Equal(new[] { "outputs/notes.md", "outputs/report.pdf" }, completed.CompletionArtifactPaths.ToArray());
+                Assert.Equal(new[] { "outputs/notes.md", "outputs/report.pdf", "outputs/extra.csv" }, completed.CompletionArtifactPaths.ToArray());
             }
             finally
             {

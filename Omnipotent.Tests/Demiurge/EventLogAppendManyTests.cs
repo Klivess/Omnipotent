@@ -126,7 +126,8 @@ namespace Omnipotent.Tests.Demiurge
             Assert.Equal(Enumerable.Range(2, 20).Select(i => (long)i), stored.Select(e => e.Sequence));
             Assert.Equal(Enumerable.Range(1, 21).Select(i => (long)i), published);
             Assert.Equal(stored.Select(e => e.Text), new StewardEventLogStore(_ => { }) { NewestInMemoryEnabled = false }.ReadTail(id, 20).Select(e => e.Text));
-            Assert.InRange(writes, 0, 5); // twenty events, not twenty writes
+            Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref writes) > 0, TimeSpan.FromSeconds(10)), "the file was not watched");
+            Assert.InRange(writes, 1, 5); // twenty events, not twenty writes
             Assert.Equal(22, store.Append(Event(id, 22)).Sequence);
         }
 

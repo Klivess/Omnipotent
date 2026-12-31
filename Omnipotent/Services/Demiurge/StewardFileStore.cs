@@ -318,13 +318,13 @@ public sealed class StewardFileStore
 
             string root = EnsureStewardRoot(stewardID);
             EnsureNoReparsePoints(root, root);
-            CompareLocked(stewardID, uploads.Select(upload => RequestedPath(session, upload)));
+            var recorded = CompareLocked(stewardID, uploads.Select(upload => RequestedPath(session, upload)));
             var decisions = new List<(StewardFileUploadItem upload, string requested, string destination, StewardFileConflictPolicy policy, bool skipped)>();
             var claimed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var upload in uploads)
             {
                 string requested = RequestedPath(session, upload);
-                string destination = requested;
+                string destination = recorded[requested];
                 StewardFileConflictPolicy policy = PolicyFor(commitOptions, upload.Path, requested);
                 string physical = ResolvePhysicalPath(stewardID, destination, allowMissingLeaf: true);
                 bool exists = File.Exists(physical) || Directory.Exists(physical) || claimed.Contains(destination);
@@ -347,6 +347,8 @@ public sealed class StewardFileStore
                 if (!claimed.Add(destination)) throw new StewardFileConflictException(destination);
                 decisions.Add((upload, requested, destination, policy, false));
             }
+            // A name that was free on disk may still have the record of a file a command deleted.
+            CompareLocked(stewardID, decisions.Where(d => !d.skipped && d.policy == StewardFileConflictPolicy.KeepBoth).Select(d => d.destination));
 
             var applied = new List<(string destination, string staged, string? backup)>();
             // Hashed before the metadata transaction opens: it takes the write lock on the shared
@@ -617,7 +619,10 @@ public sealed class StewardFileStore
                 if (ScaffoldDirectories.All(path => LoadEntry(connection, stewardID, path)?.Kind == StewardFileKind.Directory
                         && Directory.Exists(Path.Combine(root, path)))
                     && File.Exists(Path.Combine(root, ".klive", "manifest.json")))
+                {
+                    if (!currentManifests.ContainsKey(stewardID)) ManifestChanged(stewardID); // the last changes before a restart
                     return;
+                }
             foreach (string path in ScaffoldDirectories)
                 CreateDirectoryCore(stewardID, path, StewardFileActor.System);
             WriteManifest(stewardID);
@@ -634,7 +639,9 @@ public sealed class StewardFileStore
         int limit = Math.Clamp(request.Limit, 1, 500);
         int offset = Math.Max(0, request.Offset);
         bool complete = true;
-        if (managed) EnsureManifest(stewardID);
+        // SQLite folds the case of ASCII letters only, the disk of all: any other folder goes by the name it is recorded under.
+        if (!managed && !directory.All(char.IsAscii)) directory = Compare(stewardID, directory);
+        if (managed) EnsureManifest(stewardID, directory);
         else if (request.Reconcile && !request.Recursive) Look(stewardID, directory, recursive: false);
         else if (request.Reconcile) complete = LookBelow(stewardID, directory, request.MaxWait);
         // Managed implementation metadata remains available by explicit path, but it is not
@@ -676,11 +683,11 @@ public sealed class StewardFileStore
         string normalized = NormalizeStewardPath(stewardID, path, allowManagedMetadata: true);
         if (IsManagedPath(normalized))
         {
-            EnsureManifest(stewardID);
+            EnsureManifest(stewardID, normalized);
             return LoadManagedMetadataEntries(stewardID, normalized, recursive: false, includeSelf: true).FirstOrDefault(x =>
                 string.Equals(x.Path, normalized, StringComparison.OrdinalIgnoreCase));
         }
-        if (reconcile) Compare(stewardID, [normalized]);
+        if (reconcile) normalized = Compare(stewardID, normalized);
         using var connection = OpenConnection();
         return LoadEntry(connection, stewardID, normalized);
     }
@@ -688,7 +695,7 @@ public sealed class StewardFileStore
     public FileStream OpenRead(string stewardID, string path)
     {
         string normalized = NormalizeStewardPath(stewardID, path, allowManagedMetadata: true);
-        if (IsManagedPath(normalized)) EnsureManifest(stewardID);
+        if (IsManagedPath(normalized)) EnsureManifest(stewardID, normalized);
         string physical = ResolvePhysicalPath(stewardID, normalized, allowManagedMetadata: true);
         if (!File.Exists(physical)) throw new FileNotFoundException("Steward file not found.", path);
         return new FileStream(physical, FileMode.Open, FileAccess.Read, FileShare.Read, 128 * 1024,
@@ -698,7 +705,7 @@ public sealed class StewardFileStore
     public string GetPhysicalFilePath(string stewardID, string path)
     {
         string normalized = NormalizeStewardPath(stewardID, path, allowManagedMetadata: true);
-        if (IsManagedPath(normalized)) EnsureManifest(stewardID);
+        if (IsManagedPath(normalized)) EnsureManifest(stewardID, normalized);
         string physical = ResolvePhysicalPath(stewardID, normalized, allowManagedMetadata: true);
         if (!File.Exists(physical)) throw new FileNotFoundException("Steward file not found.", path);
         return physical;
@@ -750,7 +757,7 @@ public sealed class StewardFileStore
         await gate.WaitAsync(ct);
         try
         {
-            CompareLocked(stewardID, [normalized]);
+            normalized = CompareLocked(stewardID, normalized);
             string physical = ResolvePhysicalPath(stewardID, normalized, allowMissingLeaf: true);
             Directory.CreateDirectory(Path.GetDirectoryName(physical)!);
             EnsureNoReparsePoints(EnsureStewardRoot(stewardID), Path.GetDirectoryName(physical)!);
@@ -802,7 +809,7 @@ public sealed class StewardFileStore
         gate.Wait();
         try
         {
-            CompareLocked(stewardID, [normalized]);
+            normalized = CompareLocked(stewardID, normalized);
             StewardFileEntry? result = null;
             string current = "";
             foreach (string segment in normalized.Split('/'))
@@ -831,7 +838,8 @@ public sealed class StewardFileStore
         gate.Wait();
         try
         {
-            CompareLocked(stewardID, [source, destination]);
+            var recorded = CompareLocked(stewardID, [source, destination]);
+            (source, destination) = (recorded[source], recorded[destination]);
             string sourcePhysical = ResolvePhysicalPath(stewardID, source);
             string destinationPhysical = ResolvePhysicalPath(stewardID, destination, allowMissingLeaf: true);
             if (!File.Exists(sourcePhysical) && !Directory.Exists(sourcePhysical)) throw new FileNotFoundException("Source does not exist.", source);
@@ -889,7 +897,8 @@ public sealed class StewardFileStore
         gate.Wait();
         try
         {
-            CompareLocked(stewardID, [source, destination]);
+            var recorded = CompareLocked(stewardID, [source, destination]);
+            (source, destination) = (recorded[source], recorded[destination]);
             string sourcePhysical = ResolvePhysicalPath(stewardID, source);
             string destinationPhysical = ResolvePhysicalPath(stewardID, destination, allowMissingLeaf: true);
             if (Directory.Exists(sourcePhysical) && destination.StartsWith(source + "/", StringComparison.OrdinalIgnoreCase))
@@ -922,7 +931,10 @@ public sealed class StewardFileStore
                 {
                     string suffix = sourceEntry.Path.Length == source.Length ? "" : sourceEntry.Path[source.Length..];
                     string copiedPath = destination + suffix;
-                    string copiedPhysical = ResolvePhysicalPath(stewardID, copiedPath);
+                    string copiedPhysical = PhysicalPath(EnsureStewardRoot(stewardID), copiedPath);
+                    // A program at work in the folder may have taken it away before it was copied.
+                    if (TryState(copiedPhysical, out DiskState? copied) && copied?.Kind != sourceEntry.Kind && sourceEntry.Path.Length > source.Length) continue;
+                    copiedPhysical = ResolvePhysicalPath(stewardID, copiedPath);
                     long size = sourceEntry.Kind == StewardFileKind.File ? new FileInfo(copiedPhysical).Length : 0;
                     string? sha = sourceEntry.Kind == StewardFileKind.File && sourceEntry.Sha256 != null
                         ? ComputeSha256(copiedPhysical) : null;
@@ -958,17 +970,18 @@ public sealed class StewardFileStore
     {
         string normalized = NormalizeStewardPath(stewardID, path);
         var gate = Gate("steward:" + stewardID);
+        bool isFile = true;
         gate.Wait();
         try
         {
-            CompareLocked(stewardID, [normalized]);
+            normalized = CompareLocked(stewardID, normalized);
             string physical = ResolvePhysicalPath(stewardID, normalized);
             bool existed = File.Exists(physical) || Directory.Exists(physical);
             if (!existed) return false;
-            bool isFile = File.Exists(physical);
+            isFile = File.Exists(physical);
             if (!isFile && !recursive && Directory.EnumerateFileSystemEntries(physical).Any())
                 throw new StewardFileException("Directory is not empty; set recursive=true to delete it.");
-            string tombstone = physical + "." + Guid.NewGuid().ToString("N") + ".deleting";
+            string tombstone = isFile ? physical + "." + Guid.NewGuid().ToString("N") + ".deleting" : Path.Combine(Trash(stewardID), Guid.NewGuid().ToString("N"));
             if (isFile) File.Move(physical, tombstone);
             else ChangeFolder(stewardID, () => Directory.Move(physical, tombstone));
             try
@@ -991,11 +1004,35 @@ public sealed class StewardFileStore
                 catch { }
                 throw;
             }
-            if (isFile) TryDeleteFile(tombstone); else ChangeFolder(stewardID, () => TryDeleteDirectory(tombstone));
+            if (isFile) TryDeleteFile(tombstone);
             RetouchParents(stewardID, [normalized], actor);
             ManifestChanged(stewardID);
-            return true;
         }
+        finally { gate.Release(); }
+        if (!isFile) _ = Task.Factory.StartNew(() => EmptyTrash(stewardID), CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        return true;
+    }
+
+    /// <summary>Where a deleted folder goes until all of it is gone. No look and no listing goes there, so nobody waits for
+    /// that: with the thousands of files of a package tree it takes minutes on the server's disk.</summary>
+    private string Trash(string stewardID)
+    {
+        string root = EnsureStewardRoot(stewardID), trash = Path.Combine(root, ".klive", "trash");
+        EnsureNoReparsePoints(root, trash);
+        Directory.CreateDirectory(trash);
+        return trash;
+    }
+
+    private void EmptyTrash(string stewardID)
+    {
+        var gate = Gate("trash:" + stewardID);
+        gate.Wait();
+        try
+        {
+            // Everything in it, so that what could not be deleted the last time goes now.
+            foreach (string folder in Directory.GetDirectories(Trash(stewardID))) TryDeleteDirectory(folder);
+        }
+        catch (Exception ex) { log($"Deleted folders of {stewardID} are still on the disk: {ex.Message}"); }
         finally { gate.Release(); }
     }
 
@@ -1006,7 +1043,7 @@ public sealed class StewardFileStore
         gate.Wait();
         try
         {
-            CompareLocked(stewardID, [normalized]);
+            normalized = CompareLocked(stewardID, normalized);
             using var connection = OpenConnection();
             using var transaction = connection.BeginTransaction();
             var existing = LoadEntry(connection, stewardID, normalized, transaction)
@@ -1034,7 +1071,7 @@ public sealed class StewardFileStore
     {
         ValidateStewardID(stewardID);
         var result = LookBelowAsync(stewardID, "").GetAwaiter().GetResult();
-        EnsureManifest(stewardID);
+        EnsureManifest(stewardID, ".klive/manifest.json");
         return result;
     }
 
@@ -1373,25 +1410,28 @@ public sealed class StewardFileStore
     /// <summary>A path whose record is not what is on disk: what was found there, and the record it was compared with.</summary>
     private readonly record struct Difference(string Path, DiskState? Found, StewardFileEntry? Known);
 
-    private void Compare(string stewardID, IEnumerable<string> paths)
+    private string Compare(string stewardID, string path)
     {
         var gate = Gate("steward:" + stewardID);
         gate.Wait();
-        try { CompareLocked(stewardID, paths); }
+        try { return CompareLocked(stewardID, path); }
         finally { gate.Release(); }
     }
 
+    private string CompareLocked(string stewardID, string path) => CompareLocked(stewardID, [path])[path];
+
     /// <summary>Brings the records of these paths, and of the folders they are in, in line with the disk. An operation needs
     /// no more than that: comparing the whole volume before each one cost a request to the disk for every file in it.
-    /// Under the Steward's gate.</summary>
-    private void CompareLocked(string stewardID, IEnumerable<string> paths)
+    /// Under the Steward's gate. Returns each path as it is recorded: the caller may have spelled it in another case.</summary>
+    private Dictionary<string, string> CompareLocked(string stewardID, IEnumerable<string> paths)
     {
         string root = EnsureStewardRoot(stewardID);
         EnsureNoReparsePoints(root, root);
         var differences = new List<Difference>();
         var asked = new Dictionary<string, (string Path, bool IsFolder)>(StringComparer.OrdinalIgnoreCase);
+        var recorded = new Dictionary<string, string>(StringComparer.Ordinal);
         using (var connection = OpenConnection())
-            foreach (string path in paths)
+            foreach (string path in paths.Distinct(StringComparer.Ordinal))
             {
                 string current = "";
                 string[] segments = path.Split('/');
@@ -1400,8 +1440,8 @@ public sealed class StewardFileStore
                     current = current.Length == 0 ? segments[i] : current + "/" + segments[i];
                     if (asked.TryGetValue(current, out var before))
                     {
-                        if (!before.IsFolder) break;
                         current = before.Path;
+                        if (!before.IsFolder) break;
                         continue;
                     }
                     string physical = PhysicalPath(root, current);
@@ -1409,6 +1449,7 @@ public sealed class StewardFileStore
                     var record = LoadEntry(connection, stewardID, current);
                     // Recorded under the name it has on disk, however the caller spelled it.
                     string? name = state == null ? null : record != null ? Path.GetFileName(record.Path) : NameOnDisk(physical);
+                    if (record == null && name != null) record = LoadEntry(connection, stewardID, ParentOf(current) is { Length: > 0 } folder ? folder + "/" + name : name);
                     if (state is not { } found || name == null)
                     {
                         differences.AddRange(LoadEntriesByPrefix(connection, stewardID, current).Select(gone => new Difference(gone.Path, null, gone)));
@@ -1423,11 +1464,14 @@ public sealed class StewardFileStore
                         differences.AddRange(LoadEntriesByPrefix(connection, stewardID, current)
                             .Where(below => below.Path.Length > current.Length).Select(gone => new Difference(gone.Path, null, gone)));
                     asked[current] = (named, isFolder);
-                    if (!isFolder) break;
                     current = named;
+                    if (!isFolder) break;
                 }
+                // What follows a part that is not there, or is no folder, stays as it was asked for.
+                recorded[path] = current.Length == path.Length ? current : current + path[current.Length..];
             }
         Apply(stewardID, differences);
+        return recorded;
     }
 
     /// <summary>
@@ -1442,7 +1486,7 @@ public sealed class StewardFileStore
         EnsureNoReparsePoints(root, root);
         if (folder.Length > 0)
         {
-            Compare(stewardID, [folder]);
+            folder = Compare(stewardID, folder);
             using var connection = OpenConnection();
             if (LoadEntry(connection, stewardID, folder) is not { Kind: StewardFileKind.Directory } recorded) return new StewardFileReconcileResult();
             folder = recorded.Path;
@@ -1476,7 +1520,17 @@ public sealed class StewardFileStore
         }
 
         // Read after the disk: what was recorded meanwhile and is missing above is asked itself before it counts as gone.
-        var records = LoadEntriesIn(stewardID, folder, recursive).ToDictionary(e => e.Path, StringComparer.OrdinalIgnoreCase);
+        // One file has two records when it was once written under a name that differs in the case of a letter SQLite does not fold.
+        var records = new Dictionary<string, StewardFileEntry>(StringComparer.OrdinalIgnoreCase);
+        var twice = new List<StewardFileEntry>();
+        var names = new Lazy<HashSet<string>>(() => onDisk.Select(e => e.Path).ToHashSet(StringComparer.Ordinal));
+        foreach (var record in LoadEntriesIn(stewardID, folder, recursive))
+        {
+            if (records.TryAdd(record.Path, record)) continue;
+            bool better = names.Value.Contains(record.Path);
+            twice.Add(better ? records[record.Path] : record);
+            if (better) records[record.Path] = record;
+        }
         var differences = new List<Difference>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var stirred = new HashSet<string>(StringComparer.OrdinalIgnoreCase); // the folders something came to or went from
@@ -1485,7 +1539,7 @@ public sealed class StewardFileStore
             seen.Add(path);
             if (!records.TryGetValue(path, out var record))
             {
-                differences.Add(new Difference(path, state, null));
+                differences.Add(new Difference(path, Own(path, state), null));
                 stirred.Add(ParentOf(path));
                 continue;
             }
@@ -1497,14 +1551,18 @@ public sealed class StewardFileStore
                 if (!TryStateInTurn(turn, PhysicalPath(root, path), out DiskState? itself) || itself is not { } answer || IsSame(record, answer)) continue;
                 found = answer;
             }
+            else found = Own(path, state);
             differences.Add(new Difference(record.Path, found, record));
         }
+        // The time of a folder that is new or has changed reaches that copy late as well: what is in it came just now.
+        DiskState Own(string path, DiskState state) => state.Kind == StewardFileKind.Directory && TryStateInTurn(turn, PhysicalPath(root, path), out DiskState? own)
+            && own is { Kind: StewardFileKind.Directory } now ? now : state;
         foreach (var record in records.Values.Where(r => !seen.Contains(r.Path)).OrderBy(r => r.Path.Length))
         {
             differences.Add(new Difference(record.Path, null, record));
             stirred.Add(ParentOf(record.Path));
         }
-        if (differences.Count == 0) return new StewardFileReconcileResult();
+        if (differences.Count == 0 && twice.Count == 0) return new StewardFileReconcileResult();
         var already = differences.Select(d => d.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (string parent in stirred)
             if (!already.Contains(parent) && records.TryGetValue(parent, out var record)
@@ -1513,30 +1571,31 @@ public sealed class StewardFileStore
 
         var gate = Gate("steward:" + stewardID);
         gate.Wait();
-        try { return Apply(stewardID, StillTrue(stewardID, root, differences, audited)); }
+        try { return Apply(stewardID, [.. twice.Select(second => new Difference(second.Path, null, second)), .. StillTrue(stewardID, root, differences, audited)]); }
         finally { gate.Release(); }
     }
 
     // The names a managed operation gives a file for as long as it holds the gate.
     private static readonly Regex OwnTemporaryName = new(@"\.[0-9a-f]{32}\.(tmp|replaced|uploading|deleting)(/|$)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
-    /// <summary>What was seen without the gate and still holds under it. An entry counts as gone only when the disk says
-    /// so now, and as new only when nobody took it away since.</summary>
+    /// <summary>What was seen without the gate and still holds under it. An entry counts as gone only when the disk says so
+    /// now. Where the Steward did something itself since the look began, the disk is asked again: a copy keeps the time of its
+    /// source, so a file that replaced another may look older than what was seen before.</summary>
     private List<Difference> StillTrue(string stewardID, string root, List<Difference> differences, long audited)
     {
-        var takenAway = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var touched = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         using (var connection = OpenConnection())
         using (var command = connection.CreateCommand())
         {
-            command.CommandText = "SELECT operation,path,previous_path FROM file_events WHERE steward_id=$steward AND event_id > $after AND operation IN ($delete,$move,$gone)";
+            command.CommandText = "SELECT path,previous_path FROM file_events WHERE steward_id=$steward AND event_id > $after";
             command.Parameters.AddWithValue("$steward", stewardID);
             command.Parameters.AddWithValue("$after", audited);
-            command.Parameters.AddWithValue("$delete", (int)StewardFileOperation.Delete);
-            command.Parameters.AddWithValue("$move", (int)StewardFileOperation.Move);
-            command.Parameters.AddWithValue("$gone", (int)StewardFileOperation.ReconcileDelete);
             using var reader = command.ExecuteReader();
             while (reader.Read())
-                takenAway.Add((StewardFileOperation)reader.GetInt32(0) == StewardFileOperation.Move ? NullableString(reader, 2) ?? reader.GetString(1) : reader.GetString(1));
+            {
+                touched.Add(reader.GetString(0));
+                if (NullableString(reader, 1) is { } previous) touched.Add(previous);
+            }
         }
         var gone = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var result = new List<Difference>(differences.Count);
@@ -1550,8 +1609,13 @@ public sealed class StewardFileStore
                     gone.Add(difference.Path);
                 }
             }
-            else if (difference.Known == null && (IsAtOrBelow(takenAway, difference.Path) || OwnTemporaryName.IsMatch(difference.Path))
-                && (!TryState(PhysicalPath(root, difference.Path), out DiskState? now) || now == null)) continue;
+            else if (IsAtOrBelow(touched, difference.Path) || difference.Known == null && OwnTemporaryName.IsMatch(difference.Path))
+            {
+                if (!TryState(PhysicalPath(root, difference.Path), out DiskState? now) || now is not { } state
+                    || difference.Known is { } known && IsSame(known, state)) continue;
+                result.Add(difference with { Found = state });
+                continue;
+            }
             result.Add(difference);
         }
         return result;
@@ -1693,22 +1757,23 @@ public sealed class StewardFileStore
     {
         string root = StewardRoot(stewardID);
         var turn = FolderTurn(stewardID);
+        long audited = LastAudit(stewardID);
         var watch = Stopwatch.StartNew();
         var differences = new List<Difference>();
         foreach (var entry in page.Where(e => e.Kind == StewardFileKind.File))
         {
             if (watch.Elapsed > options.PageWait) break;
-            if (TryStateInTurn(turn, PhysicalPath(root, entry.Path), out DiskState? state) && state is { Kind: StewardFileKind.File } now && !IsSame(entry, now))
-                differences.Add(new Difference(entry.Path, now, entry));
+            if (TryStateInTurn(turn, PhysicalPath(root, entry.Path), out DiskState? state) && (state == null || state is { Kind: StewardFileKind.File } now && !IsSame(entry, now)))
+                differences.Add(new Difference(entry.Path, state, entry));
         }
         if (differences.Count == 0) return page;
         var gate = Gate("steward:" + stewardID);
         gate.Wait();
-        try { Apply(stewardID, differences); }
+        try { Apply(stewardID, StillTrue(stewardID, root, differences, audited)); }
         finally { gate.Release(); }
         var changed = differences.Select(d => d.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
         using var connection = OpenConnection();
-        return page.Select(entry => changed.Contains(entry.Path) ? LoadEntry(connection, stewardID, entry.Path) ?? entry : entry).ToList();
+        return page.Select(entry => changed.Contains(entry.Path) ? LoadEntry(connection, stewardID, entry.Path) : entry).OfType<StewardFileEntry>().ToList();
     }
 
     /// <summary>The manifest mirrors the entries. It is written a while after they changed, once for all changes until
@@ -1724,8 +1789,11 @@ public sealed class StewardFileStore
         }, CancellationToken.None, TaskContinuationOptions.LongRunning, TaskScheduler.Default);
     }
 
-    private void EnsureManifest(string stewardID)
+    /// <summary>Brings the manifest up to date when this is it, or the folder it is in. Below that folder are the agents' saved
+    /// outputs as well, and reading one of those must not write several MB first.</summary>
+    private void EnsureManifest(string stewardID, string asked)
     {
+        if (!asked.Equals(".klive", StringComparison.OrdinalIgnoreCase) && !asked.Equals(".klive/manifest.json", StringComparison.OrdinalIgnoreCase)) return;
         if (!currentManifests.ContainsKey(stewardID) || !File.Exists(Path.Combine(StewardRoot(stewardID), ".klive", "manifest.json")))
             WriteManifest(stewardID);
     }
@@ -2266,9 +2334,15 @@ CREATE INDEX IF NOT EXISTS idx_upload_items_session ON upload_items(session_id,p
         foreach (var file in sourceInfo.EnumerateFiles())
         {
             if ((file.Attributes & FileAttributes.ReparsePoint) != 0) throw new StewardFileException("Cannot copy a symlink or junction.");
-            file.CopyTo(Path.Combine(destination, file.Name));
+            try { file.CopyTo(Path.Combine(destination, file.Name)); }
+            catch (FileNotFoundException) when (!File.Exists(file.FullName)) { } // a program at work in the folder took it away
         }
-        foreach (var directory in sourceInfo.EnumerateDirectories()) CopyDirectory(directory.FullName, Path.Combine(destination, directory.Name));
+        foreach (var directory in sourceInfo.EnumerateDirectories())
+        {
+            string to = Path.Combine(destination, directory.Name);
+            try { CopyDirectory(directory.FullName, to); }
+            catch (DirectoryNotFoundException) when (!Directory.Exists(directory.FullName)) { TryDeleteDirectory(to); }
+        }
     }
 
     private static long CalculateDirectorySize(string source)
@@ -2418,5 +2492,24 @@ CREATE INDEX IF NOT EXISTS idx_upload_items_session ON upload_items(session_id,p
     private static DateTime FileSystemTime(string physicalRoot, StewardFileKind kind) => kind == StewardFileKind.Directory
         ? Directory.GetLastWriteTimeUtc(physicalRoot) : File.GetLastWriteTimeUtc(physicalRoot);
     private static void TryDeleteFile(string path) { try { if (File.Exists(path)) File.Delete(path); } catch { } }
-    private static void TryDeleteDirectory(string path) { try { if (Directory.Exists(path)) Directory.Delete(path, true); } catch { } }
+    private static void TryDeleteDirectory(string path)
+    {
+        for (int attempt = 1; ; attempt++)
+            try
+            {
+                if (Directory.Exists(path)) Directory.Delete(path, true);
+                return;
+            }
+            catch (UnauthorizedAccessException) when (attempt == 1)
+            {
+                // Windows deletes no file that is read-only, as git makes its own.
+                try
+                {
+                    foreach (string file in Directory.EnumerateFiles(path, "*", new EnumerationOptions { RecurseSubdirectories = true, IgnoreInaccessible = true, AttributesToSkip = FileAttributes.ReparsePoint }))
+                        if ((File.GetAttributes(file) & FileAttributes.ReadOnly) != 0) File.SetAttributes(file, FileAttributes.Normal);
+                }
+                catch { }
+            }
+            catch { return; }
+    }
 }

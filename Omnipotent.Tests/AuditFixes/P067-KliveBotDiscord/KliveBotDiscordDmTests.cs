@@ -27,6 +27,32 @@ namespace Omnipotent.Tests.AuditFixes.P067_KliveBotDiscord
         }
 
         [Fact]
+        public void ACodeBlockThatIsCut_GoesOnAsOne_AndLinesKeepTheirIndentation()
+        {
+            string code = string.Join("\n", Enumerable.Range(0, 120).Select(i => new string(' ', 4 * (i % 4)) + $"line_{i} = call({i});"));
+            var parts = Bot.SplitForDiscord($"Here it is:\n```python\n{code}\n```\nThat is all.");
+            Assert.True(parts.Count > 1);
+            Assert.All(parts, p =>
+            {
+                Assert.InRange(p.Length, 1, Bot.DiscordMessageLimit);
+                Assert.Equal(0, p.Split("```").Length % 2 - 1); // every block that begins in a message ends in it
+            });
+            Assert.All(parts.Skip(1), p => Assert.StartsWith("```python\n", p));
+            var lines = parts.SelectMany(p => p.Split('\n')).Where(l => l.Contains("line_"));
+            Assert.Equal(code, string.Join("\n", lines));
+            Assert.EndsWith("That is all.", parts[^1]);
+        }
+
+        /// <summary>A message made by a builder notifies nobody unless it says so, and Klives missed what mentioned him.</summary>
+        [Fact]
+        public void WhoeverAMessageMentions_IsNotified()
+        {
+            string longer = string.Join("\n", Enumerable.Range(0, 200).Select(i => $"line {i} of a long agent report"));
+            foreach (string text in new[] { "<@1> look", "<@1> " + longer, "<@1> " + string.Join("\n", Enumerable.Repeat(longer, 10)) })
+                Assert.All(Bot.InMessages(text), m => Assert.Equal(DSharpPlus.Entities.Mentions.All, m.Mentions));
+        }
+
+        [Fact]
         public void ALongText_BecomesSeveralMessages_AndAVeryLongOneAFile()
         {
             Assert.Equal("  as it is ", Assert.Single(Bot.InMessages("  as it is ")).Content);

@@ -446,26 +446,42 @@ namespace Omnipotent.Services.KliveBot_Discord
             }
         }
 
-        /// <summary>Splits text into Discord-sized messages, preferring line then word breaks.
-        /// Never returns an empty list or an empty part, which Discord refuses.</summary>
+        /// <summary>Splits text into Discord-sized messages, preferring line then word breaks. A code block that is cut goes on
+        /// as one in the next message. Never returns an empty list or an empty part, which Discord refuses.</summary>
         public static List<string> SplitForDiscord(string text, int maxLength = DiscordMessageLimit)
         {
             var parts = new List<string>();
-            string remaining = (text ?? "").Trim();
-            while (remaining.Length > maxLength)
+            string remaining = (text ?? "").Trim(), block = null; // the line that opened the code block we are in
+            int room = remaining.Contains("```") ? maxLength - 2 * MostOfABlockLine : maxLength;
+            while (remaining.Length > room)
             {
-                int cut = remaining.LastIndexOf('\n', maxLength - 1);
-                if (cut < maxLength / 2) cut = remaining.LastIndexOf(' ', maxLength - 1);
-                if (cut < maxLength / 2) cut = maxLength;
+                int cut = remaining.LastIndexOf('\n', room - 1);
+                bool atLine = cut >= room / 2;
+                if (!atLine) cut = remaining.LastIndexOf(' ', room - 1);
+                if (cut < room / 2) cut = room;
                 if (char.IsHighSurrogate(remaining[cut - 1])) cut--;
                 string part = remaining.Substring(0, cut).TrimEnd();
-                if (part.Length > 0) parts.Add(part);
-                remaining = remaining.Substring(cut).TrimStart();
+                // The next message keeps how far its first line is indented.
+                remaining = atLine ? remaining.Substring(cut).TrimStart('\r', '\n') : remaining.Substring(cut).TrimStart();
+                Add(part);
             }
-            if (remaining.Length > 0) parts.Add(remaining);
+            if (remaining.Length > 0) Add(remaining);
+
+            void Add(string part)
+            {
+                if (part.Length == 0) return;
+                string opened = block;
+                foreach (string line in part.Split('\n').Select(l => l.Trim()).Where(l => l.StartsWith("```")))
+                    if (block != null) block = null;
+                    else if (line.IndexOf("```", 3, StringComparison.Ordinal) < 0) block = line.Length <= MostOfABlockLine ? line : "```";
+                parts.Add((opened == null ? "" : opened + "\n") + part + (block == null ? "" : "\n```"));
+            }
             if (parts.Count == 0) parts.Add("(no reply)");
             return parts;
         }
+
+        /// <summary>What is kept free for closing a code block and for opening it again, as "```csharp" does.</summary>
+        private const int MostOfABlockLine = 20;
 
         /// <summary>More messages than this in a row are harder to read than a file.</summary>
         internal const int MostParts = 5;
@@ -476,14 +492,17 @@ namespace Omnipotent.Services.KliveBot_Discord
         /// Beyond <see cref="MostParts"/> it is the beginning, with the whole text attached.</summary>
         internal static List<DiscordMessageBuilder> InMessages(string text)
         {
-            if (text.Length <= DiscordMessageLimit) return [new DiscordMessageBuilder().WithContent(text)];
+            // A builder notifies nobody it mentions unless told to; a plain text does.
+            static DiscordMessageBuilder Message(string content) => new DiscordMessageBuilder().WithContent(content).WithAllowedMentions(Mentions.All);
+            if (text.Length <= DiscordMessageLimit) return [Message(text)];
             var parts = SplitForDiscord(text);
-            if (parts.Count <= MostParts) return parts.Select(part => new DiscordMessageBuilder().WithContent(part)).ToList();
+            if (parts.Count <= MostParts) return parts.Select(Message).ToList();
             string beginning = SplitForDiscord(text, DiscordMessageLimit - FullTextNote.Length)[0];
-            return [new DiscordMessageBuilder().WithContent(beginning + FullTextNote).AddFile(FullTextFile, new MemoryStream(Encoding.UTF8.GetBytes(text)))];
+            return [Message(beginning + FullTextNote).AddFile(FullTextFile, new MemoryStream(Encoding.UTF8.GetBytes(text)))];
         }
 
-        /// <summary>Sends a text of any length and returns the first message of it. Throws when not all of it was sent.</summary>
+        /// <summary>Sends a text of any length and returns the first message of it. Throws when not all of it was sent. A part
+        /// after the first is tried twice: whoever is told that a text did not arrive sends all of it again.</summary>
         public static async Task<DiscordMessage> SendTextAsync(DiscordChannel channel, string text) =>
             await SendAllAsync(InMessages(text), channel.SendMessageAsync);
 
@@ -492,7 +511,13 @@ namespace Omnipotent.Services.KliveBot_Discord
             DiscordMessage first = null;
             foreach (var message in messages)
             {
-                var sent = await send(message);
+                DiscordMessage sent;
+                try { sent = await send(message); }
+                catch when (first != null)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(3));
+                    sent = await send(message);
+                }
                 first ??= sent;
             }
             return first;

@@ -260,12 +260,15 @@ ORDER BY best.score, best.id;";
         /// <summary>Up to this many events, an index that lacks the one on time gets it at the start of the service.</summary>
         internal const int FewEvents = 20_000;
         private int indexingTimes;
+        private long triedIndexingAt = -RetryIndexingMs;
+        private const long RetryIndexingMs = 3_600_000;
 
         /// <summary>Adds the index on time to an index of before it had one, in the background: that reads every event
         /// once. Until then a search with 'since' looks at the row of each match.</summary>
         private void IndexTimesInBackground()
         {
-            if (Interlocked.CompareExchange(ref indexingTimes, 1, 0) != 0) return;
+            if (Environment.TickCount64 - Volatile.Read(ref triedIndexingAt) < RetryIndexingMs || Interlocked.CompareExchange(ref indexingTimes, 1, 0) != 0) return;
+            Volatile.Write(ref triedIndexingAt, Environment.TickCount64);
             _ = Task.Factory.StartNew(() =>
             {
                 try
@@ -279,7 +282,7 @@ ORDER BY best.score, best.id;";
                         cmd.ExecuteNonQuery();
                     }
                 }
-                catch { } // the next search with 'since' tries again
+                catch { } // a search with 'since' tries again in an hour
                 finally { Volatile.Write(ref indexingTimes, 0); }
             }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
         }

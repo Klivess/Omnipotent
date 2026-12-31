@@ -614,13 +614,8 @@ namespace Omnipotent.Services.Demiurge
                     if (artifactPaths.Count > 0)
                     {
                         if (Files == null) return FailedResult("Shared file store is unavailable; supplied deliverables cannot be verified.");
-                        bool reconcile = true; // once for the list, not one walk of the volume per path
                         foreach (string path in artifactPaths)
-                        {
-                            var entry = Files.Stat(steward.StewardID, path, reconcile);
-                            reconcile = false;
-                            if (entry?.Kind == StewardFileKind.File) verifiedArtifacts.Add(path);
-                        }
+                            if (Files.Stat(steward.StewardID, path)?.Kind == StewardFileKind.File) verifiedArtifacts.Add(path);
                     }
                     if (directive.ExpectedArtifactPaths.Count > 0)
                     {
