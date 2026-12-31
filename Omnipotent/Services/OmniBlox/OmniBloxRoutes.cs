@@ -231,6 +231,26 @@ namespace Omnipotent.Services.OmniBlox
         private static string Required(JObject body, string name) =>
             body[name]?.Type == JTokenType.String && !string.IsNullOrWhiteSpace((string?)body[name]) ? ((string)body[name]!).Trim() : throw Bad($"'{name}' is required.");
 
+        /// <summary>
+        /// Reads one boolean field of a POST /omniblox/* body. An absent or null field keeps
+        /// <paramref name="fallback"/> - exactly what the old nullable-bool cast plus ?? fallback did.
+        /// A JSON boolean, or the string "true"/"false" (which that cast also accepted, through
+        /// bool.Parse), is read as that value. Any OTHER token - a number (1, 0, 1e309), an object,
+        /// an array, "" or "abc" - is rejected naming the field, via Bad(...): a RouteException(400)
+        /// that Guard's first catch arm answers as HTTP 400 {"error": ...}. Without this guard those
+        /// tokens reached Guard's last catch-all as a FormatException / InvalidCastException and
+        /// answered HTTP 500 echoing the raw .NET message ("String 'abc' was not recognized as a
+        /// valid Boolean.", "Cannot cast Newtonsoft.Json.Linq.JObject to System.Boolean").
+        /// </summary>
+        internal static bool Flag(JObject body, string field, bool fallback)
+        {
+            JToken? token = body[field];
+            if (token == null || token.Type == JTokenType.Null) return fallback;
+            if (token.Type == JTokenType.Boolean) return token.Value<bool>();
+            if (token.Type == JTokenType.String && bool.TryParse(token.ToString(), out bool parsed)) return parsed;
+            throw Bad("'" + field + "' must be true or false.");
+        }
+
         private GameDossier RequireGame(string id) => Ctx.Game(id) ?? throw NotFound("No game " + id);
 
         private static string WorldStamp(Build.GameWorkspace workspace) => CompiledWorlds.Stamp(workspace);
@@ -503,7 +523,8 @@ namespace Omnipotent.Services.OmniBlox
             string gate = ((string?)body["gate"])?.Trim().ToLowerInvariant() is { Length: > 0 } g ? g : Approvals.SignoffNeeded(Ctx, game) ? Approvals.BuildGate : Approvals.LaunchGate;
             if (gate is not (Approvals.BuildGate or Approvals.LaunchGate)) throw Bad("gate must be 'build' or 'launch'.");
             string note = Clip(Required(body, "note"), 2000);
-            try { Approvals.RequestChanges(Ctx, service.Orchestrator, id, gate, note, (bool?)body["backToBuild"] ?? false); }
+            bool backToBuild = Flag(body, "backToBuild", false);
+            try { Approvals.RequestChanges(Ctx, service.Orchestrator, id, gate, note, backToBuild); }
             catch (Exception ex) when (ex is InvalidOperationException or ArgumentException) { throw Bad(ex.Message); }
             await Respond(req, new { ok = true, gate });
         }
@@ -524,7 +545,7 @@ namespace Omnipotent.Services.OmniBlox
         {
             var body = Body(req);
             string id = Required(body, "gameId");
-            bool paused = (bool?)body["paused"] ?? true;
+            bool paused = Flag(body, "paused", true);
             RequireGame(id);
             if (!paused) Orchestrator.Resume(Ctx, id);
             else Ctx.Update(id, g => g.Paused = true);
@@ -655,8 +676,8 @@ namespace Omnipotent.Services.OmniBlox
             string id = Required(body, "gameId");
             var game = RequireGame(id);
             string build = (string?)body["build"] is { Length: > 0 } b ? b.Trim() : "latest";
-            bool fresh = (bool?)body["fresh"] ?? false;
-            if ((bool?)body["track"] ?? false)
+            bool fresh = Flag(body, "fresh", false);
+            if (Flag(body, "track", false))
             {
                 var (job, joined) = Ctx.Playtests.Start(id, build, fresh);
                 await Respond(req, new { ok = true, joined, job = JobView(job, game.DisplayTitle) });
