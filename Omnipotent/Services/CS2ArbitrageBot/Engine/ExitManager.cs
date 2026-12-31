@@ -65,6 +65,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         public const int MaxRelistChanges = 10;
         /// <summary>A relist that sat through this many expected sales without one gets a person's attention.</summary>
         public const double OverdueExpectedSales = 8;
+        /// <summary>After this many expected sales since CSFloat last showed the listing as live, ask it again.</summary>
+        public const double CheckLiveAfterExpectedSales = 1.5;
         public static readonly TimeSpan MinTimeBetweenChanges = TimeSpan.FromHours(6);
         /// <summary>
         /// After a re-price CSFloat refused, look again this much later. A refusal is usually the listing no longer
@@ -283,12 +285,14 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
                 return "paused";
             }
             AccrueExposure(p, now);
+            // The market keeps buying this item but not ours: often the listing itself (sold with its trade out of sight,
+            // taken down, hidden) rather than the price. Ask CSFloat early and again as the wait grows, because every
+            // unsold hour counts against how the bot values all its other purchases.
+            if (p.RelistTotalExposure - p.RelistConfirmedExposure >= CheckLiveAfterExpectedSales
+                && await SettleRelistAsync(p, now, ct) is string notLive) return notLive;
             if (p.RelistTotalExposure >= OverdueExpectedSales)
             {
-                // The market keeps buying this item but not ours: usually the listing itself (sold with its trade out of
-                // sight, taken down, hidden) rather than the price. Ask CSFloat first; only a listing it still shows as
-                // live needs a person.
-                if (await SettleRelistAsync(p, now, ct) is string settled) return settled;
+                // Only a listing CSFloat still shows as live needs a person.
                 await host.AlertAsync("relist-overdue:" + p.CSFloatListingID, "CS2 Arbitrage — relist overdue",
                     $"**{p.ItemMarketHashName}** has been listed {(now - p.ListedOnCSFloatAtUtc).TotalDays:F1} days (now ${p.CSFloatResalePriceCents / 100.0:F2}) " +
                     $"and should have sold ~{p.RelistTotalExposure:F0} times by now at the rates CSFloat shows. Check the listing is live and visible: https://csfloat.com/item/{p.CSFloatResaleListingID}");
@@ -395,12 +399,17 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             string listing = p.CSFloatResaleListingID;
             if (verdict is RelistVerdict.Unknown or RelistVerdict.StillListed)
             {
-                if (verdict == RelistVerdict.StillListed && wasInferredSale)
+                if (verdict == RelistVerdict.StillListed)
                 {
-                    // Back on the market (the buyer's purchase was cancelled and CSFloat relisted it): the clock resumes.
-                    p.ResaleSoldAtUtc = default;
-                    p.LastTradeState = "resale:listed";
-                    p.RelistExposureUpdatedUtc = now;
+                    if (wasInferredSale)
+                    {
+                        // Back on the market (the buyer's purchase was cancelled and CSFloat relisted it): the clock resumes.
+                        p.ResaleSoldAtUtc = default;
+                        p.LastTradeState = "resale:listed";
+                        p.RelistExposureUpdatedUtc = now;
+                    }
+                    p.RelistConfirmedExposure = p.RelistTotalExposure;
+                    p.RelistConfirmedLiveUtc = now;
                     await host.SaveAsync(p);
                 }
                 return null;
@@ -610,6 +619,18 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
                 p.RelistModelExposure += expectedSales;
                 p.RelistTotalExposure += expectedSales;
             }
+            p.RelistExposureUpdatedUtc = nowUtc;
+        }
+
+        /// <summary>
+        /// Takes back the unsold time counted since CSFloat last showed the listing as live. Nobody could have bought a
+        /// listing that was not up, so that time says nothing about the price.
+        /// </summary>
+        public static void DropUnconfirmedExposure(PurchasedListing p, DateTime nowUtc)
+        {
+            double assumed = Math.Max(0, p.RelistTotalExposure - p.RelistConfirmedExposure);
+            p.RelistTotalExposure -= assumed;
+            p.RelistModelExposure = Math.Max(0, p.RelistModelExposure - assumed);
             p.RelistExposureUpdatedUtc = nowUtc;
         }
 

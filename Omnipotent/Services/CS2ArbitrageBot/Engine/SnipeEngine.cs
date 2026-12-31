@@ -28,7 +28,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         /// Sweeps catch what the creation-ordered feed cannot: price cuts on existing listings (a common way to
         /// dump) and anything listed while the bot was down.
         /// </summary>
-        public TimeSpan SweepInterval { get; set; } = TimeSpan.FromMinutes(5);
+        public TimeSpan SweepInterval { get; set; } = TimeSpan.FromMinutes(1);
         public TimeSpan StructuralInterval { get; set; } = TimeSpan.FromMinutes(60);
         public int StructuralBookChecks { get; set; } = 120;
         public int StructuralTargetedLookups { get; set; } = 12;
@@ -147,6 +147,9 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         private readonly ISnipeHost host;
         private readonly Func<DateTime> utcNow;
         private readonly RecentIdSet seen = new(60_000);
+        private readonly ListingMemory memory = new();
+        /// <summary>What the bot asked of a deal when it last rejected one: when it changes, rejected listings are looked at again.</summary>
+        private (int Relist, int Steam, int Profit, bool Relists, bool SteamSales, double Slowness)? rejectedUnder;
         private readonly SemaphoreSlim buyLock = new(1, 1);
         /// <summary>Listings whose purchase CSFloat never answered: not bought again until settled from the trades.</summary>
         private readonly System.Collections.Concurrent.ConcurrentDictionary<string, UnansweredPurchase> unknownPurchases = new(StringComparer.Ordinal);
@@ -262,11 +265,18 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
                     await Task.Delay(TimeSpan.FromSeconds(20), ct);
                 }
 
-                TimeSpan interval = host.CSFloat.RateLimits.SuggestedInterval(CSFloatWrapper.ListingsBucket, settings.FeedReserve, settings.FeedMinInterval, TimeSpan.FromMinutes(5));
+                TimeSpan interval = host.CSFloat.RateLimits.SuggestedInterval(CSFloatWrapper.ListingsBucket, settings.FeedReserve + SweepsStillDue(settings), settings.FeedMinInterval, TimeSpan.FromMinutes(5));
                 lock (statusGate) status.CurrentFeedIntervalSeconds = interval.TotalSeconds;
                 TimeSpan remaining = interval - poll.Elapsed;
                 if (remaining > TimeSpan.Zero) await Task.Delay(remaining, ct);
             }
+        }
+
+        /// <summary>Searches to hold back from the feed for the sweeps left in CSFloat's current hour.</summary>
+        private int SweepsStillDue(EngineSettings settings)
+        {
+            var bucket = host.CSFloat.RateLimits.Get(CSFloatWrapper.ListingsBucket);
+            return bucket.Known ? SweepPlan.StillDue(bucket.ResetUtc, utcNow(), settings.SweepInterval) : 0;
         }
 
         /// <summary>One poll of the newest listings (plus cursor pages when listings arrive faster than one page).</summary>
@@ -397,11 +407,23 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             double fx = host.GbpPerUsd;
             double k = host.ConversionCoefficient;
             if (fx <= 0) return;
+            var bar = ((int)settings.Evaluation.MinimumRelistRoiPercent, (int)settings.Evaluation.MinimumSteamRoiPercent, settings.Evaluation.MinimumProfitPence,
+                settings.Evaluation.AllowRelistExit, settings.Evaluation.AllowSteamExit, Math.Round(host.ExitCalibration.RelistTimeMultiplier, 1));
+            if (rejectedUnder != bar)
+            {
+                rejectedUnder = bar;
+                memory.ForgetRejections();
+            }
             var needBook = new List<(CSFloatListing Listing, double Upper)>();
 
             foreach (var listing in listings)
             {
                 if (host.Analytics.HasPurchased(listing.Id)) continue;
+                if (memory.RejectedRecently(listing.Id, listing.PriceCents, utcNow()))
+                {
+                    cycle.AlreadyRejected++;
+                    continue;
+                }
                 var cached = host.SteamMarket.TryGetCached(listing.MarketHashName);
                 bool fresh = cached != null && cached.Age(utcNow()) <= settings.BookFreshness;
                 if (fresh)
@@ -475,7 +497,9 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             var settings = host.Settings;
             var evaluation = OpportunityEvaluator.Evaluate(listing, book, host.ConversionCoefficient, host.GbpPerUsd, settings.Evaluation, utcNow(), source);
             evaluation.SteamPrefilterUpperRoi = prefilterUpper;
-            host.Analytics.RecordEvaluation(evaluation, settings.Evaluation);
+            // A listing that stays up is valued on every sweep but counted once per price (again if it starts to qualify).
+            if (memory.FirstTime(listing.Id, listing.PriceCents, evaluation.ShouldBuy ? "qualified" : "valued", utcNow()))
+                host.Analytics.RecordEvaluation(evaluation, settings.Evaluation);
             cycle.Evaluated++;
             Interlocked.Increment(ref evaluated);
             if (evaluation.BestRoi > cycle.BestRoi || cycle.BestItem == null)
@@ -520,9 +544,12 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
             // evidence: does the item actually sell on CSFloat and how fast, what buyers really pay, how
             // volatile it is over the hold, the market's drift, and the bot's own track record.
             evaluation = await ConfirmWithExitModelAsync(listing, evaluation, book, ct);
-            host.Analytics.RecordModelVerdict(evaluation);
+            if (memory.FirstTime(listing.Id, listing.PriceCents, evaluation.ShouldBuy ? "confirmed" : "checked", utcNow()))
+                host.Analytics.RecordModelVerdict(evaluation);
             if (!evaluation.ShouldBuy)
             {
+                // A verdict reached without some of the evidence is not final: the next sweep may have it.
+                if (evaluation.ExitModelChecked && evaluation.MissingSignals is not { Count: > 0 }) memory.Rejected(listing.Id, listing.PriceCents, utcNow());
                 // The host records the skip (once per listing): logging it here as well doubled every line.
                 await host.OnOpportunityNotBoughtAsync(listing, evaluation, evaluation.Reason);
                 return false;
@@ -537,7 +564,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
                 string? blocker = await PurchaseBlockerAsync(listing, evaluation, settings, ct) ?? SavePending(pending);
                 if (blocker != null)
                 {
-                    host.Analytics.RecordBlocked(blocker);
+                    if (memory.FirstTime(listing.Id, listing.PriceCents, "blocked:" + Scanalytics.ScanAggregate.BlockReasonKey(blocker), utcNow()))
+                        host.Analytics.RecordBlocked(blocker);
                     await host.OnOpportunityNotBoughtAsync(listing, evaluation, blocker);
                     return false;
                 }
@@ -974,9 +1002,9 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
                     {
                         if (utcNow() >= nextSweepUtc && host.CSFloat.RateLimits.CanSpend(CSFloatWrapper.ListingsBucket, settings.FeedReserve / 2 + 2))
                         {
-                            string sort = (sweepRotation++ % 2 == 0) ? "highest_discount" : "best_deal";
-                            await RunSweepAsync(sort, ct);
                             nextSweepUtc = utcNow() + settings.SweepInterval;
+                            var lenses = SweepPlan.Lenses(settings.Evaluation.MinimumPriceCents, FeedMaxPriceCents(host.BalanceCents, settings), settings.Evaluation.MinimumRelistReferenceQuantity);
+                            await RunSweepAsync(lenses[sweepRotation++ % lenses.Count], ct);
                         }
                         if (utcNow() >= nextStructuralRunUtc)
                         {
@@ -993,25 +1021,27 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
                         NoteError("sweep/structural failed: " + ex.Message);
                     }
                 }
-                try { await scanNowSignal.WaitAsync(TimeSpan.FromSeconds(30), ct); }
+                TimeSpan untilSweep = nextSweepUtc - utcNow();
+                TimeSpan pause = untilSweep > TimeSpan.FromSeconds(5) && untilSweep < TimeSpan.FromSeconds(30) ? untilSweep : TimeSpan.FromSeconds(30);
+                try { await scanNowSignal.WaitAsync(pause, ct); }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
             }
         }
 
         /// <summary>One page of a non-chronological sort — catches underpriced listings the feed missed.</summary>
-        public async Task RunSweepAsync(string sortBy, CancellationToken ct)
+        public async Task RunSweepAsync(SweepLens lens, CancellationToken ct)
         {
             var settings = host.Settings;
-            var cycle = new ScanCycleSummary { StartedUtc = utcNow(), Strategy = "sweep:" + sortBy };
+            var cycle = new ScanCycleSummary { StartedUtc = utcNow(), Strategy = "sweep:" + lens.Name };
             var clock = Stopwatch.StartNew();
             var page = await host.CSFloat.SearchListingsAsync(new CSFloatWrapper.ListingQuery
             {
-                SortBy = sortBy,
+                SortBy = lens.SortBy,
                 Limit = FeedPageSize,
-                MinPriceCents = settings.Evaluation.MinimumPriceCents,
-                MaxPriceCents = FeedMaxPriceCents(host.BalanceCents, settings),
+                MinPriceCents = lens.MinPriceCents,
+                MaxPriceCents = lens.MaxPriceCents,
                 Categories = settings.Categories,
-                MinReferenceQuantity = sortBy == "highest_discount" ? settings.Evaluation.MinimumRelistReferenceQuantity : null,
+                MinReferenceQuantity = lens.MinReferenceQuantity,
             }, ct);
             cycle.ListingsReturned = page.Listings.Count;
             // Sweeps revisit old listings on purpose: conditions (Steam prices, conversion) change.

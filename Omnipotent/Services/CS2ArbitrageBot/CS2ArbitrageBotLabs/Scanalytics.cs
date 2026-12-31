@@ -302,6 +302,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.CS2ArbitrageBotLabs
         // /cs2arbitragebot/balanceHistory take p50 1.0 s, p95 19.2 s on the server (30 days to 2026-11-13).
         private List<CSFloatAndSteamBalance>? balanceRecords;
         private readonly SemaphoreSlim balanceLoad = new(1, 1);
+        private static string BalanceCopyPath => Path.Combine(OmniPaths.GetPath(OmniPaths.GlobalPaths.CS2ArbitrageBotLabsDirectory), "balance-history.snapshot.json");
 
         public async Task<List<CSFloatAndSteamBalance>> GetAllLogsOfCSFloatAndSteamBalance()
         {
@@ -313,14 +314,54 @@ namespace Omnipotent.Services.CS2ArbitrageBot.CS2ArbitrageBotLabs
                 cached = Volatile.Read(ref balanceRecords);
                 if (cached == null)
                 {
-                    var loaded = await JsonFiles<CSFloatAndSteamBalance>(OmniPaths.GetPath(OmniPaths.GlobalPaths.CS2ArbitrageBotDailyAccountInfoDirectory),
-                        (path, ex) => _ = parent.ServiceLogError(ex, $"Couldn't read the balance record {Path.GetFileName(path)}; the balance history leaves that day out.", false));
-                    cached = loaded.OrderBy(b => b.DateTimeOfBalanceRecord).ToList();
+                    // One file with every day in it answers at once; the daily files (139 of them took up to 98 s after a
+                    // start, on a busy disk) are then read in the background and replace it.
+                    cached = await ReadBalanceCopyAsync(BalanceCopyPath);
+                    if (cached != null) _ = Task.Run(RereadBalanceFilesAsync);
+                    else cached = await LoadBalanceFilesAsync();
                     Volatile.Write(ref balanceRecords, cached);
                 }
             }
             finally { balanceLoad.Release(); }
             lock (historyLock) return new List<CSFloatAndSteamBalance>(cached);
+        }
+
+        /// <summary>Every daily balance file, oldest first; also refreshes the one-file copy. Call holding <see cref="balanceLoad"/>.</summary>
+        private async Task<List<CSFloatAndSteamBalance>> LoadBalanceFilesAsync()
+        {
+            var loaded = await JsonFiles<CSFloatAndSteamBalance>(OmniPaths.GetPath(OmniPaths.GlobalPaths.CS2ArbitrageBotDailyAccountInfoDirectory),
+                (path, ex) => _ = parent.ServiceLogError(ex, $"Couldn't read the balance record {Path.GetFileName(path)}; the balance history leaves that day out.", false));
+            var records = loaded.OrderBy(b => b.DateTimeOfBalanceRecord).ToList();
+            await SaveBalanceCopyAsync(records);
+            return records;
+        }
+
+        private async Task RereadBalanceFilesAsync()
+        {
+            await balanceLoad.WaitAsync();
+            try { Volatile.Write(ref balanceRecords, await LoadBalanceFilesAsync()); }
+            catch (Exception ex) { await parent.ServiceLogError(ex, "Couldn't re-read the daily balance files; the saved copy stays in use.", false); }
+            finally { balanceLoad.Release(); }
+        }
+
+        /// <summary>The one-file copy, or null when there is none or it can't be read (the daily files are the record).</summary>
+        internal static async Task<List<CSFloatAndSteamBalance>?> ReadBalanceCopyAsync(string path)
+        {
+            try
+            {
+                if (!File.Exists(path)) return null;
+                var saved = JsonConvert.DeserializeObject<List<CSFloatAndSteamBalance>>(await File.ReadAllTextAsync(path));
+                return saved is { Count: > 0 } && saved.All(b => b != null) ? saved.OrderBy(b => b.DateTimeOfBalanceRecord).ToList() : null;
+            }
+            catch { return null; }
+        }
+
+        private async Task SaveBalanceCopyAsync(List<CSFloatAndSteamBalance> records)
+        {
+            string json;
+            lock (historyLock) json = JsonConvert.SerializeObject(records);
+            try { await parent.GetDataHandler().WriteToFile(BalanceCopyPath, json); }
+            catch (Exception ex) { await parent.ServiceLogError(ex, "Couldn't save the balance history copy; the next start reads the daily files.", false); }
         }
 
         /// <summary>Adds a record to the kept list: one file per day, so a second record that day replaces the first.</summary>
@@ -371,7 +412,11 @@ namespace Omnipotent.Services.CS2ArbitrageBot.CS2ArbitrageBotLabs
             {
                 await parent.GetDataHandler().WriteToFile(Path.Combine(path, filename), JsonConvert.SerializeObject(info, Formatting.Indented));
                 var kept = Volatile.Read(ref balanceRecords);
-                if (kept != null) lock (historyLock) MergeBalanceRecord(kept, info);
+                if (kept != null)
+                {
+                    lock (historyLock) MergeBalanceRecord(kept, info);
+                    await SaveBalanceCopyAsync(kept);
+                }
             }
             finally { balanceLoad.Release(); }
             await parent.ServiceLog($"Recorded account info: £{info.CSFloatUsableBalanceInPounds:F2} CSFloat, £{info.SteamUsableBalanceInPounds:F2} Steam{(info.SteamBalanceCarriedForward ? " (carried forward)" : "")}.");
@@ -612,6 +657,12 @@ namespace Omnipotent.Services.CS2ArbitrageBot.CS2ArbitrageBotLabs
             /// <summary>The same, accumulated over the whole relist and never reduced (the track record calibrates on it).</summary>
             public double RelistTotalExposure;
             public DateTime RelistExposureUpdatedUtc;
+            /// <summary>
+            /// How much of <see cref="RelistTotalExposure"/> the listing had when CSFloat last showed it as live, and when
+            /// that was. Unsold time after it is only assumed: a listing found gone goes back to this figure.
+            /// </summary>
+            public double RelistConfirmedExposure;
+            public DateTime RelistConfirmedLiveUtc;
             /// <summary>Expected days to sell (base model) of the current listing price; exposure accrues against it.</summary>
             public double RelistBaseDaysToSell;
             public int RelistRepriceCount;
@@ -703,6 +754,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.CS2ArbitrageBotLabs
             public int Evaluated { get; set; }
             public int SteamLookups { get; set; }
             public int Prefiltered { get; set; }
+            /// <summary>Skipped because the exit model already rejected the listing at this price.</summary>
+            public int AlreadyRejected { get; set; }
             public int Opportunities { get; set; }
             public int Purchased { get; set; }
             public int Errors { get; set; }

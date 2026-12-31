@@ -244,7 +244,7 @@ public class CS2LiveTests
 
         await engine.RunStructuralScanAsync(CancellationToken.None);
         output.WriteLine($"Structural: {engine.GetStatus().LastStructuralSummary}");
-        await engine.RunSweepAsync("highest_discount", CancellationToken.None);
+        await engine.RunSweepAsync(SweepPlan.Lenses(200, null, 40)[0], CancellationToken.None);
         output.WriteLine($"Setup phases took {clock.Elapsed.TotalSeconds:F0}s; feed phase runs {seconds}s.");
         var feedClock = Stopwatch.StartNew();
         while (feedClock.Elapsed < TimeSpan.FromSeconds(seconds))
