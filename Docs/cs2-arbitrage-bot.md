@@ -19,8 +19,8 @@ Verified against the live sites on 2026-10-04:
 ## How it works now
 
 ```
-CSFloat feed (most_recent, ~every 19 s) ─┐
-CSFloat sweeps (highest_discount / best_deal, every 5 min; catches price cuts on old listings) ─┤
+CSFloat feed (most_recent, ~every 30 s) ─┐
+CSFloat sweeps (every minute, a different part of the market each time; catches price cuts on old listings) ─┤
 Structural scan (all ~28k items, hourly) ─┤
                                         ▼
             prefilter (bulk Steam prices, cached books; no network)
@@ -112,7 +112,7 @@ So the forecaster:
 
 - **Market panel.** Every 90 minutes the engine samples 4 random items, never deal candidates (those are biased towards falling prices). Each sample feeds the category drift with its last 30 days, and feeds the forecast calibration with how far a forecast made from its history 9 days ago landed (`market-drift-model.json`). The RMS of those errors scales every σ.
 - **Track record (`ExitCalibration`).** These come from the bot's own positions, each shrunk towards "the model was right" with a 3-observation prior:
-  - realised ÷ predicted relist time (unsold relists count as censored observations),
+  - realised ÷ predicted relist time. Unsold relists count as censored observations, each relist counts for at most 4 expected sales, and one CSFloat had taken down at a time nobody saw is left out (`RelistsIgnored`),
   - the bias of purchase-time forecasts against what the sale saw,
   - realised ÷ expected cash.
 
@@ -239,10 +239,15 @@ The KM page (`/schemery/cs2arbitragebot`, rebuilt Nov 2026 as its own console, `
   - Notable evaluations go to `NotableEvaluations/yyyy-MM-dd.jsonl`, kept for 30 days.
   - The old `ScannedComparisons/` and `ScanResults/` folders are no longer read; their file count is shown on `/status`, and they can be archived.
 - **Purchases you still act on manually:**
-  - Accepting the seller's Steam trade offer (Discord tells you).
+  - Accepting the seller's Steam trade offer, only if it was not accepted by itself: Discord tells you when one has waited 10 minutes.
   - Confirming Steam market listings in the mobile app.
-  - Sending the trade when a relisted item sells on CSFloat.
+  - Sending the trade when a relisted item sells on CSFloat (Discord says so at once, and again 45 minutes before CSFloat's 2-hour deadline).
   - Converting the Steam wallet back via the plan.
+- **Sweeps rotate** through six views (`SweepPlan`): the biggest discounts, the same for items with 300+ recent sales, three price bands, and CSFloat's best deals. The feed holds back listing searches for the sweeps still due in CSFloat's hour.
+- **A rejected listing is remembered** (`ListingMemory`) for 2 hours at the same price, so it is not checked again on every sweep. A price cut, or a change to what the bot asks for, brings it back at once. The funnel counts a listing once per price per day.
+- **"What holds buying back"** (`BuyingDiagnosis`, `buying` on `/status`, shown at the top of the page) gives the reasons in plain words. Discord says so at most once a week, when buying is off and deals went by, or when nothing was bought for 7 days with money to spend.
+- **A relist is checked with CSFloat** after every 1.5 expected sales without one. If it turns out not to be up, the unsold time since it was last seen live is taken back.
+- **A failed start is retried** after 1, 2, 5, 10 and then every 15 minutes; Discord hears about it from the fourth failure and again when the bot runs.
 - **Pre-rewrite positions** whose sale date passed more than 30 days ago, and positions that failed to sell 5 times, are not auto-sold; Discord asks for a manual look. Only a refusal or a missing unit counts as a failure: a CSFloat or Steam outage (server error, no answer) is retried every 6 hours without counting, and Discord says so once after 3 days.
 - **Going back to a build from before December 2026** (up to `61031d9`). Newer builds keep the Steam login sealed in `SteamAuthState.json` and delete `SteamRefreshToken.txt`; an older build cannot read the sealed login and starts logged out.
   - Before the first start of a newer build, copy both files from `SavedData/CS2ArbitrageBot/` somewhere safe.

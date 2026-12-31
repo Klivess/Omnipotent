@@ -55,6 +55,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot
         private readonly TaskCompletionSource initialised = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly Stopwatch startupClock = new();
         private volatile string startupState = "starting";
+        /// <summary>Why the last start-up attempt failed, while the bot is trying again.</summary>
+        private volatile string? startupFailure;
         private DateTime balanceFetchedUtc = DateTime.MinValue;
         private readonly SemaphoreSlim balanceLock = new(1, 1);
         /// <summary>Until when each in-memory cooldown runs; expired ones are dropped by the housekeeping loop.</summary>
@@ -131,17 +133,21 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             startupClock.Start();
             // Routes first: they used to wait behind a synchronous load of every listing ever evaluated.
             _ = CreateRoutesAsync();
+            var stopping = cancellationToken.Token;
             try
             {
-                await InitialiseAsync();
+                int failures = await StartupRetry.RunAsync(InitialiseAsync, StartupFailedAsync, Task.Delay, stopping);
+                startupFailure = null;
                 initialised.TrySetResult();
+                if (failures >= StartupRetry.AlertFromFailures)
+                    await SendEmbedAsync("CS2 Arbitrage — running again", $"The bot started after {failures} failed attempts. Nothing is needed from you.", DiscordColor.Green, null);
             }
+            catch (OperationCanceledException) when (stopping.IsCancellationRequested) { return; }
             catch (Exception ex)
             {
+                // Only the retry itself can fail here (this method is async void, so nothing may escape it).
                 startupState = "failed to start: " + ex.Message;
-                initialised.TrySetException(ex);
-                await ServiceLogError(ex, "CS2ArbitrageBot failed to initialise; it is idle until restarted.");
-                await AlertKlivesAsync("init-failed", "CS2 Arbitrage — failed to start", ex.Message, TimeSpan.FromHours(6));
+                await ServiceLogError(ex, "CS2ArbitrageBot stopped trying to start.");
                 return;
             }
 
@@ -181,6 +187,22 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             StartupStep(null);
             await ServiceLog($"CS2ArbitrageBot running {startupClock.ElapsedMilliseconds} ms after start (k = {CurrentConversionCoefficient:F3}); " +
                              $"steps: {string.Join(", ", StartupStepsSnapshot().Select(s => $"{s.Step} {s.Ms / 1000.0:0.0} s"))}.");
+        }
+
+        private async Task StartupFailedAsync(int failures, Exception ex, TimeSpan retryIn)
+        {
+            lock (startupSteps)
+            {
+                // The next attempt times its own steps.
+                startupSteps.Clear();
+                startupStepName = null;
+            }
+            startupFailure = ex.Message;
+            startupState = $"failed to start ({ex.Message}); trying again in {retryIn.TotalMinutes:0} min";
+            await ServiceLogError(ex, $"CS2ArbitrageBot failed to start (attempt {failures}); trying again in {retryIn.TotalMinutes:0} min.", false);
+            if (failures >= StartupRetry.AlertFromFailures)
+                await AlertKlivesAsync("init-failed", "CS2 Arbitrage — can't start",
+                    $"{failures} attempts have failed: {ex.Message}\nThe bot keeps trying every {retryIn.TotalMinutes:0} minutes. Until it starts, no trade is followed and nothing is bought or sold.", TimeSpan.FromHours(12));
         }
 
         /// <summary>Closes the step in progress (timing it) and opens the next; null just closes.</summary>
@@ -864,6 +886,45 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                 await scanalytics.UpdatePurchasedListing(purchase);
                 if (transition != TradeTransition.None) await NotifyTradeTransitionAsync(purchase, transition);
             }
+            foreach (var purchase in purchases)
+            {
+                newestByContract.TryGetValue(purchase.CurrentStrategicStage == StrategicStages.WaitingForCSFloatResale ? purchase.CSFloatResaleListingID ?? "" : purchase.CSFloatListingID, out var trade);
+                if (WaitingTradeReminder(purchase, trade, DateTime.UtcNow) is not { } reminder) continue;
+                if (!alertLedger.TryTake(reminder.Key, TimeSpan.FromDays(31), DateTime.UtcNow, reminder.Title)) continue;
+                await alertLedger.SaveIfChangedAsync((path, json) => GetDataHandler().WriteToFile(path, json), DateTime.UtcNow);
+                await SendEmbedAsync(reminder.Title, reminder.Message, DiscordColor.Orange, purchase.comparison?.CSFloatListing.ImageURL);
+            }
+        }
+
+        /// <summary>How long an incoming trade offer may wait before Klives is asked to accept it by hand.</summary>
+        internal static readonly TimeSpan AcceptOfferReminderAfter = TimeSpan.FromMinutes(10);
+        /// <summary>How long before CSFloat's deadline a sold item that has not been sent is brought up again.</summary>
+        internal static readonly TimeSpan SendTradeReminderBefore = TimeSpan.FromMinutes(45);
+
+        /// <summary>
+        /// The message for a trade that is waiting for a person, or null: an incoming offer nobody accepted, or a sold
+        /// item whose trade offer has not been sent with CSFloat's deadline near. Pure; the caller sends each key once.
+        /// </summary>
+        internal static (string Key, string Title, string Message)? WaitingTradeReminder(PurchasedListing p, JObject? trade, DateTime nowUtc)
+        {
+            string name = p.ItemMarketHashName;
+            if (p.CurrentStrategicStage == StrategicStages.WaitingForCSFloatTradeToBeAccepted && p.TimeOfSellerToSendTradeOffer != default)
+            {
+                var waited = nowUtc - p.TimeOfSellerToSendTradeOffer.ToUniversalTime();
+                if (waited < AcceptOfferReminderAfter) return null;
+                return ("accept-offer:" + p.CSFloatListingID, "CS2 trade offer still waiting — accept it",
+                    $"The offer for **{name}** has waited {waited.TotalMinutes:0} minutes. Accept it in Steam: {p.CSFloatToSteamTradeOfferLink}");
+            }
+            if (p.CurrentStrategicStage == StrategicStages.WaitingForCSFloatResale && p.ResaleSoldAtUtc != default
+                && p.LastTradeState is "resale:queued" or "resale:pending" && trade != null)
+            {
+                if (TradeProgress.ReadUtc((trade["steam_offer"] as JObject)?["sent_at"]) != null) return null;
+                var left = p.ResaleSoldAtUtc + RelistReconciliation.SendDeadline - nowUtc;
+                if (left > SendTradeReminderBefore || left <= TimeSpan.Zero) return null;
+                return ("send-trade:" + p.CSFloatResaleListingID, "CS2 sale not sent yet",
+                    $"**{name}** sold for ${p.CSFloatResalePriceCents / 100.0:F2} and its trade offer has not been sent. About {left.TotalMinutes:0} minutes are left before CSFloat cancels the sale. Send it from the Trades page on CSFloat.");
+            }
+            return null;
         }
 
         /// <summary>Both pages of trades as one newest-first list, each trade once (by id).</summary>
@@ -890,10 +951,12 @@ namespace Omnipotent.Services.CS2ArbitrageBot
             switch (transition)
             {
                 case TradeTransition.SellerAccepted:
-                    await SendEmbedAsync("CSFloat sale accepted", $"The seller accepted the sale of **{name}** ({price}). Waiting for their trade offer.", DiscordColor.Teal, image);
+                    await ServiceLog($"The seller accepted the sale of {name} ({price}); waiting for their trade offer.", false);
                     break;
                 case TradeTransition.TradeOfferSent:
-                    await SendEmbedAsync("CSFloat trade offer sent — accept it", $"**{name}** ({price})\nAccept the trade offer in Steam: {p.CSFloatToSteamTradeOfferLink}", DiscordColor.Orange, image);
+                    // The live account accepts CSFloat's offers by itself within a minute, at any hour. Only one that is
+                    // still waiting after AcceptOfferReminderAfter is worth a message (WaitingTradeReminder).
+                    await ServiceLog($"The seller sent the trade offer for {name} ({price}): {p.CSFloatToSteamTradeOfferLink}", false);
                     break;
                 case TradeTransition.Retrieved:
                     await SendEmbedAsync("CS2 item received", $"**{name}** ({price}) is in the inventory. Trade protection lifts around {p.PredictedTimeToBeResoldOnSteam:dd/MM HH:mm} UTC; it will be sold ({p.PlannedExit}) then.", DiscordColor.Green, image);
@@ -1378,6 +1441,9 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                     if (engineSettings.ScanningEnabled && status?.LastFeedPollUtc is DateTime last && DateTime.UtcNow - last > TimeSpan.FromMinutes(20) && status.CSFloatPausedUntilUtc == null)
                         await AlertKlivesAsync("feed-stalled", "CS2 Arbitrage — listing feed stalled",
                             $"No CSFloat feed poll since {last:HH:mm} UTC. Recent errors:\n{string.Join("\n", status.RecentErrors.Take(5))}", TimeSpan.FromHours(6));
+                    var facts = CurrentBuyingFacts();
+                    if (BuyingDiagnosis.From(facts, DateTime.UtcNow).Alert(facts, DateTime.UtcNow) is { } buying)
+                        await AlertKlivesAsync(buying.Key, buying.Title, buying.Message, TimeSpan.FromDays(7));
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -1386,6 +1452,39 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                 try { await Task.Delay(TimeSpan.FromMinutes(5), ct); }
                 catch (OperationCanceledException) { return; }
             }
+        }
+
+        /// <summary>What holds the bot's buying back right now (shown on the status route and behind the weekly alert).</summary>
+        private BuyingFacts CurrentBuyingFacts()
+        {
+            DateTime now = DateTime.UtcNow;
+            var settings = engineSettings;
+            var purchases = scanalytics.PurchasesSnapshot();
+            var held = purchases.Where(IsHolding).ToList();
+            const int windowDays = 7;
+            var days = scanalytics.SnapshotAggregate().Daily
+                .Where(d => string.CompareOrdinal(d.Key, now.AddDays(-(windowDays - 1)).ToString("yyyy-MM-dd")) >= 0).Select(d => d.Value).ToList();
+            var unlocks = held.Where(p => p.CurrentStrategicStage == StrategicStages.JustRetrieved && p.PredictedTimeToBeResoldOnSteam.ToUniversalTime() > now)
+                .Select(p => p.PredictedTimeToBeResoldOnSteam.ToUniversalTime()).ToList();
+            return new BuyingFacts
+            {
+                ScanningOn = settings.ScanningEnabled,
+                PurchasingOn = settings.PurchasingEnabled,
+                ScanningPausedUntilUtc = Engine?.GetStatus().CSFloatPausedUntilUtc,
+                BalanceCents = csfloatAccountInformation?.BalanceInCents,
+                MaxShareOfBalancePerItem = settings.MaxSpendPerItemFraction,
+                MinimumPriceCents = settings.Evaluation.MinimumPriceCents,
+                TiedUpGbp = held.Sum(p => p.PurchaseCostPence) / 100.0,
+                NextMoneyBackUtc = unlocks.Count > 0 ? unlocks.Min() : null,
+                Checked = days.Sum(d => d.ModelChecked),
+                Confirmed = days.Sum(d => d.ModelConfirmed),
+                Blocked = days.Sum(d => d.Blocked),
+                BestValue = days.Max(d => d.BestModelRoi),
+                MinimumRoiPercent = settings.Evaluation.AllowRelistExit ? settings.Evaluation.MinimumRelistRoiPercent : settings.Evaluation.MinimumSteamRoiPercent,
+                RelistTimeMultiplier = CurrentExitCalibration.RelistTimeMultiplier,
+                LastPurchaseUtc = purchases.Where(p => p.TimeOfPurchase != default).Select(p => (DateTime?)p.TimeOfPurchase.ToUniversalTime()).Max(),
+                WindowDays = windowDays,
+            };
         }
 
         private bool TryTakeCooldown(string key, TimeSpan cooldown)
@@ -1532,7 +1631,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                 if (needsData && !initialised.Task.IsCompleted) await Task.WhenAny(initialised.Task, Task.Delay(TimeSpan.FromSeconds(3)));
                 if (needsData && !initialised.Task.IsCompletedSuccessfully)
                 {
-                    string why = initialised.Task.IsFaulted ? "CS2ArbitrageBot failed to start: " + initialised.Task.Exception?.GetBaseException().Message : "CS2ArbitrageBot is still starting (" + startupState + ").";
+                    string why = startupFailure is string failure ? "CS2ArbitrageBot failed to start and is trying again: " + failure : "CS2ArbitrageBot is still starting (" + startupState + ").";
                     await request.ReturnResponse(JsonConvert.SerializeObject(new { error = why, pending = true }), code: HttpStatusCode.ServiceUnavailable);
                     return;
                 }
@@ -1807,6 +1906,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot
                     steamGbp = steamBalance?.TotalBalanceInPounds,
                 },
                 engine = Engine?.GetStatus(),
+                buying = ready ? BuyingDiagnosis.From(CurrentBuyingFacts(), DateTime.UtcNow) : null,
                 csfloatRateLimits = ready ? csFloatWrapper.RateLimits.Snapshot() : null,
                 steam = market == null ? null : new
                 {

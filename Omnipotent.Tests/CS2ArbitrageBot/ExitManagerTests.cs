@@ -457,6 +457,30 @@ public class ExitManagerTests
     }
 
     [Fact]
+    public async Task CSFloatIsAskedEarlyWhetherTheListingIsStillLive()
+    {
+        var (host, p) = await RelistedPosition();
+        host.Relist = new RelistFacts("listed", 380, UnitInInventory: null);
+        host.Settings.AutoManageRelists = false;
+
+        // Well before it is overdue (8 expected sales), after about two of them.
+        DateTime first = T0.AddDays(2 * p.RelistBaseDaysToSell);
+        await new ExitManager(host, () => first).ReviewListingAsync(p, CancellationToken.None);
+        Assert.Equal(1, host.Inspections);
+        Assert.Equal(first, p.RelistConfirmedLiveUtc);
+        Assert.Equal(p.RelistTotalExposure, p.RelistConfirmedExposure);
+        Assert.DoesNotContain(host.Alerts, a => a.Contains("relist overdue"));
+        double seenLive = p.RelistTotalExposure;
+
+        // Nothing new to ask a moment later; gone by the next check: the time nobody could have bought it is taken back.
+        await new ExitManager(host, () => first.AddMinutes(5)).ReviewListingAsync(p, CancellationToken.None);
+        Assert.Equal(1, host.Inspections);
+        host.Relist = new RelistFacts("delisted", 380, UnitInInventory: true);
+        Assert.Equal("relist-gone", await new ExitManager(host, () => first.AddDays(10)).ReviewListingAsync(p, CancellationToken.None));
+        Assert.Equal(seenLive, p.RelistTotalExposure, 9);
+    }
+
+    [Fact]
     public async Task UnreadableFactsNeverSettleAPosition()
     {
         var (host, p) = await RelistedPosition();

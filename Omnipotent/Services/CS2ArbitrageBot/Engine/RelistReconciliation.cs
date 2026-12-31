@@ -113,6 +113,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
                 }
 
                 case RelistVerdict.BackToSale:
+                    ExitManager.DropUnconfirmedExposure(p, nowUtc);
                     p.CurrentStrategicStage = StrategicStages.JustRetrieved;
                     p.CSFloatResaleListingID = "";
                     p.ResaleSoldAtUtc = default;
@@ -123,6 +124,7 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
                     return Note(p, nowUtc, $"Relist {listing} is {facts.ListingState ?? "gone"} on CSFloat and the unit is still in the inventory; handed back to the sale scheduler");
 
                 case RelistVerdict.LeftInventory:
+                    ExitManager.DropUnconfirmedExposure(p, nowUtc);
                     p.CurrentStrategicStage = StrategicStages.LeftInventory;
                     p.LastTradeState = "resale:" + (facts.ListingState ?? "gone");
                     return Note(p, nowUtc, $"Closed: relist {listing} is {facts.ListingState ?? "gone"} on CSFloat and the unit is no longer in the inventory (sold or moved outside the bot)");

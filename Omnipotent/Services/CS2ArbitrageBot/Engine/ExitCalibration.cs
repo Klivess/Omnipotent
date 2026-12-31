@@ -70,6 +70,10 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
         public double RelistTimeMultiplier { get; set; } = 1;
         public int RelistEpisodes { get; set; }
         public int RelistSales { get; set; }
+        /// <summary>Expected sales those relists sat through (the evidence behind the multiplier, each capped).</summary>
+        public double RelistExposure { get; set; }
+        /// <summary>Relists left out: CSFloat had taken the listing down at a time nobody saw.</summary>
+        public int RelistsIgnored { get; set; }
         /// <summary>Mean log error of purchase-time forecasts (observed − forecast at tradability), shrunk to 0.</summary>
         public double SteamForecastBiasLog { get; set; }
         public double CSFloatForecastBiasLog { get; set; }
@@ -87,22 +91,39 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
     {
         public const double PriorObservations = 3;
         public const double MaxBiasLog = 0.2;
+        /// <summary>
+        /// The most expected sales one relist can count for. Past it the listing is treated as last seen unsold, so one
+        /// odd listing cannot decide how the bot values every other item.
+        /// </summary>
+        public const double MaxEpisodeExposure = 4;
+
+        /// <summary>
+        /// An unsold relist that CSFloat turned out not to be showing, with nothing recorded about when it went. Live on
+        /// 2026-12-30: a sticker delisted within a month of 19 Oct had "missed" 72 of the 82 expected sales on record.
+        /// That alone put the time multiplier at its limit of 6 (1.4 without it), and the bot bought one item in 82 days.
+        /// </summary>
+        private static bool GoneUnseen(PurchasedListing p) =>
+            p.ResaleSoldAtUtc == default && p.RelistConfirmedLiveUtc == default
+            && p.CurrentStrategicStage != StrategicStages.WaitingForCSFloatResale
+            && p.LastTradeState is "closed:gone" or "resale:delisted" or "resale:missing" or "resale:refunded" or "resale:cancelled" or "resale:gone";
 
         public static ExitCalibrationSnapshot Compute(IEnumerable<PurchasedListing> purchases, DateTime nowUtc)
         {
             var snapshot = new ExitCalibrationSnapshot();
             double exposure = 0, steamError = 0, csfloatError = 0, realised = 0, expected = 0;
-            int sales = 0, episodes = 0, checks = 0, steamChecks = 0, csfloatChecks = 0, completed = 0;
+            int sales = 0, episodes = 0, ignored = 0, checks = 0, steamChecks = 0, csfloatChecks = 0, completed = 0;
 
             foreach (var p in purchases)
             {
                 // Relist timing: the exposure is in model units (expected sales so far), so for an exponential
                 // model the maximum-likelihood multiplier is Σ exposure ÷ sales, with unsold listings censored.
-                if (p.RelistTotalExposure > 0)
+                if (p.RelistTotalExposure > 0 && GoneUnseen(p)) ignored++;
+                else if (p.RelistTotalExposure > 0)
                 {
                     episodes++;
-                    exposure += p.RelistTotalExposure;
-                    if (p.ResaleSoldAtUtc != default) sales++;
+                    exposure += Math.Min(p.RelistTotalExposure, MaxEpisodeExposure);
+                    // A sale after the cap counts as "still unsold at the cap", the same way as a listing that never sold.
+                    if (p.ResaleSoldAtUtc != default && p.RelistTotalExposure <= MaxEpisodeExposure) sales++;
                 }
 
                 // Forecast accuracy: what the purchase-time plan expected at tradability vs what the sale saw.
@@ -136,6 +157,8 @@ namespace Omnipotent.Services.CS2ArbitrageBot.Engine
 
             snapshot.RelistEpisodes = episodes;
             snapshot.RelistSales = sales;
+            snapshot.RelistExposure = Math.Round(exposure, 2);
+            snapshot.RelistsIgnored = ignored;
             snapshot.RelistTimeMultiplier = Math.Clamp((PriorObservations + exposure) / (PriorObservations + sales), 0.25, 6);
             snapshot.ForecastChecks = checks;
             snapshot.SteamForecastBiasLog = Math.Clamp(steamError / (PriorObservations + steamChecks), -MaxBiasLog, MaxBiasLog);
