@@ -2172,15 +2172,17 @@ namespace Omnipotent.Services.Demiurge
                             Offset = offset,
                             Limit = limit,
                         });
+                        string behind = result.Complete ? "" : "\n" + StewardFileStore.NotLookedThrough(result.LookedThroughUtc)
+                            + " Listing one folder without 'recursive', and stat_file, are always up to date.";
                         if (result.Entries.Count == 0)
-                            return new CommanderToolResult(result.Total == 0 ? "(empty)" : $"No entries on this page (total {result.Total}).");
+                            return new CommanderToolResult((result.Total == 0 ? "(empty)" : $"No entries on this page (total {result.Total}).") + behind);
                         var lines = result.Entries.Select(e => FormatFileEntry(e)).ToList();
                         int next = result.Offset + result.Entries.Count;
                         lines.Add(next < result.Total
                             ? $"-- showing {result.Offset + 1}-{next} of {result.Total}; next cursor: {EncodeFileCursor(next)}"
                             : $"-- showing {result.Offset + 1}-{next} of {result.Total}; end of results");
                         return new CommanderToolResult(DemiurgeContextBudget.TruncateToTokens(
-                            string.Join("\n", lines), DemiurgeContextBudget.ToolResultBudget));
+                            string.Join("\n", lines), DemiurgeContextBudget.ToolResultBudget) + behind);
                     }
                     catch (Exception ex) { return FileToolError(ex); }
                 }

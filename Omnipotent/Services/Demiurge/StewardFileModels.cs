@@ -123,6 +123,8 @@ public sealed class StewardFileListRequest
     public int Limit { get; init; } = 200;
     /// <summary>Detect direct shell/container changes before returning the listing.</summary>
     public bool Reconcile { get; init; } = true;
+    /// <summary>How long a recursive listing waits for the disk to be looked through; null for the store's own limit.</summary>
+    public TimeSpan? MaxWait { get; init; }
 }
 
 public sealed class StewardFileListResult
@@ -131,6 +133,10 @@ public sealed class StewardFileListResult
     public int Total { get; init; }
     public int Offset { get; init; }
     public int Limit { get; init; }
+    /// <summary>False when the disk could not be looked through in time, so that a recursive listing may lack what
+    /// commands changed since <see cref="LookedThroughUtc"/> (null: not once since the server started).</summary>
+    public bool Complete { get; init; } = true;
+    public DateTime? LookedThroughUtc { get; init; }
 }
 
 public sealed class StewardFileReconcileResult
@@ -202,6 +208,12 @@ public sealed class StewardFileStoreOptions
     public long MinimumFreeDiskBytes { get; init; } = 10L * 1024 * 1024 * 1024;
     public TimeSpan UploadTimeToLive { get; init; } = TimeSpan.FromHours(24);
     public TimeProvider TimeProvider { get; init; } = TimeProvider.System;
+    /// <summary>How long a recursive listing waits for the disk before it answers from the records.</summary>
+    public TimeSpan LookWait { get; init; } = TimeSpan.FromSeconds(20);
+    /// <summary>How long a listing goes on asking the files on its page one by one.</summary>
+    public TimeSpan PageWait { get; init; } = TimeSpan.FromSeconds(2);
+    /// <summary>How long changes are collected before the derived manifest is written again.</summary>
+    public TimeSpan ManifestDelay { get; init; } = TimeSpan.FromSeconds(30);
 }
 
 public class StewardFileException : InvalidOperationException

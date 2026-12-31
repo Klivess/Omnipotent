@@ -213,7 +213,7 @@ public sealed class StewardFilesRoutes
             });
             string? nextCursor = result.Offset + result.Entries.Count < result.Total
                 ? EncodeCursor(result.Offset + result.Entries.Count) : null;
-            await Ok(req, new { result.Entries, result.Total, result.Limit, nextCursor });
+            await Ok(req, new { result.Entries, result.Total, result.Limit, nextCursor, result.Complete, result.LookedThroughUtc });
         }
         catch (Exception ex) { await Error(req, ex); }
     }
