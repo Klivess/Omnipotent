@@ -1081,6 +1081,21 @@ namespace Omnipotent.Services.KliveAPI
                 });
                 await req.ReturnResponse(JsonConvert.SerializeObject(routes), "application/json");
             }, HttpMethod.Get, SystemPerms.ApiRoutesRead);
+            // Machine-readable capability catalog: the OpenAPI 3.1 document and the compact agent
+            // manifest, both rendered from the live route table on every call so they cannot go
+            // stale. OpenApiCatalog is a pure builder (no service, no clock) and the body carries no
+            // timestamp, so two calls over the same route table are byte-identical. The route table
+            // is fixed after boot: 1000 routes serialise in a few milliseconds, so no cache is kept.
+            await CreateRoute("/openapi.json", async (req) =>
+            {
+                CacheDeps.MarkUncacheable("route catalog is generated from the live route table");
+                await req.ReturnResponse(OpenApiCatalog.BuildOpenApi(DescribeRoutes()), "application/json");
+            }, HttpMethod.Get, SystemPerms.ApiRoutesRead);
+            await CreateRoute("/api-catalog", async (req) =>
+            {
+                CacheDeps.MarkUncacheable("route catalog is generated from the live route table");
+                await req.ReturnResponse(OpenApiCatalog.BuildManifest(DescribeRoutes()), "application/json");
+            }, HttpMethod.Get, SystemPerms.ApiRoutesRead);
             // One round-trip for what used to be N parallel dashboard GETs.
             // Guest (not Anybody) so a stale-cookie call fails once at pipeline
             // level (smart-tarpit fast-fail) instead of N per-item 401s.
