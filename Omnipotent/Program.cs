@@ -107,6 +107,8 @@ namespace Omnipotent
                 // Demiurge receives the API instance directly so route registration never depends on
                 // the service manager's unbounded asynchronous type lookup during cold startup.
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omnipotent.Services.Demiurge.Demiurge(kliveApi));
+                // Event Subscriptions: outbound signed event webhooks. After Demiurge, so its event log exists.
+                omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omnipotent.Services.EventSubscriptions.EventSubscriptionService(kliveApi));
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omnipotent.Services.KliveRAG.KliveRAG());
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omnipotent.Services.AccountRegistry.AccountRegistry());
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(new PortForwardManager());
