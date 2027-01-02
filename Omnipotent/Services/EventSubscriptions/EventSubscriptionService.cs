@@ -19,7 +19,9 @@ namespace Omnipotent.Services.EventSubscriptions
     ///
     /// Sources are existing in-process events, so no other service is edited:
     ///   * StewardEventLogStore.EventAppended  -> "steward.event"
-    ///   * TimeManager.TaskDue                 -> "timemanager.taskdue"
+    /// TimeManager's due-task event is NOT a source: TaskBecameDue (TimeManager.cs:377) only
+    /// delivers to a handler whose owner equals task.agentName (IsOwner, :422-423), so an
+    /// ordinary task's due event never reaches this service (review F5.1) - see KnownEventKinds.
     /// Delivery: one bounded channel and one writer loop per subscription (the
     /// StewardEventBroadcaster.cs:32-45 shape), an HMAC-SHA256 signature header over
     /// "&lt;timestamp&gt;.&lt;body&gt;", exponential backoff to a dead-letter, a bounded delivery log
@@ -64,7 +66,6 @@ namespace Omnipotent.Services.EventSubscriptions
         private Omnipotent.Services.KliveAPI.KliveAPI? routeApi;
         private int routesRegistered;
         private Omnipotent.Services.Demiurge.StewardEventLogStore? attachedLog;
-        private TimeManager? attachedTimeManager;
 
         /// <summary>Operator switch: when true (constructor flag only, never a request field) an
         /// http:// URL and a loopback/private target are accepted. Off by default - the URL is
@@ -114,7 +115,6 @@ namespace Omnipotent.Services.EventSubscriptions
                 try { rt.Queue.Writer.TryComplete(); } catch { }
             }
             try { if (attachedLog != null) attachedLog.EventAppended -= OnStewardEvent; } catch { }
-            try { if (attachedTimeManager != null) attachedTimeManager.TaskDue -= OnTaskDue; } catch { }
             try { http.Dispose(); } catch { }
         }
 
@@ -166,7 +166,7 @@ namespace Omnipotent.Services.EventSubscriptions
             }
         }
 
-        // ---- the two initial event sources (existing events, no service edited) ----------------
+        // ---- the one initial event source (an existing event, no service edited) --------------
 
         private void AttachEventSources()
         {
@@ -187,14 +187,6 @@ namespace Omnipotent.Services.EventSubscriptions
                             log.EventAppended += OnStewardEvent;
                             attachedLog = log;
                             _ = ServiceLog("Event Subscriptions: attached to the Steward event log (steward.event).");
-                        }
-                        var timeManager = GetServiceByName("Time Management") as TimeManager;
-                        if (timeManager != null && !ReferenceEquals(attachedTimeManager, timeManager))
-                        {
-                            if (attachedTimeManager != null) attachedTimeManager.TaskDue -= OnTaskDue;
-                            timeManager.TaskDue += OnTaskDue;
-                            attachedTimeManager = timeManager;
-                            _ = ServiceLog("Event Subscriptions: attached to TimeManager due tasks (timemanager.taskdue).");
                         }
                     }
                     catch (Exception ex)
@@ -231,25 +223,6 @@ namespace Omnipotent.Services.EventSubscriptions
             catch (Exception ex) { _ = ServiceLogError(ex, "Event Subscriptions: steward.event fan-out failed."); }
         }
 
-        private void OnTaskDue(object? sender, TimeManager.ScheduledTask task)
-        {
-            try
-            {
-                if (task == null || runtimes.IsEmpty) return;
-                var data = new JObject
-                {
-                    ["taskName"] = task.taskName ?? "",
-                    ["agentName"] = task.agentName ?? "",
-                    ["topic"] = task.topic ?? "",
-                    ["reason"] = task.reason ?? "",
-                    ["important"] = task.isImportant,
-                    ["prefired"] = task.prefired,
-                    ["dueUtc"] = task.dateTimeDue.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.fffZ", System.Globalization.CultureInfo.InvariantCulture),
-                };
-                Publish("timemanager.taskdue", null, null, task.agentName, data.ToString(Formatting.None));
-            }
-            catch (Exception ex) { _ = ServiceLogError(ex, "Event Subscriptions: timemanager.taskdue fan-out failed."); }
-        }
 
         // ---- fan-out -------------------------------------------------------------------------
 

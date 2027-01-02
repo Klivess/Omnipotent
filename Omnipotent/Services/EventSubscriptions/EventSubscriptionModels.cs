@@ -98,7 +98,12 @@ namespace Omnipotent.Services.EventSubscriptions
 
         /// <summary>Event kinds this build can emit. A subscription may name one of these, a
         /// trailing wildcard over them ("steward.*") or "*".</summary>
-        public static readonly string[] KnownEventKinds = { "steward.event", "timemanager.taskdue" };
+        /// <remarks>"timemanager.taskdue" is deliberately NOT listed: TimeManager.TaskBecameDue
+        /// (TimeManager.cs:377) delivers a due task only to a handler whose owner equals
+        /// task.agentName (IsOwner, TimeManager.cs:422-423), so this service - whose name is
+        /// "Event Subscriptions" - never receives an ordinary task's due event. The kind comes
+        /// back together with a subscribe-all hook in TimeManager (review F5.1, option a).</remarks>
+        public static readonly string[] KnownEventKinds = { "steward.event" };
 
         private static readonly TimeSpan[] BackoffSchedule =
         {

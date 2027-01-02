@@ -138,21 +138,21 @@ namespace Omnipotent.Tests.EventSubscriptions
         public void AnExactEventKindMatches()
         {
             Assert.True(EventSubscriptionRules.EventAllows(new[] { "steward.event" }, "steward.event"));
-            Assert.False(EventSubscriptionRules.EventAllows(new[] { "steward.event" }, "timemanager.taskdue"));
+            Assert.False(EventSubscriptionRules.EventAllows(new[] { "steward.event" }, "other.event"));
         }
 
         [Fact]
         public void AWildcardCoversEverything()
         {
             Assert.True(EventSubscriptionRules.EventAllows(new[] { "*" }, "steward.event"));
-            Assert.True(EventSubscriptionRules.EventAllows(new[] { "*" }, "timemanager.taskdue"));
+            Assert.True(EventSubscriptionRules.EventAllows(new[] { "*" }, "other.event"));
         }
 
         [Fact]
         public void AFamilyWildcardCoversItsPrefixOnly()
         {
             Assert.True(EventSubscriptionRules.EventAllows(new[] { "steward.*" }, "steward.event"));
-            Assert.False(EventSubscriptionRules.EventAllows(new[] { "steward.*" }, "timemanager.taskdue"));
+            Assert.False(EventSubscriptionRules.EventAllows(new[] { "steward.*" }, "other.event"));
         }
 
         [Fact]
@@ -199,10 +199,10 @@ namespace Omnipotent.Tests.EventSubscriptions
             Assert.False(EventSubscriptionRules.Matches(byType, Event(eventType: "wake")));
 
             var byOwner = Sub(enabled: true);
-            byOwner.Events = new List<string> { "timemanager.taskdue" };
+            byOwner.Events = new List<string> { "other.event" };
             byOwner.Filter = new EventSubscriptionFilter { TaskOwner = "OmniTrader" };
-            Assert.True(EventSubscriptionRules.Matches(byOwner, Event("timemanager.taskdue", taskOwner: "OmniTrader")));
-            Assert.False(EventSubscriptionRules.Matches(byOwner, Event("timemanager.taskdue", taskOwner: "KliveRAG")));
+            Assert.True(EventSubscriptionRules.Matches(byOwner, Event("other.event", taskOwner: "OmniTrader")));
+            Assert.False(EventSubscriptionRules.Matches(byOwner, Event("other.event", taskOwner: "KliveRAG")));
         }
 
         [Fact]
@@ -218,7 +218,7 @@ namespace Omnipotent.Tests.EventSubscriptions
         {
             var sub = Sub(enabled: true);
             sub.Filter = new EventSubscriptionFilter { StewardId = "steward-1" };
-            Assert.False(EventSubscriptionRules.Matches(sub, Event(kind: "timemanager.taskdue", stewardId: "steward-1")));
+            Assert.False(EventSubscriptionRules.Matches(sub, Event(kind: "other.event", stewardId: "steward-1")));
         }
 
         // ---- the signature -------------------------------------------------------------------
@@ -358,12 +358,28 @@ namespace Omnipotent.Tests.EventSubscriptions
         // ---- event kinds this build knows ----------------------------------------------------
 
         [Fact]
-        public void TheTwoInitialEventKindsAreKnown()
+        public void OnlyTheStewardEventKindIsAdvertisedAsKnown()
         {
-            Assert.Contains("steward.event", EventSubscriptionRules.KnownEventKinds);
-            Assert.Contains("timemanager.taskdue", EventSubscriptionRules.KnownEventKinds);
+            Assert.Equal(new[] { "steward.event" }, EventSubscriptionRules.KnownEventKinds);
             Assert.True(EventSubscriptionRules.IsKnownEventKind("steward.event"));
             Assert.False(EventSubscriptionRules.IsKnownEventKind("not.a.kind"));
+            // F5.1: TimeManager.TaskBecameDue (TimeManager.cs:377) delivers a due task only to a
+            // handler whose owner equals task.agentName (IsOwner, TimeManager.cs:422-423) and this
+            // service is named "Event Subscriptions", so the kind is not advertised until
+            // TimeManager gains a subscribe-all hook.
+            Assert.False(EventSubscriptionRules.IsKnownEventKind("timemanager.taskdue"));
+            Assert.DoesNotContain("timemanager.taskdue", EventSubscriptionRules.KnownEventKinds);
+        }
+
+        [Fact]
+        public void ASubscriptionOnTheTaskDueKind_IsRejectedNamingTheField()
+        {
+            Assert.True(EventSubscriptionRules.TryParseBody("{\"events\":[\"timemanager.taskdue\"]}", out JObject? body, out _));
+            Assert.False(EventSubscriptionRules.TryNormalizeEvents(body, out _, out string? error));
+            Assert.Contains("unknown event kind 'timemanager.taskdue'", error);
+            Assert.Contains("steward.event", error);
+            Assert.False(EventSubscriptionRules.IsAcceptablePattern("timemanager.*"));
+            Assert.True(EventSubscriptionRules.IsAcceptablePattern("steward.*"));
         }
 
         // ---- the request body rules (the shared-reader standard: 400, never a cast error) -----
