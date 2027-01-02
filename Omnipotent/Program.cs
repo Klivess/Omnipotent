@@ -113,6 +113,8 @@ namespace Omnipotent
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omnipotent.Services.KliveGames.KliveGames());
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omnipotent.Services.KliveMail.KliveMail());
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omnipotent.Services.KAPIReachabilityMonitor.KAPIReachabilityMonitor());
+                // Scheduler: a general cron scheduler over HTTP. Last, so TimeManager and KliveAPI exist.
+                omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omnipotent.Services.Scheduler.SchedulerService(kliveApi));
                 //omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omnipotent.Services.OmniUpdater.OmniUpdater());
 
                 testTask();
