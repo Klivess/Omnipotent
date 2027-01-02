@@ -112,6 +112,8 @@ namespace Omnipotent
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(new PortForwardManager());
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omnipotent.Services.KliveGames.KliveGames());
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omnipotent.Services.KliveMail.KliveMail());
+                // Work Queue: a durable, leased, retried work queue any service can hand work to.
+                omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omnipotent.Services.WorkQueue.WorkQueueService(kliveApi));
                 omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omnipotent.Services.KAPIReachabilityMonitor.KAPIReachabilityMonitor());
                 //omniServiceManager.CreateAndStartNewMonitoredOmniService(new Omnipotent.Services.OmniUpdater.OmniUpdater());
 
