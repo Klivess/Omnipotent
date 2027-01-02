@@ -249,6 +249,11 @@ namespace Omnipotent.Services.Scheduler
                 string id = dueTask.taskName!.Substring(SchedulerRules.TimeTaskPrefix.Length);
                 var task = FindTask(id);
                 if (task == null) return;
+                // A due task can still arrive for a schedule that was paused or deleted in the
+                // meantime: CancelPending withdraws the pending TimeManager task by prefiring it,
+                // and TimeManager delivers that due event to the handler. Never run a paused
+                // schedule - the pause must be the last word.
+                if (!task.Enabled) return;
                 _ = Task.Run(async () =>
                 {
                     try
