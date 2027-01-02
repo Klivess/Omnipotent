@@ -384,7 +384,16 @@ namespace Omnipotent.Services.OmniTrader.Api
 
                 if (equity)
                 {
-                    var quote = await parent.MarketData.Yahoo.GetQuoteAsync(marketSymbol);
+                    YahooQuote? quote = null;
+                    HttpStatusCode? refused = null;
+                    try { quote = await parent.MarketData.Yahoo.GetQuoteAsync(marketSymbol); }
+                    catch (HttpRequestException ex) { refused = FirmQuoteRefusal(null, ex); if (refused is null) throw; }
+                    refused ??= FirmQuoteRefusal(quote, null);
+                    if (refused is not null)
+                    {
+                        await req.ReturnResponse(JsonConvert.SerializeObject(new { Error = TerminalRoutes.YahooSymbolMessage(refused.Value) }), code: refused.Value);
+                        return;
+                    }
                     await Json(req, new
                     {
                         Symbol = marketSymbol,
@@ -1859,6 +1868,21 @@ namespace Omnipotent.Services.OmniTrader.Api
             DateTimeZoneHandling = DateTimeZoneHandling.Utc,
             Converters = { new Newtonsoft.Json.Converters.StringEnumConverter() }
         };
+
+        /// <summary>The status GET /api/omnitrader/firm/quote answers for a symbol refusal, or null
+        /// when the failure belongs to the gateway and must keep the 500 path.</summary>
+        /// <returns>404 when there is no quote: YahooMarketDataProvider.GetChartByRangeAsync
+        /// (MarketData/YahooMarketDataProvider.cs:162) returns null for a Yahoo 404 and GetQuoteAsync
+        /// (:171) passes that null on, so an unlisted ticker arrives here as a NULL quote and never as
+        /// an exception. When the provider threw instead, the status comes from
+        /// TerminalRoutes.YahooSymbolStatusCode (merged PR #55, the one Yahoo classifier): 400 for a
+        /// "Yahoo chart 400" symbol Yahoo cannot parse, and null for a 5xx, a 429, a timeout or a
+        /// socket error so those still answer 500. No second classifier lives here.</returns>
+        internal static HttpStatusCode? FirmQuoteRefusal(YahooQuote? quote, Exception? ex)
+        {
+            if (quote != null) return null;
+            return ex is null ? HttpStatusCode.NotFound : TerminalRoutes.YahooSymbolStatusCode(ex);
+        }
 
         private static Task Bad(UserRequest req, string message)
             => req.ReturnResponse(JsonConvert.SerializeObject(new { Error = message }), code: HttpStatusCode.BadRequest);

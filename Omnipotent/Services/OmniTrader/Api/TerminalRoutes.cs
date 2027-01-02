@@ -607,13 +607,16 @@ namespace Omnipotent.Services.OmniTrader.Api
         /// <returns>The status this refusal should answer with: 404 for a ticker Yahoo does not list,
         /// 400 for a symbol it cannot parse. Null for everything else -- a Yahoo 5xx, a timeout, a
         /// socket failure, any other exception -- so those keep answering 500 exactly as before.
-        /// The message match is exact and ordinal: this text is formatted in one place only, and a
-        /// real upstream outage must not be downgraded to a 4xx.</returns>
+        /// The message match is exact and ordinal: "Yahoo {code}" is formatted only by
+        /// Data/Equities/YahooData.cs:176, and "Yahoo chart {code}" only by
+        /// MarketData/YahooMarketDataProvider.cs:89 and :163 (that provider maps a Yahoo 404 to null
+        /// instead of throwing, so there is no "Yahoo chart 404" message to match). A real upstream
+        /// outage must not be downgraded to a 4xx.</returns>
         internal static HttpStatusCode? YahooSymbolStatusCode(Exception ex)
         {
             if (ex is not HttpRequestException h) return null;
             string message = h.Message;
-            if (message == "Yahoo 400") return HttpStatusCode.BadRequest;
+            if (message == "Yahoo 400" || message == "Yahoo chart 400") return HttpStatusCode.BadRequest;
             if (message == "Yahoo 404") return HttpStatusCode.NotFound;
             return null;
         }
