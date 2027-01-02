@@ -385,15 +385,13 @@ namespace Omnipotent.Services.OmniTrader.Api
                 if (equity)
                 {
                     YahooQuote? quote = null;
+                    HttpStatusCode? refused = null;
                     try { quote = await parent.MarketData.Yahoo.GetQuoteAsync(marketSymbol); }
-                    catch (HttpRequestException ex) when (FirmQuoteSymbolStatus(ex) is not null)
+                    catch (HttpRequestException ex) { refused = FirmQuoteRefusal(null, ex); if (refused is null) throw; }
+                    refused ??= FirmQuoteRefusal(quote, null);
+                    if (refused is not null)
                     {
-                        // A symbol Yahoo cannot parse (400) or a ticker it does not list (404) is the
-                        // caller's bad input, not a gateway failure. Any other upstream failure (a Yahoo
-                        // 5xx, 429, 401, a timeout, a socket error) does not match the filter and reaches
-                        // the same unhandled path as before.
-                        HttpStatusCode refused = FirmQuoteSymbolStatus(ex).Value;
-                        await req.ReturnResponse(JsonConvert.SerializeObject(new { Error = FirmQuoteSymbolMessage(refused) }), code: refused);
+                        await req.ReturnResponse(JsonConvert.SerializeObject(new { Error = TerminalRoutes.YahooSymbolMessage(refused.Value) }), code: refused.Value);
                         return;
                     }
                     await Json(req, new
@@ -1871,29 +1869,21 @@ namespace Omnipotent.Services.OmniTrader.Api
             Converters = { new Newtonsoft.Json.Converters.StringEnumConverter() }
         };
 
-        /// <summary>YahooMarketDataProvider.GetChartByRangeAsync (MarketData/YahooMarketDataProvider.cs:163)
-        /// throws an HttpRequestException whose message is the raw upstream status ("Yahoo chart {code}") and
-        /// carries no StatusCode, for any status >= 400 other than 404 (404 returns null instead).
-        /// The firm quote handler calls parent.MarketData.Yahoo.GetQuoteAsync directly, bypassing the
-        /// MarketDataRouter per-source catch, so a symbol Yahoo cannot parse (a control character, a typo)
-        /// or a ticker it does not list should be the caller's bad input, not a 500.</summary>
-        /// <returns>404 when the ticker is not listed (Yahoo chart 404), 400 when the symbol cannot be
-        /// parsed (Yahoo chart 400), null for everything else -- a Yahoo 5xx, 429, 401, a timeout, a
-        /// socket failure, any other exception -- so those keep answering 500 exactly as before. The
-        /// match is exact and ordinal: this text is formatted in one place only and a real upstream
-        /// outage must not be downgraded to a 4xx.</returns>
-        internal static HttpStatusCode? FirmQuoteSymbolStatus(Exception ex)
+        /// <summary>The status GET /api/omnitrader/firm/quote answers for a symbol refusal, or null
+        /// when the failure belongs to the gateway and must keep the 500 path.</summary>
+        /// <returns>404 when there is no quote: YahooMarketDataProvider.GetChartByRangeAsync
+        /// (MarketData/YahooMarketDataProvider.cs:162) returns null for a Yahoo 404 and GetQuoteAsync
+        /// (:171) passes that null on, so an unlisted ticker arrives here as a NULL quote and never as
+        /// an exception. When the provider threw instead, the status comes from
+        /// TerminalRoutes.YahooSymbolStatusCode (merged PR #55, the one Yahoo classifier): 400 for a
+        /// "Yahoo chart 400" symbol Yahoo cannot parse, and null for a 5xx, a 429, a timeout or a
+        /// socket error so those still answer 500. No second classifier lives here.</returns>
+        internal static HttpStatusCode? FirmQuoteRefusal(YahooQuote? quote, Exception? ex)
         {
-            if (ex is not HttpRequestException h) return null;
-            string message = h.Message;
-            if (message == "Yahoo chart 400") return HttpStatusCode.BadRequest;
-            if (message == "Yahoo chart 404") return HttpStatusCode.NotFound;
-            return null;
+            if (quote != null) return null;
+            return ex is null ? HttpStatusCode.NotFound : TerminalRoutes.YahooSymbolStatusCode(ex);
         }
 
-        /// <summary>The body message for a classified firm quote symbol refusal (see FirmQuoteSymbolStatus).</summary>
-        internal static string FirmQuoteSymbolMessage(HttpStatusCode status)
-            => status == HttpStatusCode.NotFound ? "unknown symbol" : "invalid symbol";
         private static Task Bad(UserRequest req, string message)
             => req.ReturnResponse(JsonConvert.SerializeObject(new { Error = message }), code: HttpStatusCode.BadRequest);
 

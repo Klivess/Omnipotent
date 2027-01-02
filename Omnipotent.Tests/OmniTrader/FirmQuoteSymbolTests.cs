@@ -1,44 +1,55 @@
 using System.Net;
 using System.Net.Sockets;
 using Omnipotent.Services.OmniTrader.Api;
+using Omnipotent.Services.OmniTrader.MarketData;
 
 namespace Omnipotent.Tests.OmniTrader
 {
     /// <summary>
-    /// GET /api/omnitrader/firm/quote?symbol=%00 answered HTTP 500 in the opaque ErrorId shape on
-    /// upstream head 8135f269 (measured in-process 2026-12-30 11:16 UTC; table in
-    /// work/firm_quote_symbol_500/pr_firm_quote_symbol_500_body.md):
-    ///   GET /api/omnitrader/firm/quote?symbol=%00   -> 500 {"Error":"Unhandled exception while processing request.", "ErrorId":"<fresh>"}
-    ///   GET /api/omnitrader/firm/quote?symbol=AAPL  -> 200 full quote   (control)
-    ///   GET /api/omnitrader/firm/quote?symbol=abc   -> 200 with every field null (Yahoo chart 404 is
-    ///                                                   already mapped to null by MarketDataProvider:162)
-    /// FirmRoutes registers its routes through Get/Post (FirmRoutes.cs:1842-1846) with NO Guard, and
-    /// the /firm/quote equity branch calls parent.MarketData.Yahoo.GetQuoteAsync directly (:387) --
-    /// bypassing MarketDataRouter's per-source try/catch. YahooMarketDataProvider.GetChartByRangeAsync
-    /// (:158-164) throws new HttpRequestException("Yahoo chart {code}") for any status >= 400 other
-    /// than 404, with no StatusCode, so a NUL symbol reached Yahoo as %00, Yahoo answered 400, and the
-    /// exception landed in KliveAPI's generic catch (KliveAPI.cs:3546-3553).
+    /// Follow-up to PR #56 (red-team review 2027-01-02, findings F1.1-F1.4), branch
+    /// pr/firm-quote-symbol-500.
     ///
-    /// These tests pin the pure internal classifier FirmRoutes.FirmQuoteSymbolStatus and the message
-    /// helper FirmRoutes.FirmQuoteSymbolMessage, so they need no network and no database.
+    /// F1.1: YahooMarketDataProvider.GetChartByRangeAsync (:162) maps HTTP 404 to null and
+    /// GetQuoteAsync (:171) returns null for it, so the provider NEVER throws "Yahoo chart 404".
+    /// The PR pinned a classifier arm for a message that cannot happen while an unlisted ticker
+    /// still answered 200 with every field null. FirmRoutes.FirmQuoteRefusal(null, null) is that case now:
+    /// 404 unknown symbol.
+    /// F1.2: the second classifier is gone. TerminalRoutes.YahooSymbolStatusCode / YahooSymbolMessage
+    /// (merged PR #55) is the ONE Yahoo classifier and now also reads the provider text
+    /// "Yahoo chart 400" (YahooMarketDataProvider.cs:163) that the firm quote path throws.
+    /// F1.3: the classifier is evaluated once per outcome, not twice.
+    /// F1.4: what is pinned here is the pure decision the route calls, so the null-quote arm this
+    /// PR previously missed is a tested fact; the route handler itself is still not exercised
+    /// (no host, no HTTP in this pack).
     /// </summary>
     public class FirmQuoteSymbolTests
     {
-        /// <summary>The exact exception YahooMarketDataProvider.cs:163 throws (no StatusCode).</summary>
+        /// <summary>The exact exception YahooMarketDataProvider.cs:163 throws: message only, no StatusCode.</summary>
         private static HttpRequestException YahooChart(int status) => new HttpRequestException($"Yahoo chart {status}");
 
+        private static readonly YahooQuote SomeQuote = new YahooQuote { Symbol = "AAPL" };
+
         [Fact]
-        public void Yahoo_Chart_404_Is_A_404_Unknown_Symbol()
+        public void A_Null_Quote_From_The_Provider_Is_A_404_Unknown_Symbol()
         {
-            Assert.Equal(HttpStatusCode.NotFound, FirmRoutes.FirmQuoteSymbolStatus(YahooChart(404)));
-            Assert.Equal("unknown symbol", FirmRoutes.FirmQuoteSymbolMessage(HttpStatusCode.NotFound));
+            // F1.1: Http 404 -> null in the provider, so this IS the unlisted-ticker case.
+            Assert.Equal(HttpStatusCode.NotFound, FirmRoutes.FirmQuoteRefusal(null, null));
+            Assert.Equal("unknown symbol", TerminalRoutes.YahooSymbolMessage(HttpStatusCode.NotFound));
         }
 
         [Fact]
-        public void Yahoo_Chart_400_Is_A_400_Invalid_Symbol()
+        public void The_Success_Path_Decision_Is_Unchanged()
         {
-            Assert.Equal(HttpStatusCode.BadRequest, FirmRoutes.FirmQuoteSymbolStatus(YahooChart(400)));
-            Assert.Equal("invalid symbol", FirmRoutes.FirmQuoteSymbolMessage(HttpStatusCode.BadRequest));
+            Assert.Null(FirmRoutes.FirmQuoteRefusal(SomeQuote, null));
+        }
+
+        [Fact]
+        public void A_Provider_400_Refusal_Is_A_400_Invalid_Symbol_Through_The_Shared_Classifier()
+        {
+            // F1.2: ONE classifier (TerminalRoutes, merged PR #55), widened to read the provider's text.
+            Assert.Equal(HttpStatusCode.BadRequest, FirmRoutes.FirmQuoteRefusal(null, YahooChart(400)));
+            Assert.Equal(HttpStatusCode.BadRequest, TerminalRoutes.YahooSymbolStatusCode(YahooChart(400)));
+            Assert.Equal("invalid symbol", TerminalRoutes.YahooSymbolMessage(HttpStatusCode.BadRequest));
         }
 
         [Theory]
@@ -52,58 +63,37 @@ namespace Omnipotent.Tests.OmniTrader
         [InlineData(403)]
         public void Every_Other_Upstream_Status_Is_Not_Classified_And_Stays_A_500(int status)
         {
-            // An upstream outage, a rate limit or an auth failure says nothing about the symbol:
-            // the route keeps answering the same 500 as before.
-            Assert.Null(FirmRoutes.FirmQuoteSymbolStatus(YahooChart(status)));
+            // An upstream outage says nothing about the symbol: the route keeps the old 500 path.
+            Assert.Null(FirmRoutes.FirmQuoteRefusal(null, YahooChart(status)));
         }
 
         [Fact]
         public void A_Timeout_Or_Socket_Failure_Is_Not_Classified()
         {
-            Assert.Null(FirmRoutes.FirmQuoteSymbolStatus(new TaskCanceledException("timed out")));
-            Assert.Null(FirmRoutes.FirmQuoteSymbolStatus(new TimeoutException()));
-            Assert.Null(FirmRoutes.FirmQuoteSymbolStatus(new HttpRequestException("No such host is known")));
-            Assert.Null(FirmRoutes.FirmQuoteSymbolStatus(new HttpRequestException("The SSL connection could not be established")));
-            Assert.Null(FirmRoutes.FirmQuoteSymbolStatus(new SocketException(10054)));
-            Assert.Null(FirmRoutes.FirmQuoteSymbolStatus(new System.Net.Http.HttpRequestException("Yahoo crumb unavailable")));
-        }
-
-        [Fact]
-        public void A_Plain_ArgumentException_And_Other_Types_Are_Untouched()
-        {
-            Assert.Null(FirmRoutes.FirmQuoteSymbolStatus(new ArgumentException("Yahoo chart 400")));
-            Assert.Null(FirmRoutes.FirmQuoteSymbolStatus(new InvalidOperationException("Yahoo chart 404")));
-            Assert.Null(FirmRoutes.FirmQuoteSymbolStatus(new Exception("Yahoo chart 400")));
+            Assert.Null(FirmRoutes.FirmQuoteRefusal(null, new TaskCanceledException("timed out")));
+            Assert.Null(FirmRoutes.FirmQuoteRefusal(null, new TimeoutException()));
+            Assert.Null(FirmRoutes.FirmQuoteRefusal(null, new HttpRequestException("No such host is known")));
+            Assert.Null(FirmRoutes.FirmQuoteRefusal(null, new SocketException(10054)));
+            Assert.Null(FirmRoutes.FirmQuoteRefusal(null, new ArgumentException("Yahoo chart 400")));
         }
 
         [Fact]
         public void The_Message_Match_Is_Exact_And_Ordinal()
         {
-            // Only "Yahoo chart {code}" is classified: the one shape YahooMarketDataProvider.cs:163
-            // formats. A decorated message is not a symbol refusal and must not be downgraded to a 4xx.
-            // Note also the terminal family's shape ("Yahoo 404", YahooData.cs:176) is NOT matched here
-            // and the "Yahoo chart" shape is NOT matched by TerminalRoutes.YahooSymbolStatusCode.
-            Assert.Null(FirmRoutes.FirmQuoteSymbolStatus(new HttpRequestException("Yahoo chart 4000")));
-            Assert.Null(FirmRoutes.FirmQuoteSymbolStatus(new HttpRequestException("Yahoo chart 400: bad request")));
-            Assert.Null(FirmRoutes.FirmQuoteSymbolStatus(new HttpRequestException("yahoo chart 400")));
-            Assert.Null(FirmRoutes.FirmQuoteSymbolStatus(new HttpRequestException("Yahoo chart 400 ")));
-            Assert.Null(FirmRoutes.FirmQuoteSymbolStatus(new HttpRequestException("Yahoo 400")));
-            Assert.Null(FirmRoutes.FirmQuoteSymbolStatus(new HttpRequestException("Yahoo 404")));
-            Assert.Null(FirmRoutes.FirmQuoteSymbolStatus(new HttpRequestException("binance-spot 400", null, HttpStatusCode.BadRequest)));
+            Assert.Null(FirmRoutes.FirmQuoteRefusal(null, new HttpRequestException("Yahoo chart 4000")));
+            Assert.Null(FirmRoutes.FirmQuoteRefusal(null, new HttpRequestException("yahoo chart 400")));
+            Assert.Null(FirmRoutes.FirmQuoteRefusal(null, new HttpRequestException("Yahoo chart 400 ")));
+            Assert.Null(FirmRoutes.FirmQuoteRefusal(null, new HttpRequestException("Yahoo chart 400: bad request")));
+            Assert.Null(FirmRoutes.FirmQuoteRefusal(null, new HttpRequestException("binance-spot 400", null, HttpStatusCode.BadRequest)));
         }
 
         [Fact]
-        public void An_HttpRequestException_With_No_Message_Is_Not_Classified()
+        public void Terminal_Messages_Still_Classify_Exactly_As_Before()
         {
-            Assert.Null(FirmRoutes.FirmQuoteSymbolStatus(new HttpRequestException()));
-            Assert.Null(FirmRoutes.FirmQuoteSymbolStatus(new HttpRequestException(null)));
-        }
-
-        [Fact]
-        public void The_Message_Helper_Defaults_To_Invalid_Symbol_For_A_400()
-        {
-            Assert.Equal("invalid symbol", FirmRoutes.FirmQuoteSymbolMessage(HttpStatusCode.BadRequest));
-            Assert.Equal("unknown symbol", FirmRoutes.FirmQuoteSymbolMessage(HttpStatusCode.NotFound));
+            // The mutual arm TerminalRoutes.YahooSymbolStatusCode already answered (PR #55) is untouched.
+            Assert.Equal(HttpStatusCode.NotFound, TerminalRoutes.YahooSymbolStatusCode(new HttpRequestException("Yahoo 404")));
+            Assert.Equal(HttpStatusCode.BadRequest, TerminalRoutes.YahooSymbolStatusCode(new HttpRequestException("Yahoo 400")));
+            Assert.Null(TerminalRoutes.YahooSymbolStatusCode(new HttpRequestException()));
         }
     }
 }
