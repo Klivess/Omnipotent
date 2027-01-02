@@ -18,7 +18,7 @@ namespace Omnipotent.Tests.Demiurge
     ///   {"name":{"a":1},"goal":"x"}                 -> 500 {"error":"Can not convert Object to String.","route":"/demiurge/create"}
     /// The route's own validation (:284-300) never ran.
     ///
-    /// JsonBody.Text / BodyDouble / BodyInt are those reads as pure, HTTP-free rules:
+    /// JsonBody.Text / JsonBody.Number / JsonBody.Int32 are those reads as pure, HTTP-free rules:
     /// a field of the wrong JSON type is REJECTED (false + a message naming the field) instead of
     /// coerced or thrown on, so the route can answer its existing 400. The valid path is unchanged:
     /// an absent or null field still takes the same default ("" / 0 / 12), and every number that

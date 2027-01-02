@@ -109,10 +109,10 @@ namespace Omnipotent.Services
             return false;
         }
 
-        /// <summary>Reads one whole-number field into <paramref name="value"/>, rounding a float to the
-        /// nearest whole number half-to-even - exactly what <c>(int?)</c> on a Float token did
-        /// (Convert.ToInt32: 2.7 to 3, 3.5 to 4, 2.5 to 2, -2.7 to -3), so an accepted request keeps
-        /// master's value. Absent or null keeps <paramref name="fallback"/>; a wrong JSON type, a
+        /// <summary>Reads one whole-number field into <paramref name="value"/>, TRUNCATING a float
+        /// toward zero - exactly what the merged #50 <c>BodyInt</c> did (2.7 to 2, 3.5 to 3, -2.7 to -2,
+        /// 3.9 to 3), so an accepted request keeps master's value. A float is never rounded to the
+        /// nearest whole number. Absent or null keeps <paramref name="fallback"/>; a wrong JSON type, a
         /// non-numeric string or anything outside Int32 is rejected naming the field.</summary>
         internal static bool Int32(JObject? body, string field, int fallback, out int value, out string? error)
         {
