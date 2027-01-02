@@ -111,7 +111,14 @@ namespace Omnipotent.Profiles
 
         private static string? Str(JObject body, string name) => body.TryGetValue(name, StringComparison.OrdinalIgnoreCase, out var v) && v.Type != JTokenType.Null ? v.ToString() : null;
         private static bool? Bool(JObject body, string name) => body.TryGetValue(name, StringComparison.OrdinalIgnoreCase, out var v) && v.Type == JTokenType.Boolean ? v.Value<bool>() : null;
-        private static int? Int(JObject body, string name) => body.TryGetValue(name, StringComparison.OrdinalIgnoreCase, out var v) && (v.Type == JTokenType.Integer || v.Type == JTokenType.Float) ? v.Value<int>() : null;
+        private static int? Int(JObject body, string name)
+        {
+            if (!body.TryGetValue(name, StringComparison.OrdinalIgnoreCase, out var v)) return null;
+            if (v.Type != JTokenType.Integer && v.Type != JTokenType.Float) return null;
+            try { return v.Value<int>(); }
+            catch (OverflowException) { throw Bad(name + " is out of range."); }
+            catch (InvalidCastException) { throw Bad(name + " must be a number."); }
+        }
 
         /// <summary>"Sign out devices unused for N days": 1–365, or null when not asked for.</summary>
         private static int? IdleDays(JObject body)
