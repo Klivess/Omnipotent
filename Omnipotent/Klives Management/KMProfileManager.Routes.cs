@@ -318,6 +318,7 @@ namespace Omnipotent.Profiles
             {
                 await CreateAuthRoutes();
                 await CreateSelfRoutes();
+                await CreateApiTokenRoutes();
                 await CreateDirectoryRoutes();
                 await CreatePermissionRoutes();
                 await CreateAccessControlRoutes();
@@ -518,6 +519,7 @@ namespace Omnipotent.Profiles
             if (password.Length < 8) throw Bad("Passwords need at least 8 characters.");
             if (password.Length > 256) throw Bad("That password is too long.");
             if (ProfileCredentials.IsSessionToken(password)) throw Bad("Passwords can't start with 'kms_'.");
+            if (ApiTokenRules.IsApiToken(password)) throw Bad("Passwords can't start with 'kma_'.");
             var holder = FindByPassword(password);
             if (holder != null && holder.UserID != exceptProfileId)
             {

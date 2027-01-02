@@ -95,6 +95,8 @@ namespace Omnipotent.Profiles
                 NoteStaleLookups();
 
                 Sessions = new SessionStore(Path.Combine(Dir, "sessions.json"), msg => _ = ServiceLog(msg));
+                ApiTokens = new ApiTokenStore(Path.Combine(Dir, "api_tokens.json"), msg => _ = ServiceLog(msg));
+                ApiTokens.Load();
                 Sessions.Load();
                 Sessions.Revoked += OnSessionRevoked;
 
@@ -303,6 +305,26 @@ namespace Omnipotent.Profiles
                 return new AuthResult(profile, validation.Session, AccessDenyReason.None, "session");
             }
 
+            // A scoped API token ("kma_"): a named, revocable credential that may only ever do part of
+            // what its profile can. The pipeline is handed a RESTRICTED VIEW of the profile (never the
+            // owner flag; grants cut to the token scopes intersected with the profile CURRENT grants),
+            // so AccessEvaluator answers 403 outside the scope and suspension, read-only and CanLogin
+            // keep working unchanged.
+            if (ApiTokenRules.IsApiToken(credential))
+            {
+                if (ApiTokens == null) return new AuthResult(null, null, AccessDenyReason.InvalidCredential, "apitoken");
+                var tokenCheck = ApiTokens.Validate(credential, now);
+                if (tokenCheck.Token == null) return new AuthResult(null, null, tokenCheck.Failure, "apitoken");
+                var tokenOwner = GetProfileByIDFast(tokenCheck.Token.ProfileId);
+                if (tokenOwner == null)
+                {
+                    ApiTokens.Revoke(tokenCheck.Token.TokenId, null, "Profile deleted");
+                    return new AuthResult(null, null, AccessDenyReason.InvalidCredential, "apitoken");
+                }
+                if (touch) ApiTokens.Touch(tokenCheck.Token, now);
+                return new AuthResult(RestrictedForToken(tokenOwner, tokenCheck.Token, now), null, AccessDenyReason.None, "apitoken");
+            }
+
             var byPassword = FindByPassword(credential);
             if (byPassword == null) return new AuthResult(null, null, AccessDenyReason.InvalidCredential, "password");
             if (!byPassword.AllowPasswordApiAccess && !acceptPasswordAsBearer)
@@ -320,7 +342,7 @@ namespace Omnipotent.Profiles
         {
             retryAfter = null;
             string? credential = ProfileCredentials.NormalizeCredential(rawCredential);
-            if (credential == null || ProfileCredentials.IsSessionToken(credential) || !loaded) return Authenticate(rawCredential, ip);
+            if (credential == null || ProfileCredentials.IsSessionToken(credential) || ApiTokenRules.IsApiToken(credential) || !loaded) return Authenticate(rawCredential, ip);
 
             AuthResult auth = default;
             string from = ip ?? "";
@@ -755,6 +777,8 @@ namespace Omnipotent.Profiles
                 () => profiles.Any(p => !string.IsNullOrEmpty(p.PasswordLookup)), _ => { });
             credentials.VerifyKeyCheck(Path.Combine(dataDirectory, "credential-lookup.check"));
             Sessions = new SessionStore(Path.Combine(dataDirectory, "sessions.json"), _ => { });
+            ApiTokens = new ApiTokenStore(Path.Combine(dataDirectory, "api_tokens.json"), _ => { });
+            ApiTokens.Load();
             Sessions.Load();
             Sessions.Revoked += OnSessionRevoked;
             profiles = profiles.Select(p => MigrateProfile(p, PermissionCatalog.All, credentials, DateTime.UtcNow).Profile).ToList();
